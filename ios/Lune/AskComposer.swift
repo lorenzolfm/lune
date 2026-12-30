@@ -300,7 +300,9 @@ struct AskComposer: View {
             composerContainer
                 .padding(.horizontal, 5)
                 .padding(.vertical, 4)
-                .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 26))
+                .background(
+                    Self.promptGround.backgroundColor, in: RoundedRectangle(cornerRadius: 26)
+                )
                 .controlBorder(cornerRadius: 26, selected: typing.wrappedValue)
         }
         .padding(.horizontal, 14)
@@ -348,7 +350,8 @@ struct AskComposer: View {
     private var composerField: some View {
         TextField(
             prompt, text: $outbox.typed,
-            prompt: TextFieldPrompt.styled(prompt, on: Self.promptGround), axis: .vertical
+            prompt: TextFieldPrompt.styled(verbatim: prompt, on: Self.promptGround),
+            axis: .vertical
         )
         .focused(typing)
         .lineLimit(1...6)

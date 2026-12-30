@@ -24,13 +24,14 @@ struct TextFieldPromptContrastTests {
     ]
 
     @Test func surfacePromptUsesPaletteMuteAndMeetsContrastAcrossThemes() throws {
-        #expect(TextFieldPromptGround.surface.color == Palette.mute)
+        #expect(TextFieldPromptGround.surface.backgroundColor == Palette.surface)
+        #expect(TextFieldPromptGround.surface.promptColor == Palette.mute)
 
         for (style, contrast) in Self.appearances {
             let traits = makeTraits(style: style, contrast: contrast)
             let ratio = try contrastRatio(
-                foreground: TextFieldPromptGround.surface.color,
-                background: Palette.surface,
+                foreground: TextFieldPromptGround.surface.promptColor,
+                background: TextFieldPromptGround.surface.backgroundColor,
                 traits: traits)
             let minimumRatio = contrast == .high ? 7.0 : 4.5
             #expect(ratio >= minimumRatio)
@@ -38,17 +39,19 @@ struct TextFieldPromptContrastTests {
     }
 
     @Test func liftedPromptMeetsContrastAcrossThemesAndStaysDistinctFromText() throws {
+        #expect(TextFieldPromptGround.lifted.backgroundColor == Palette.lifted)
+
         for (style, contrast) in Self.appearances {
             let traits = makeTraits(style: style, contrast: contrast)
             let ratio = try contrastRatio(
-                foreground: TextFieldPromptGround.lifted.color,
-                background: Palette.lifted,
+                foreground: TextFieldPromptGround.lifted.promptColor,
+                background: TextFieldPromptGround.lifted.backgroundColor,
                 traits: traits)
             let minimumRatio = contrast == .high ? 7.0 : 4.5
             #expect(ratio >= minimumRatio)
 
             let resolvedPrompt = try resolvedRGBA(
-                UIColor(TextFieldPromptGround.lifted.color).resolvedColor(with: traits))
+                UIColor(TextFieldPromptGround.lifted.promptColor).resolvedColor(with: traits))
             let resolvedMute = try resolvedRGBA(
                 UIColor(Palette.mute).resolvedColor(with: traits))
 
@@ -74,8 +77,8 @@ struct TextFieldPromptContrastTests {
                 #expect(abs(resolvedPrompt.alpha - 1) <= Self.channelTolerance)
 
                 let textSeparation = try contrastRatio(
-                    foreground: Palette.text,
-                    background: TextFieldPromptGround.lifted.color,
+                    foreground: Palette.textOnLifted,
+                    background: TextFieldPromptGround.lifted.promptColor,
                     traits: traits)
                 #expect(textSeparation >= 1.5)
             } else {
@@ -87,23 +90,51 @@ struct TextFieldPromptContrastTests {
         }
     }
 
+    @Test func unspecifiedTraitsFallBackToDarkStandardLiftedBlend() throws {
+        let unspecifiedTraits = makeTraits(style: .unspecified, contrast: .unspecified)
+        let darkTraits = makeTraits(style: .dark, contrast: .normal)
+        let unspecifiedPrompt = try resolvedRGBA(
+            UIColor(TextFieldPromptGround.lifted.promptColor).resolvedColor(with: unspecifiedTraits)
+        )
+        let darkPrompt = try resolvedRGBA(
+            UIColor(TextFieldPromptGround.lifted.promptColor).resolvedColor(with: darkTraits))
+        #expect(abs(unspecifiedPrompt.red - darkPrompt.red) <= Self.channelTolerance)
+        #expect(abs(unspecifiedPrompt.green - darkPrompt.green) <= Self.channelTolerance)
+        #expect(abs(unspecifiedPrompt.blue - darkPrompt.blue) <= Self.channelTolerance)
+        #expect(abs(unspecifiedPrompt.alpha - darkPrompt.alpha) <= Self.channelTolerance)
+
+        let ratio = try contrastRatio(
+            foreground: TextFieldPromptGround.lifted.promptColor,
+            background: TextFieldPromptGround.lifted.backgroundColor,
+            traits: unspecifiedTraits)
+        #expect(ratio >= 4.5)
+    }
+
     @Test func textFieldComponentsBindExpectedPromptGroundsAndRenderPrompts() {
         #expect(AskComposer.promptGround == .lifted)
+        #expect(AskComposer.promptGround.backgroundColor == Palette.lifted)
         #expect(NewAgentPromptRow<Int>.promptGround == .surface)
+        #expect(NewAgentPromptRow<Int>.promptGround.backgroundColor == Palette.surface)
 
         let surfaceField = PromptedTextField(
             "Branch name", text: .constant(""), prompt: "fix-the-thing")
         #expect(surfaceField.ground == .surface)
 
+        let labelFallbackField = PromptedTextField("Branch name", text: .constant(""))
+        #expect(labelFallbackField.ground == .surface)
+        #expect(labelFallbackField.prompt == nil)
+
         let liftedField = PromptedTextField(
             "Reply", text: .constant(""), prompt: "Ask", ground: .lifted)
         #expect(liftedField.ground == .lifted)
 
-        let host = UIHostingController(rootView: surfaceField)
-        let size = host.sizeThatFits(
-            in: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
-        #expect(size.width > 0)
-        #expect(size.height > 0)
+        for field in [surfaceField, labelFallbackField, liftedField] {
+            let host = UIHostingController(rootView: field)
+            let size = host.sizeThatFits(
+                in: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
+            #expect(size.width > 0)
+            #expect(size.height > 0)
+        }
     }
 
     @Test func emptyStyledPromptsFitAtAccessibilityDynamicType() {
@@ -166,6 +197,10 @@ struct TextFieldPromptContrastTests {
         var blue: CGFloat = 0
         var alpha: CGFloat = 0
         try #require(color.getRed(&red, green: &green, blue: &blue, alpha: &alpha))
+        try #require((0...1).contains(red))
+        try #require((0...1).contains(green))
+        try #require((0...1).contains(blue))
+        try #require((0...1).contains(alpha))
         return ResolvedRGBA(
             red: Double(red), green: Double(green), blue: Double(blue), alpha: Double(alpha))
     }

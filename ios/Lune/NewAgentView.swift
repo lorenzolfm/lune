@@ -308,7 +308,7 @@ extension NewAgentView {
 }
 
 struct NewAgentPromptRow<Field: Hashable>: View {
-    static let promptGround: TextFieldPromptGround = .surface
+    static var promptGround: TextFieldPromptGround { .surface }
 
     let prompt: String
     @Bindable var outbox: Outbox
@@ -327,7 +327,8 @@ struct NewAgentPromptRow<Field: Hashable>: View {
         layout {
             TextField(
                 prompt, text: $outbox.typed,
-                prompt: TextFieldPrompt.styled(prompt, on: Self.promptGround), axis: .vertical
+                prompt: TextFieldPrompt.styled(verbatim: prompt, on: Self.promptGround),
+                axis: .vertical
             )
             .lineLimit(3...10)
             .focused(focusedField, equals: field)

@@ -5,7 +5,18 @@ enum TextFieldPromptGround: Equatable {
     case surface
     case lifted
 
-    var color: Color {
+    private static let liftedDarkBlendFraction: CGFloat = 0.25
+
+    var backgroundColor: Color {
+        switch self {
+        case .surface:
+            Palette.surface
+        case .lifted:
+            Palette.lifted
+        }
+    }
+
+    var promptColor: Color {
         switch self {
         case .surface:
             Palette.mute
@@ -20,20 +31,28 @@ enum TextFieldPromptGround: Equatable {
         return Color(
             uiColor: UIColor { traits in
                 let base = mute.resolvedColor(with: traits)
-                guard traits.userInterfaceStyle != .light,
-                    traits.accessibilityContrast != .high
-                else {
-                    return base
+                if Self.needsLiftedDarkBlend(for: traits) {
+                    return Self.blend(
+                        base,
+                        toward: text.resolvedColor(with: traits),
+                        fraction: Self.liftedDarkBlendFraction)
                 }
-                return Self.blend(
-                    base, toward: text.resolvedColor(with: traits), fraction: 0.25)
+                return base
             }
         )
     }()
 
+    nonisolated private static func needsLiftedDarkBlend(for traits: UITraitCollection) -> Bool {
+        let isLight = traits.userInterfaceStyle == .light
+        let isHighContrast = traits.accessibilityContrast == .high
+        return !isLight && !isHighContrast
+    }
+
     nonisolated private static func blend(
         _ base: UIColor, toward target: UIColor, fraction: CGFloat
     ) -> UIColor {
+        precondition(fraction.isFinite, "prompt blend fraction must be finite")
+        precondition((0...1).contains(fraction), "prompt blend fraction must stay within 0...1")
         var baseRed: CGFloat = 0
         var baseGreen: CGFloat = 0
         var baseBlue: CGFloat = 0
@@ -42,28 +61,31 @@ enum TextFieldPromptGround: Equatable {
         var targetGreen: CGFloat = 0
         var targetBlue: CGFloat = 0
         var targetAlpha: CGFloat = 0
-        guard
-            base.getRed(&baseRed, green: &baseGreen, blue: &baseBlue, alpha: &baseAlpha),
-            target.getRed(&targetRed, green: &targetGreen, blue: &targetBlue, alpha: &targetAlpha)
-        else {
-            return base
-        }
-        return UIColor(
-            red: baseRed + (targetRed - baseRed) * fraction,
-            green: baseGreen + (targetGreen - baseGreen) * fraction,
-            blue: baseBlue + (targetBlue - baseBlue) * fraction,
-            alpha: baseAlpha + (targetAlpha - baseAlpha) * fraction
-        )
+        let hasBaseRGBA = base.getRed(
+            &baseRed, green: &baseGreen, blue: &baseBlue, alpha: &baseAlpha)
+        let hasTargetRGBA = target.getRed(
+            &targetRed, green: &targetGreen, blue: &targetBlue, alpha: &targetAlpha)
+        precondition(hasBaseRGBA, "prompt base color must resolve in RGB space")
+        precondition(hasTargetRGBA, "prompt target color must resolve in RGB space")
+        let red = baseRed + (targetRed - baseRed) * fraction
+        let green = baseGreen + (targetGreen - baseGreen) * fraction
+        let blue = baseBlue + (targetBlue - baseBlue) * fraction
+        let alpha = baseAlpha + (targetAlpha - baseAlpha) * fraction
+        assert(red.isFinite, "blended prompt red channel must be finite")
+        assert(green.isFinite, "blended prompt green channel must be finite")
+        assert(blue.isFinite, "blended prompt blue channel must be finite")
+        assert((0...1).contains(alpha), "blended prompt alpha must stay within 0...1")
+        return UIColor(red: red, green: green, blue: blue, alpha: alpha)
     }
 }
 
 enum TextFieldPrompt {
     static func styled(_ prompt: LocalizedStringKey, on ground: TextFieldPromptGround) -> Text {
-        Text(prompt).foregroundStyle(ground.color)
+        Text(prompt).foregroundStyle(ground.promptColor)
     }
 
-    static func styled(_ prompt: String, on ground: TextFieldPromptGround) -> Text {
-        Text(prompt).foregroundStyle(ground.color)
+    static func styled(verbatim prompt: String, on ground: TextFieldPromptGround) -> Text {
+        Text(verbatim: prompt).foregroundStyle(ground.promptColor)
     }
 }
 
