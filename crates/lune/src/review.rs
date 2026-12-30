@@ -1261,201 +1261,180 @@ impl ReviewPane {
         let PaneState::Loaded { viewer, .. } = &mut self.state else {
             return ReviewAction::None;
         };
-        let mut geometry_changed = false;
-        let mut cursor_moved = false;
-        match viewer.focus() {
-            ViewerFocus::Tree => match pane_key {
-                PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
-                    viewer.move_down(1, viewport);
-                }
-                PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => viewer.move_up(1, viewport),
-                PaneKey::Ctrl('d') => viewer.move_down(half_page, viewport),
-                PaneKey::Ctrl('u') => viewer.move_up(half_page, viewport),
-                PaneKey::Bare(KeyCode::PageDown) => viewer.move_down(viewport, viewport),
-                PaneKey::Bare(KeyCode::PageUp) => viewer.move_up(viewport, viewport),
-                PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => viewer.top(viewport),
-                PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => viewer.bottom(viewport),
-                PaneKey::Shortcut('f') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::ToggleFileTree,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Bare(KeyCode::Tab) => {
-                    viewer.toggle_focus(can_show_tree);
-                    geometry_changed = true;
-                }
-                PaneKey::Shortcut('m') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::MarkFileViewed,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Bare(KeyCode::Enter) => {
-                    viewer.activate_tree_entry(viewport);
-                    cursor_moved = true;
-                }
-                PaneKey::Bare(KeyCode::Esc) => viewer.unfocus_sidebar(),
-                _ => {}
-            },
-            ViewerFocus::Diff { .. } => match pane_key {
-                PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
-                    viewer.move_down(1, viewport);
-                    cursor_moved = true;
-                }
-                PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => {
-                    viewer.move_up(1, viewport);
-                    cursor_moved = true;
-                }
-                PaneKey::Ctrl('d') => {
-                    viewer.move_down(half_page, viewport);
-                    cursor_moved = true;
-                }
-                PaneKey::Ctrl('u') => {
-                    viewer.move_up(half_page, viewport);
-                    cursor_moved = true;
-                }
-                PaneKey::Bare(KeyCode::PageDown) => {
-                    viewer.move_down(viewport, viewport);
-                    cursor_moved = true;
-                }
-                PaneKey::Bare(KeyCode::PageUp) => {
-                    viewer.move_up(viewport, viewport);
-                    cursor_moved = true;
-                }
-                PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => {
-                    viewer.top(viewport);
-                    cursor_moved = true;
-                }
-                PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => {
-                    viewer.bottom(viewport);
-                    cursor_moved = true;
-                }
-                PaneKey::Shortcut(']') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::NextHunk,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Shortcut('[') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::PrevHunk,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Shortcut('}') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::NextFile,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Shortcut('{') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::PrevFile,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Shortcut('s') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::ToggleLayout,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Shortcut('f') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::ToggleFileTree,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Bare(KeyCode::Tab) => {
-                    viewer.toggle_focus(can_show_tree);
-                    geometry_changed = true;
-                }
-                PaneKey::Shortcut('m') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::MarkFileViewed,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Shortcut('v') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::ToggleSelect,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Shortcut('/') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::Search,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Shortcut('n') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::NextMatch,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Shortcut('N') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::PrevMatch,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Bare(KeyCode::Esc) => {
-                    if viewer.is_selecting() {
-                        viewer.clear_select();
-                    } else if viewer.committed_search().is_some() {
-                        viewer.search_cancel();
-                    } else if let FindingsState::Loaded(state) = &mut self.findings {
-                        state.selected_finding = None;
-                    }
-                }
-                PaneKey::Shortcut('e') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::ExplainSelection,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                PaneKey::Shortcut('?') => {
-                    return self.diff_command(
-                        ReviewDiffCommand::AskSelection,
-                        body,
-                        has_capacity,
-                        shortcuts,
-                    );
-                }
-                _ => {}
-            },
+        let diff_focused = match viewer.focus() {
+            ViewerFocus::Tree => false,
+            ViewerFocus::Diff { .. } => true,
             ViewerFocus::SearchEditing { .. } => {
                 unreachable!("search editing is handled before mode dispatch")
+            }
+        };
+        let mut geometry_changed = false;
+        let mut cursor_moved = false;
+        match pane_key {
+            PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
+                viewer.move_down(1, viewport);
+                cursor_moved = diff_focused;
+            }
+            PaneKey::Bare(KeyCode::Up) | PaneKey::Shortcut('k') => {
+                viewer.move_up(1, viewport);
+                cursor_moved = diff_focused;
+            }
+            PaneKey::Ctrl('d') => {
+                viewer.move_down(half_page, viewport);
+                cursor_moved = diff_focused;
+            }
+            PaneKey::Ctrl('u') => {
+                viewer.move_up(half_page, viewport);
+                cursor_moved = diff_focused;
+            }
+            PaneKey::Bare(KeyCode::PageDown) => {
+                viewer.move_down(viewport, viewport);
+                cursor_moved = diff_focused;
+            }
+            PaneKey::Bare(KeyCode::PageUp) => {
+                viewer.move_up(viewport, viewport);
+                cursor_moved = diff_focused;
+            }
+            PaneKey::Bare(KeyCode::Home) | PaneKey::Shortcut('g') => {
+                viewer.top(viewport);
+                cursor_moved = diff_focused;
+            }
+            PaneKey::Bare(KeyCode::End) | PaneKey::Shortcut('G') => {
+                viewer.bottom(viewport);
+                cursor_moved = diff_focused;
+            }
+            PaneKey::Shortcut('f') => {
+                return self.diff_command(
+                    ReviewDiffCommand::ToggleFileTree,
+                    body,
+                    has_capacity,
+                    shortcuts,
+                );
+            }
+            PaneKey::Bare(KeyCode::Tab) => {
+                viewer.toggle_focus(can_show_tree);
+                geometry_changed = true;
+            }
+            PaneKey::Shortcut('m') => {
+                return self.diff_command(
+                    ReviewDiffCommand::MarkFileViewed,
+                    body,
+                    has_capacity,
+                    shortcuts,
+                );
+            }
+            _ => {
+                if diff_focused {
+                    match pane_key {
+                        PaneKey::Shortcut(']') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::NextHunk,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        PaneKey::Shortcut('[') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::PrevHunk,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        PaneKey::Shortcut('}') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::NextFile,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        PaneKey::Shortcut('{') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::PrevFile,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        PaneKey::Shortcut('s') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::ToggleLayout,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        PaneKey::Shortcut('v') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::ToggleSelect,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        PaneKey::Shortcut('/') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::Search,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        PaneKey::Shortcut('n') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::NextMatch,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        PaneKey::Shortcut('N') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::PrevMatch,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        PaneKey::Bare(KeyCode::Esc) => {
+                            if viewer.is_selecting() {
+                                viewer.clear_select();
+                            } else if viewer.committed_search().is_some() {
+                                viewer.search_cancel();
+                            } else if let FindingsState::Loaded(state) = &mut self.findings {
+                                state.selected_finding = None;
+                            }
+                        }
+                        PaneKey::Shortcut('e') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::ExplainSelection,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        PaneKey::Shortcut('?') => {
+                            return self.diff_command(
+                                ReviewDiffCommand::AskSelection,
+                                body,
+                                has_capacity,
+                                shortcuts,
+                            );
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match pane_key {
+                        PaneKey::Bare(KeyCode::Enter) => {
+                            viewer.activate_tree_entry(viewport);
+                            cursor_moved = true;
+                        }
+                        PaneKey::Bare(KeyCode::Esc) => viewer.unfocus_sidebar(),
+                        _ => {}
+                    }
+                }
             }
         }
         if geometry_changed {
@@ -7537,5 +7516,172 @@ diff --git a/src/sample.rs b/src/sample.rs
             ),
             ReviewAction::Ask(_)
         ));
+    }
+
+    #[test]
+    fn shared_navigation_and_toggles_preserve_diff_and_tree_focus_behavior() {
+        use std::fmt::Write;
+
+        fn viewer(pane: &ReviewPane) -> &Viewer {
+            let PaneState::Loaded { viewer, .. } = &pane.state else {
+                panic!("review pane should be loaded");
+            };
+            viewer
+        }
+        fn selected_finding(pane: &ReviewPane) -> Option<&str> {
+            let FindingsState::Loaded(state) = &pane.findings else {
+                return None;
+            };
+            state.selected_finding.as_ref().map(FindingId::as_str)
+        }
+
+        let mut patch = String::new();
+        for idx in 0..8 {
+            let _ = writeln!(patch, "diff --git a/src/f{idx}.rs b/src/f{idx}.rs");
+            let _ = writeln!(patch, "--- a/src/f{idx}.rs");
+            let _ = writeln!(patch, "+++ b/src/f{idx}.rs");
+            let _ = writeln!(patch, "@@ -1,3 +1,3 @@");
+            let _ = writeln!(patch, " fn f{idx}() {{");
+            let _ = writeln!(patch, "-    let old = {idx};");
+            let _ = writeln!(patch, "+    let new = {idx};");
+            let _ = writeln!(patch, " }}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sha = GitOid::parse(&"b".repeat(40)).unwrap();
+        let review_json = format!(
+            r#"{{"head_sha":"{sha}","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/f0.rs","line":2,"side":"RIGHT","summary":"Check f0","body":"details"}}]}}"#
+        );
+        std::fs::write(dir.path().join("findings.md"), "# Review Findings\n").unwrap();
+        std::fs::write(dir.path().join("review.json"), review_json).unwrap();
+
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(&patch)), rev(1)));
+        assert!(sync_findings_from_disk(&mut pane, dir.path(), &sha, false));
+        let area = Rect::new(0, 0, 120, 8);
+        pane.draw(&mut Buffer::empty(area), area, true, None);
+
+        assert!(!viewer(&pane).is_tree_focused());
+        assert!(viewer(&pane).is_sidebar_open());
+
+        pane.key(&KeyEvent::from(KeyCode::Char(')')));
+        assert_eq!(selected_finding(&pane), Some("f1"));
+        let finding_row = viewer(&pane).cursor();
+
+        pane.key(&KeyEvent::from(KeyCode::Down));
+        assert_eq!(viewer(&pane).cursor(), finding_row + 1);
+        assert_eq!(selected_finding(&pane), None);
+        pane.key(&KeyEvent::from(KeyCode::Up));
+        assert_eq!(viewer(&pane).cursor(), finding_row);
+        assert_eq!(selected_finding(&pane), Some("f1"));
+
+        pane.key(&KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(viewer(&pane).cursor(), finding_row + 1);
+        pane.key(&KeyEvent::from(KeyCode::Char('k')));
+        assert_eq!(viewer(&pane).cursor(), finding_row);
+        pane.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let after_half_down = viewer(&pane).cursor();
+        assert!(after_half_down > finding_row);
+        pane.key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(viewer(&pane).cursor(), finding_row);
+        pane.key(&KeyEvent::from(KeyCode::PageDown));
+        let after_page_down = viewer(&pane).cursor();
+        assert!(after_page_down > after_half_down);
+        pane.key(&KeyEvent::from(KeyCode::PageUp));
+        assert_eq!(viewer(&pane).cursor(), finding_row);
+        pane.key(&KeyEvent::from(KeyCode::End));
+        let bottom_row = viewer(&pane).cursor();
+        assert!(bottom_row > after_page_down);
+        pane.key(&KeyEvent::from(KeyCode::Home));
+        assert_eq!(viewer(&pane).cursor(), 0);
+        pane.key(&KeyEvent::from(KeyCode::Char('G')));
+        assert_eq!(viewer(&pane).cursor(), bottom_row);
+        pane.key(&KeyEvent::from(KeyCode::Char('g')));
+        assert_eq!(viewer(&pane).cursor(), 0);
+
+        pane.key(&KeyEvent::from(KeyCode::Char('m')));
+        assert_eq!(viewer(&pane).viewed_count(), 1);
+        pane.key(&KeyEvent::from(KeyCode::Char('m')));
+        assert_eq!(viewer(&pane).viewed_count(), 0);
+
+        pane.key(&KeyEvent::from(KeyCode::Char('f')));
+        assert!(!viewer(&pane).is_sidebar_open());
+        pane.key(&KeyEvent::from(KeyCode::Char('f')));
+        assert!(viewer(&pane).is_sidebar_open());
+
+        pane.key(&KeyEvent::from(KeyCode::Char(')')));
+        assert_eq!(selected_finding(&pane), Some("f1"));
+        pane.key(&KeyEvent::from(KeyCode::Esc));
+        assert_eq!(selected_finding(&pane), None);
+        assert_eq!(viewer(&pane).cursor(), finding_row);
+
+        pane.key(&KeyEvent::from(KeyCode::Tab));
+        assert!(viewer(&pane).is_tree_focused());
+
+        let initial_tree = viewer(&pane).tree_cursor();
+        pane.key(&KeyEvent::from(KeyCode::Down));
+        assert_eq!(viewer(&pane).tree_cursor(), initial_tree + 1);
+        pane.key(&KeyEvent::from(KeyCode::Up));
+        assert_eq!(viewer(&pane).tree_cursor(), initial_tree);
+        pane.key(&KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(viewer(&pane).tree_cursor(), initial_tree + 1);
+        pane.key(&KeyEvent::from(KeyCode::Char('k')));
+        assert_eq!(viewer(&pane).tree_cursor(), initial_tree);
+        pane.key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        let tree_after_half = viewer(&pane).tree_cursor();
+        assert!(tree_after_half > initial_tree);
+        pane.key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(viewer(&pane).tree_cursor(), initial_tree);
+        pane.key(&KeyEvent::from(KeyCode::PageDown));
+        let tree_after_page = viewer(&pane).tree_cursor();
+        assert!(tree_after_page > tree_after_half);
+        pane.key(&KeyEvent::from(KeyCode::PageUp));
+        assert_eq!(viewer(&pane).tree_cursor(), initial_tree);
+        pane.key(&KeyEvent::from(KeyCode::End));
+        let tree_bottom = viewer(&pane).tree_cursor();
+        assert!(tree_bottom > initial_tree);
+        pane.key(&KeyEvent::from(KeyCode::Home));
+        assert_eq!(viewer(&pane).tree_cursor(), 0);
+        pane.key(&KeyEvent::from(KeyCode::Char('G')));
+        assert_eq!(viewer(&pane).tree_cursor(), tree_bottom);
+        pane.key(&KeyEvent::from(KeyCode::Char('g')));
+        assert_eq!(viewer(&pane).tree_cursor(), 0);
+
+        assert_eq!(viewer(&pane).cursor(), finding_row);
+        assert_eq!(selected_finding(&pane), None);
+
+        pane.key(&KeyEvent::from(KeyCode::Char('j')));
+        pane.key(&KeyEvent::from(KeyCode::Char('m')));
+        assert_eq!(viewer(&pane).viewed_count(), 1);
+        pane.key(&KeyEvent::from(KeyCode::Char('m')));
+        assert_eq!(viewer(&pane).viewed_count(), 0);
+
+        pane.key(&KeyEvent::from(KeyCode::Tab));
+        pane.key(&KeyEvent::from(KeyCode::Char(')')));
+        assert_eq!(selected_finding(&pane), Some("f1"));
+        pane.key(&KeyEvent::from(KeyCode::Tab));
+        assert!(viewer(&pane).is_tree_focused());
+        pane.key(&KeyEvent::from(KeyCode::End));
+        pane.key(&KeyEvent::from(KeyCode::Enter));
+        assert!(!viewer(&pane).is_tree_focused());
+        assert!(viewer(&pane).cursor() > finding_row);
+        assert_eq!(selected_finding(&pane), None);
+
+        pane.key(&KeyEvent::from(KeyCode::Tab));
+        assert!(viewer(&pane).is_tree_focused());
+        pane.key(&KeyEvent::from(KeyCode::Esc));
+        assert!(!viewer(&pane).is_tree_focused());
+
+        pane.key(&KeyEvent::from(KeyCode::Tab));
+        assert!(viewer(&pane).is_tree_focused());
+        pane.key(&KeyEvent::from(KeyCode::Char('f')));
+        assert!(!viewer(&pane).is_sidebar_open());
+        assert!(!viewer(&pane).is_tree_focused());
+        pane.key(&KeyEvent::from(KeyCode::Char('f')));
+        assert!(viewer(&pane).is_sidebar_open());
+
+        pane.key(&KeyEvent::from(KeyCode::Tab));
+        assert!(viewer(&pane).is_tree_focused());
+        pane.key(&KeyEvent::from(KeyCode::Tab));
+        assert!(!viewer(&pane).is_tree_focused());
     }
 }
