@@ -2778,5 +2778,25 @@ mod tests {
             after_wheel.iter().any(|row| row.contains(" below")),
             "wheel scroll updates docked Ask overflow cue: {after_wheel:#?}"
         );
+
+        let mut normal_buf = Buffer::empty(area);
+        home.draw(
+            &mut normal_buf,
+            area,
+            Focus::Normal(SingleKeyShortcuts::Enabled),
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
+        let normal_rows: Vec<String> = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| normal_buf[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            !normal_rows.iter().any(|row| row.contains("<Pg↑↓>")),
+            "normal mode does not advertise PageUp/PageDown scroll hint when scroll keys are inactive: {normal_rows:#?}"
+        );
     }
 }
