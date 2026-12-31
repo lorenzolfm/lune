@@ -711,12 +711,13 @@ impl DraftEditor {
         }
     }
 
+    #[must_use]
     fn is_dirty(&self) -> bool {
         self.text.as_str() != self.initial_text
     }
 
     pub fn paste(&mut self, pasted: &str) -> bool {
-        self.discard.disarm();
+        let disarmed = self.discard.disarm();
         let max_bytes = self.target.max_bytes();
         let remaining_budget = max_bytes.saturating_sub(self.text.as_str().len());
         let (insert, truncated) =
@@ -729,7 +730,7 @@ impl DraftEditor {
             self.error = Some(format!("paste truncated at {max_bytes} byte limit"));
         }
         assert!(self.text.as_str().len() <= max_bytes);
-        changed
+        changed || disarmed
     }
 
     fn edit_text(&mut self, edit: fn(&mut Field<String>) -> bool) {
@@ -786,6 +787,10 @@ impl DraftEditor {
     }
 
     fn try_save(&mut self) -> EditorOutcome {
+        assert!(
+            !self.discard.is_armed(),
+            "saving runs only after discard confirmation is disarmed"
+        );
         let max_bytes = self.target.max_bytes();
         let text = self.text.as_str();
         if self.purpose.requires_non_empty() && text.trim().is_empty() {
@@ -4988,6 +4993,19 @@ mod tests {
             modified.key(&KeyEvent::from(KeyCode::Char('?'))),
             EditorOutcome::Continue
         );
+        assert!(!render(&mut modified).contains("Press again to discard"));
+
+        assert_eq!(modified.key(&press_esc), EditorOutcome::Continue);
+        assert!(render(&mut modified).contains("Press again to discard"));
+        assert!(modified.paste("\x07"));
+        assert!(!render(&mut modified).contains("Press again to discard"));
+        assert!(!modified.paste("\x07"));
+
+        assert_eq!(modified.key(&press_esc), EditorOutcome::Continue);
+        assert!(render(&mut modified).contains("Press again to discard"));
+        let repeat_backspace =
+            KeyEvent::new_with_kind(KeyCode::Backspace, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(modified.key(&repeat_backspace), EditorOutcome::Continue);
         assert!(!render(&mut modified).contains("Press again to discard"));
 
         assert_eq!(modified.key(&press_esc), EditorOutcome::Continue);

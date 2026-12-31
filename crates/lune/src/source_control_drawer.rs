@@ -383,6 +383,7 @@ impl Modal {
         true
     }
 
+    #[must_use]
     fn is_dirty(&self) -> bool {
         match self {
             Modal::Commit {
@@ -403,6 +404,14 @@ impl Modal {
                     || base.as_str() != initial.base
                     || *draft != initial.draft
             }
+            Modal::ConfirmForcePush { .. } => false,
+        }
+    }
+
+    #[must_use]
+    const fn is_armed(&self) -> bool {
+        match self {
+            Modal::Commit { discard, .. } | Modal::CreatePull { discard, .. } => discard.is_armed(),
             Modal::ConfirmForcePush { .. } => false,
         }
     }
@@ -715,19 +724,25 @@ impl SourceControlDrawer {
             Ok(status) => {
                 self.reading = Reading::Idle;
                 match &mut self.modal {
-                    Some(Modal::CreatePull { base, initial, .. })
-                        if base.is_empty()
-                            && let Some(default) = &status.base_branch =>
+                    Some(Modal::CreatePull {
+                        base,
+                        initial,
+                        discard,
+                        ..
+                    }) if base.is_empty()
+                        && let Some(default) = &status.base_branch =>
                     {
                         if initial.base.is_empty() {
                             initial.base.clone_from(default);
                         }
                         *base = Field::new(default.clone());
+                        discard.disarm();
                     }
                     Some(Modal::Commit {
                         message,
                         initial_message,
                         amend,
+                        discard,
                         ..
                     }) => {
                         let before = first_message(self.status.as_ref(), *amend);
@@ -738,6 +753,7 @@ impl SourceControlDrawer {
                             if was_clean {
                                 *initial_message = now;
                             }
+                            discard.disarm();
                         }
                     }
                     Some(Modal::CreatePull { .. } | Modal::ConfirmForcePush { .. }) | None => {}
@@ -796,8 +812,12 @@ impl SourceControlDrawer {
                 let asked = self
                     .in_flight
                     .take_if(|ask| matches!(ask, SourceControlAsk::FixCommit { .. }));
-                if asked.is_some() && sent.is_ok() {
-                    self.close_modal();
+                if asked.is_some() {
+                    if sent.is_ok() {
+                        self.close_modal();
+                    } else if let Some(modal) = &mut self.modal {
+                        modal.disarm();
+                    }
                 }
                 false
             }
@@ -870,6 +890,7 @@ impl SourceControlDrawer {
         let Some(modal) = &mut self.modal else {
             return;
         };
+        modal.disarm();
         let DraftedText { title, body } = match drafted {
             Ok(drafted) => drafted,
             Err(why) => return modal.told(why),
@@ -1076,6 +1097,10 @@ impl SourceControlDrawer {
     }
 
     fn modal_ctrl(&mut self, ch: char) -> DrawerAction {
+        assert!(
+            self.modal.as_ref().is_none_or(|modal| !modal.is_armed()),
+            "control shortcuts run only after discard confirmation is disarmed"
+        );
         let ask = match (ch, self.modal.as_mut()) {
             ('a', Some(Modal::Commit { .. })) => return self.toggle_amend(),
             ('a', Some(modal @ Modal::CreatePull { .. })) => {
@@ -2801,5 +2826,85 @@ mod tests {
         assert!(!pull.answered(SourceControlAnswer::PullCreated(Ok(created))));
         assert_eq!(pull.unsent_pull.title, "");
         assert_eq!(pull.unsent_pull.body, "");
+    }
+
+    #[test]
+    fn settled_drafts_status_updates_and_repeat_edits_disarm_discard_guard() {
+        let area = Rect::new(0, 0, 72, 20);
+        let render = |drawer: &mut SourceControlDrawer| {
+            let mut buffer = Buffer::empty(area);
+            let _ = drawer.draw_modal(&mut buffer, area, true, ON);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut commit = opened();
+        commit.key(&press(KeyCode::Char('c')), ON);
+        assert_eq!(
+            commit.key(&ctrl('g'), ON),
+            DrawerAction::Ask(SourceControlAsk::Draft(DraftKind::Commit))
+        );
+        commit.key(&press(KeyCode::Esc), ON);
+        assert!(render(&mut commit).contains("Press again to discard"));
+        assert!(commit.answered(SourceControlAnswer::Drafted(
+            DraftKind::Commit,
+            Ok(DraftedText {
+                title: "Generated message".to_owned(),
+                body: String::new(),
+            }),
+        )));
+        assert!(!render(&mut commit).contains("Press again to discard"));
+        commit.key(&press(KeyCode::Esc), ON);
+        assert!(commit.has_modal());
+        assert!(render(&mut commit).contains("Press again to discard"));
+        let repeat_backspace =
+            KeyEvent::new_with_kind(KeyCode::Backspace, KeyModifiers::NONE, KeyEventKind::Repeat);
+        commit.key(&repeat_backspace, ON);
+        assert!(!render(&mut commit).contains("Press again to discard"));
+
+        let mut failed_draft = opened();
+        failed_draft.key(&press(KeyCode::Char('c')), ON);
+        assert_eq!(
+            failed_draft.key(&ctrl('g'), ON),
+            DrawerAction::Ask(SourceControlAsk::Draft(DraftKind::Commit))
+        );
+        failed_draft.key(&press(KeyCode::Esc), ON);
+        assert!(render(&mut failed_draft).contains("Press again to discard"));
+        assert!(failed_draft.answered(SourceControlAnswer::Drafted(
+            DraftKind::Commit,
+            Err("draft failed".to_owned()),
+        )));
+        assert!(!render(&mut failed_draft).contains("Press again to discard"));
+        failed_draft.key(&press(KeyCode::Esc), ON);
+        assert!(!failed_draft.has_modal());
+
+        let mut pull = opened();
+        pull.key(&press(KeyCode::Char('P')), ON);
+        pull.key(&press(KeyCode::Tab), ON);
+        pull.key(&press(KeyCode::Tab), ON);
+        for _ in 0..4 {
+            pull.key(&press(KeyCode::Backspace), ON);
+        }
+        pull.key(&press(KeyCode::Esc), ON);
+        assert!(render(&mut pull).contains("Press again to discard"));
+        assert!(
+            !pull.answered(SourceControlAnswer::Status(Ok(WorktreeStatus {
+                branch: Some("feat".to_owned()),
+                base_branch: Some("main".to_owned()),
+                upstream: None,
+                files: Vec::new(),
+                in_progress: None,
+                head_message: None,
+            })))
+        );
+        assert!(!render(&mut pull).contains("Press again to discard"));
+        pull.key(&press(KeyCode::Esc), ON);
+        assert!(!pull.has_modal());
     }
 }

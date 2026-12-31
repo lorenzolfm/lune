@@ -10676,6 +10676,7 @@ impl Hint {
     }
 }
 
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiscardOutcome {
     Ignore,
@@ -10723,7 +10724,7 @@ impl DiscardGuard {
     }
 
     pub fn on_non_esc(&mut self, kind: KeyEventKind) {
-        if kind == KeyEventKind::Press {
+        if kind != KeyEventKind::Release {
             self.armed = false;
         }
     }
@@ -20166,8 +20167,15 @@ mod tests {
         );
         assert!(guard.is_armed());
 
-        guard.on_non_esc(KeyEventKind::Repeat);
+        guard.on_non_esc(KeyEventKind::Release);
         assert!(guard.is_armed());
+        guard.on_non_esc(KeyEventKind::Repeat);
+        assert!(!guard.is_armed());
+
+        assert_eq!(
+            guard.on_esc(KeyEventKind::Press, true),
+            DiscardOutcome::Armed
+        );
         guard.on_non_esc(KeyEventKind::Press);
         assert!(!guard.is_armed());
 

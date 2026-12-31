@@ -1420,11 +1420,12 @@ impl Ask {
     pub fn key(&mut self, key: &PressedKey) -> Keyed {
         let bare = key.modifiers().is_empty();
         let control = key.modifiers() == KeyModifiers::CONTROL;
-        let kind = if key.is_press() {
-            KeyEventKind::Press
-        } else {
-            KeyEventKind::Repeat
-        };
+        let kind = key.event().kind;
+        assert_ne!(
+            kind,
+            KeyEventKind::Release,
+            "PressedKey never carries key release events"
+        );
         if key.is_press() && key.code() == KeyCode::Char('c') && control {
             self.clear_selection();
             self.discard.disarm();
@@ -1480,9 +1481,7 @@ impl Ask {
             self.discard.disarm();
             return DockedKeyed::Interrupt;
         }
-        if key.is_press() {
-            self.discard.disarm();
-        }
+        self.discard.on_non_esc(key.event().kind);
         let bare = key.modifiers().is_empty();
         let shift = key.modifiers() == KeyModifiers::SHIFT;
         match key.code() {
@@ -1540,6 +1539,7 @@ impl Ask {
         if self.turning() {
             return None;
         }
+        self.discard.disarm();
         let words = self.typed.take().trim().to_owned();
         if words.is_empty() {
             return None;
