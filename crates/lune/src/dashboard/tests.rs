@@ -3785,6 +3785,280 @@ fn footer_enter_hint_tracks_unfold_passive_unfocused_and_scrolled_rows() {
 }
 
 #[test]
+fn compact_usage_renders_github_only_view() {
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    let now = wall();
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 0,
+            resets_at: now + Duration::from_mins(12),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4920,
+            resets_at: now + Duration::from_mins(41),
+        }),
+        backoff_until: Some(now + Duration::from_mins(12)),
+        rate_limit_hits: 2,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let text = screen(&mut pane, 80, 24).join("\n");
+    assert!(!text.contains("no usage or spend"), "{text}");
+    assert!(text.contains("GitHub"), "{text}");
+    assert!(text.contains("waiting for GitHub (12m)"), "{text}");
+    assert!(text.contains("graphql 0/5000 12m"), "{text}");
+    assert!(text.contains("rest 4920/5000 41m"), "{text}");
+}
+
+#[test]
+fn compact_usage_renders_github_backoff_across_narrow_widths() {
+    let now = wall();
+    let claude = AgentLine {
+        name: "worker".to_owned(),
+        spot: Some(Spot {
+            place: place("lune", "main"),
+            jump: view_jump(Machine::Local, 1, 1),
+        }),
+        harness: Some(Harness::ClaudeCode),
+        state: State::Working,
+        reason: None,
+        since: Some(now - Duration::from_mins(3)),
+        context: Some(permille(300)),
+        cost: Cost::Reported(1_200_000),
+        usage: Some(usage_windows(
+            Some(1_200_000),
+            vec![("5h", 420, 2 * 3600), ("7d", 180, 4 * 86_400)],
+        )),
+    };
+    let mut board = board_single(vec![claude], Vec::new(), Vec::new());
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 0,
+            resets_at: now + Duration::from_mins(12),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4920,
+            resets_at: now + Duration::from_mins(41),
+        }),
+        backoff_until: Some(now + Duration::from_mins(12)),
+        rate_limit_hits: 3,
+    });
+    let board = Arc::new(board);
+
+    for (width, expect_meters) in [(80u16, false), (120u16, true), (200u16, true)] {
+        let mut pane = DashboardPane::default();
+        pane.show(Arc::clone(&board));
+        let buffer = screen_buffer(&mut pane, width, 24, true);
+        let lines: Vec<String> = (0..24)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        let text = lines.join("\n");
+        let github_y = lines
+            .iter()
+            .position(|line| line.contains("GitHub"))
+            .unwrap_or_else(|| panic!("missing GitHub row at {width}x24:\n{text}"));
+        let github_line = &lines[github_y];
+        assert!(
+            github_line.contains("waiting for GitHub (12m)"),
+            "missing backoff warning at {width}x24:\n{text}"
+        );
+        let warning_x = github_line
+            .find("waiting for GitHub (12m)")
+            .expect("warning substring position");
+        let cell_x = u16::try_from(warning_x).expect("warning column fits in u16");
+        let cell_y = u16::try_from(github_y).expect("github row fits in u16");
+        assert_eq!(
+            buffer[(cell_x, cell_y)].fg,
+            moonlight::YELLOW,
+            "expected yellow backoff warning at {width}x24:\n{text}"
+        );
+        assert!(github_line.contains("0/5000 12m"), "{text}");
+        assert!(github_line.contains("4920/5000 41m"), "{text}");
+        if expect_meters {
+            assert!(
+                github_line.contains("graphql ▕█████████▏ 0/5000 12m"),
+                "expected narrow graphql meter at {width}x24:\n{text}"
+            );
+            assert!(
+                github_line.contains("rest ▕░░░░░░░░░▏ 4920/5000 41m"),
+                "expected narrow rest meter at {width}x24:\n{text}"
+            );
+        } else {
+            assert!(
+                github_line.contains("graphql 0/5000 12m"),
+                "expected compact graphql text at {width}x24:\n{text}"
+            );
+            assert!(
+                github_line.contains("rest 4920/5000 41m"),
+                "expected compact rest text at {width}x24:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_usage_renders_non_backoff_github_quotas_and_limit_hits() {
+    let now = wall();
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4250,
+            resets_at: now + Duration::from_mins(40),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4960,
+            resets_at: now + Duration::from_mins(55),
+        }),
+        backoff_until: Some(now),
+        rate_limit_hits: 2,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let text = screen(&mut pane, 120, 24).join("\n");
+    assert!(!text.contains("waiting for GitHub"), "{text}");
+    assert!(text.contains("2 limit hits"), "{text}");
+    assert!(text.contains("graphql"), "{text}");
+    assert!(text.contains("4250/5000 40m"), "{text}");
+    assert!(text.contains("rest"), "{text}");
+    assert!(text.contains("4960/5000 55m"), "{text}");
+
+    let mut clean_board = board_single(Vec::new(), Vec::new(), Vec::new());
+    clean_board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4250,
+            resets_at: now + Duration::from_mins(40),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4960,
+            resets_at: now + Duration::from_mins(55),
+        }),
+        backoff_until: None,
+        rate_limit_hits: 0,
+    });
+    let mut clean_pane = DashboardPane::default();
+    clean_pane.show(Arc::new(clean_board));
+    let clean_text = screen(&mut clean_pane, 80, 24).join("\n");
+    assert!(clean_text.contains("GitHub"), "{clean_text}");
+    assert!(clean_text.contains("4250/5000 40m"), "{clean_text}");
+    assert!(clean_text.contains("4960/5000 55m"), "{clean_text}");
+    assert!(clean_text.contains('█'), "{clean_text}");
+}
+
+#[test]
+fn compact_usage_renders_github_backoff_without_quotas() {
+    let now = wall();
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: None,
+        rest: None,
+        backoff_until: Some(now + Duration::from_mins(12)),
+        rate_limit_hits: 1,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let text = screen(&mut pane, 80, 24).join("\n");
+    assert!(!text.contains("no usage or spend"), "{text}");
+    assert!(text.contains("GitHub"), "{text}");
+    assert!(text.contains("waiting for GitHub (12m)"), "{text}");
+    assert!(!text.contains("graphql"), "{text}");
+    assert!(!text.contains("rest"), "{text}");
+}
+
+#[test]
+fn compact_usage_wraps_overflowing_github_quota_onto_indented_row() {
+    let now = wall();
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 0,
+            resets_at: now + Duration::from_mins(12),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4920,
+            resets_at: now + Duration::from_mins(41),
+        }),
+        backoff_until: Some(now + Duration::from_mins(12)),
+        rate_limit_hits: 1,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let lines = screen(&mut pane, 56, 24);
+    let text = lines.join("\n");
+    let github_y = lines
+        .iter()
+        .position(|line| line.contains("GitHub"))
+        .unwrap_or_else(|| panic!("missing GitHub row:\n{text}"));
+    assert!(
+        lines[github_y].contains("waiting for GitHub (12m)"),
+        "{text}"
+    );
+    assert!(lines[github_y].contains("graphql 0/5000 12m"), "{text}");
+    assert!(!lines[github_y].contains("rest 4920/5000 41m"), "{text}");
+    assert!(
+        lines[github_y + 1].contains("         rest 4920/5000 41m"),
+        "expected indented continuation row:\n{text}"
+    );
+}
+
+#[test]
+fn usage_omits_blank_github_row_when_backoff_expired_without_quotas_or_hits() {
+    let now = wall();
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: None,
+        rest: None,
+        backoff_until: Some(now),
+        rate_limit_hits: 0,
+    });
+    let board = Arc::new(board);
+
+    let mut narrow_pane = DashboardPane::default();
+    narrow_pane.show(Arc::clone(&board));
+    let narrow_text = screen(&mut narrow_pane, 80, 24).join("\n");
+    assert!(narrow_text.contains("no usage or spend"), "{narrow_text}");
+    assert!(!narrow_text.contains("GitHub"), "{narrow_text}");
+
+    let mut wide_pane = DashboardPane::default();
+    wide_pane.show(board);
+    let wide_text = screen(&mut wide_pane, 120, 40).join("\n");
+    assert!(wide_text.contains("no usage or spend"), "{wide_text}");
+    assert!(!wide_text.contains("GitHub"), "{wide_text}");
+
+    let mut single_hit_board = board_single(Vec::new(), Vec::new(), Vec::new());
+    single_hit_board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: None,
+        rest: None,
+        backoff_until: Some(now),
+        rate_limit_hits: 1,
+    });
+    let mut single_hit_pane = DashboardPane::default();
+    single_hit_pane.show(Arc::new(single_hit_board));
+    let single_hit_text = screen(&mut single_hit_pane, 80, 24).join("\n");
+    assert!(single_hit_text.contains("GitHub"), "{single_hit_text}");
+    assert!(single_hit_text.contains("1 limit hit"), "{single_hit_text}");
+    assert!(
+        !single_hit_text.contains("1 limit hits"),
+        "{single_hit_text}"
+    );
+}
+
+#[test]
 fn dashboard_quiet_flow_queued_and_held_colours_match_indicators_and_recolour() {
     use lune_protocol::moonlight::{ColorScheme, Contrast};
     use ratatui::style::Color;
@@ -3847,4 +4121,278 @@ fn dashboard_quiet_flow_queued_and_held_colours_match_indicators_and_recolour() 
         Color::Reset
     );
     assert_eq!(find_word_fg(&colourless, "beta-land", "held"), Color::Reset);
+}
+
+#[test]
+fn compact_usage_renders_github_only_view() {
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    let now = wall();
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 0,
+            resets_at: now + Duration::from_mins(12),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4920,
+            resets_at: now + Duration::from_mins(41),
+        }),
+        backoff_until: Some(now + Duration::from_mins(12)),
+        rate_limit_hits: 2,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let text = screen(&mut pane, 80, 24).join("\n");
+    assert!(!text.contains("no usage or spend"), "{text}");
+    assert!(text.contains("GitHub"), "{text}");
+    assert!(text.contains("waiting for GitHub (12m)"), "{text}");
+    assert!(text.contains("graphql 0/5000 12m"), "{text}");
+    assert!(text.contains("rest 4920/5000 41m"), "{text}");
+}
+
+#[test]
+fn compact_usage_renders_github_backoff_across_narrow_widths() {
+    let now = wall();
+    let claude = AgentLine {
+        name: "worker".to_owned(),
+        spot: Some(Spot {
+            place: place("lune", "main"),
+            jump: view_jump(Machine::Local, 1, 1),
+        }),
+        harness: Some(Harness::ClaudeCode),
+        state: State::Working,
+        reason: None,
+        since: Some(now - Duration::from_mins(3)),
+        context: Some(permille(300)),
+        cost: Cost::Reported(1_200_000),
+        usage: Some(usage_windows(
+            Some(1_200_000),
+            vec![("5h", 420, 2 * 3600), ("7d", 180, 4 * 86_400)],
+        )),
+    };
+    let mut board = board_single(vec![claude], Vec::new(), Vec::new());
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 0,
+            resets_at: now + Duration::from_mins(12),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4920,
+            resets_at: now + Duration::from_mins(41),
+        }),
+        backoff_until: Some(now + Duration::from_mins(12)),
+        rate_limit_hits: 3,
+    });
+    let board = Arc::new(board);
+
+    for (width, expect_meters) in [(80u16, false), (120u16, true), (200u16, true)] {
+        let mut pane = DashboardPane::default();
+        pane.show(Arc::clone(&board));
+        let buffer = screen_buffer(&mut pane, width, 24, true);
+        let lines: Vec<String> = (0..24)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        let text = lines.join("\n");
+        let github_y = lines
+            .iter()
+            .position(|line| line.contains("GitHub"))
+            .unwrap_or_else(|| panic!("missing GitHub row at {width}x24:\n{text}"));
+        let github_line = &lines[github_y];
+        assert!(
+            github_line.contains("waiting for GitHub (12m)"),
+            "missing backoff warning at {width}x24:\n{text}"
+        );
+        let warning_x = github_line
+            .find("waiting for GitHub (12m)")
+            .expect("warning substring position");
+        let cell_x = u16::try_from(warning_x).expect("warning column fits in u16");
+        let cell_y = u16::try_from(github_y).expect("github row fits in u16");
+        assert_eq!(
+            buffer[(cell_x, cell_y)].fg,
+            moonlight::YELLOW,
+            "expected yellow backoff warning at {width}x24:\n{text}"
+        );
+        assert!(github_line.contains("0/5000 12m"), "{text}");
+        assert!(github_line.contains("4920/5000 41m"), "{text}");
+        if expect_meters {
+            assert!(
+                github_line.contains("graphql ▕█████████▏ 0/5000 12m"),
+                "expected narrow graphql meter at {width}x24:\n{text}"
+            );
+            assert!(
+                github_line.contains("rest ▕░░░░░░░░░▏ 4920/5000 41m"),
+                "expected narrow rest meter at {width}x24:\n{text}"
+            );
+        } else {
+            assert!(
+                github_line.contains("graphql 0/5000 12m"),
+                "expected compact graphql text at {width}x24:\n{text}"
+            );
+            assert!(
+                github_line.contains("rest 4920/5000 41m"),
+                "expected compact rest text at {width}x24:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_usage_renders_non_backoff_github_quotas_and_limit_hits() {
+    let now = wall();
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4250,
+            resets_at: now + Duration::from_mins(40),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4960,
+            resets_at: now + Duration::from_mins(55),
+        }),
+        backoff_until: Some(now),
+        rate_limit_hits: 2,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let text = screen(&mut pane, 120, 24).join("\n");
+    assert!(!text.contains("waiting for GitHub"), "{text}");
+    assert!(text.contains("2 limit hits"), "{text}");
+    assert!(text.contains("graphql"), "{text}");
+    assert!(text.contains("4250/5000 40m"), "{text}");
+    assert!(text.contains("rest"), "{text}");
+    assert!(text.contains("4960/5000 55m"), "{text}");
+
+    let mut clean_board = board_single(Vec::new(), Vec::new(), Vec::new());
+    clean_board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4250,
+            resets_at: now + Duration::from_mins(40),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4960,
+            resets_at: now + Duration::from_mins(55),
+        }),
+        backoff_until: None,
+        rate_limit_hits: 0,
+    });
+    let mut clean_pane = DashboardPane::default();
+    clean_pane.show(Arc::new(clean_board));
+    let clean_text = screen(&mut clean_pane, 80, 24).join("\n");
+    assert!(clean_text.contains("GitHub"), "{clean_text}");
+    assert!(clean_text.contains("4250/5000 40m"), "{clean_text}");
+    assert!(clean_text.contains("4960/5000 55m"), "{clean_text}");
+    assert!(clean_text.contains('█'), "{clean_text}");
+}
+
+#[test]
+fn compact_usage_renders_github_backoff_without_quotas() {
+    let now = wall();
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: None,
+        rest: None,
+        backoff_until: Some(now + Duration::from_mins(12)),
+        rate_limit_hits: 1,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let text = screen(&mut pane, 80, 24).join("\n");
+    assert!(!text.contains("no usage or spend"), "{text}");
+    assert!(text.contains("GitHub"), "{text}");
+    assert!(text.contains("waiting for GitHub (12m)"), "{text}");
+    assert!(!text.contains("graphql"), "{text}");
+    assert!(!text.contains("rest"), "{text}");
+}
+
+#[test]
+fn compact_usage_wraps_overflowing_github_quota_onto_indented_row() {
+    let now = wall();
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 0,
+            resets_at: now + Duration::from_mins(12),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4920,
+            resets_at: now + Duration::from_mins(41),
+        }),
+        backoff_until: Some(now + Duration::from_mins(12)),
+        rate_limit_hits: 1,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let lines = screen(&mut pane, 56, 24);
+    let text = lines.join("\n");
+    let github_y = lines
+        .iter()
+        .position(|line| line.contains("GitHub"))
+        .unwrap_or_else(|| panic!("missing GitHub row:\n{text}"));
+    assert!(
+        lines[github_y].contains("waiting for GitHub (12m)"),
+        "{text}"
+    );
+    assert!(lines[github_y].contains("graphql 0/5000 12m"), "{text}");
+    assert!(!lines[github_y].contains("rest 4920/5000 41m"), "{text}");
+    assert!(
+        lines[github_y + 1].contains("         rest 4920/5000 41m"),
+        "expected indented continuation row:\n{text}"
+    );
+}
+
+#[test]
+fn usage_omits_blank_github_row_when_backoff_expired_without_quotas_or_hits() {
+    let now = wall();
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: None,
+        rest: None,
+        backoff_until: Some(now),
+        rate_limit_hits: 0,
+    });
+    let board = Arc::new(board);
+
+    let mut narrow_pane = DashboardPane::default();
+    narrow_pane.show(Arc::clone(&board));
+    let narrow_text = screen(&mut narrow_pane, 80, 24).join("\n");
+    assert!(narrow_text.contains("no usage or spend"), "{narrow_text}");
+    assert!(!narrow_text.contains("GitHub"), "{narrow_text}");
+
+    let mut wide_pane = DashboardPane::default();
+    wide_pane.show(board);
+    let wide_text = screen(&mut wide_pane, 120, 40).join("\n");
+    assert!(wide_text.contains("no usage or spend"), "{wide_text}");
+    assert!(!wide_text.contains("GitHub"), "{wide_text}");
+
+    let mut single_hit_board = board_single(Vec::new(), Vec::new(), Vec::new());
+    single_hit_board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: None,
+        rest: None,
+        backoff_until: Some(now),
+        rate_limit_hits: 1,
+    });
+    let mut single_hit_pane = DashboardPane::default();
+    single_hit_pane.show(Arc::new(single_hit_board));
+    let single_hit_text = screen(&mut single_hit_pane, 80, 24).join("\n");
+    assert!(single_hit_text.contains("GitHub"), "{single_hit_text}");
+    assert!(single_hit_text.contains("1 limit hit"), "{single_hit_text}");
+    assert!(
+        !single_hit_text.contains("1 limit hits"),
+        "{single_hit_text}"
+    );
 }
