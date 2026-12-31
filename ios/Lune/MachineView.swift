@@ -258,14 +258,21 @@ struct ReachWords: View {
     let reached: Reached
     let via: String
     let showsRetry: Bool
+    let detailMaxHeight: CGFloat?
     @Environment(Luned.self) private var luned
     @Environment(SensoryBus.self) private var sensory
     @State private var showingDetails = false
 
-    init(reached: Reached, via: String, showsRetry: Bool = true) {
+    init(
+        reached: Reached,
+        via: String,
+        showsRetry: Bool = true,
+        detailMaxHeight: CGFloat? = nil
+    ) {
         self.reached = reached
         self.via = via
         self.showsRetry = showsRetry
+        self.detailMaxHeight = detailMaxHeight
     }
 
     func showsInlineRetry(directReach: Reached?) -> Bool {
@@ -330,11 +337,7 @@ struct ReachWords: View {
                 }
                 if let detail = explained.detail {
                     DisclosureGroup(isExpanded: $showingDetails) {
-                        Text(detail)
-                            .font(Palette.Typography.monoLog)
-                            .foregroundStyle(Palette.mute)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        TechnicalDetail(detail, maxHeight: detailMaxHeight)
                     } label: {
                         Text("Technical details")
                             .frame(

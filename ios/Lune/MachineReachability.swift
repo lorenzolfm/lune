@@ -277,18 +277,34 @@ struct MachineReachabilityPicker: View {
 }
 
 struct OfflineHostBanner: View {
+    static let detailMaxHeight: CGFloat = 140
+
     let away: AwayMachine
     let switchAction: HostSwitchAction?
     let retry: (String) -> Void
     @Environment(Luned.self) private var luned
+    @Environment(SensoryBus.self) private var sensory
 
     func showsRetry(directReach: Reached?) -> Bool {
         switchAction == nil
             && MachineReachability.canReconnect(away.status.reached, directReach: directReach)
     }
 
+    @discardableResult
+    func triggerRetry(directReach: Reached?, sensory: SensoryBus) -> Bool {
+        guard showsRetry(directReach: directReach) else { return false }
+        retry(away.via)
+        sensory.fire(.impact(weight: .light))
+        return true
+    }
+
     var reachWords: ReachWords {
-        ReachWords(reached: away.status.reached, via: away.via, showsRetry: false)
+        ReachWords(
+            reached: away.status.reached,
+            via: away.via,
+            showsRetry: false,
+            detailMaxHeight: Self.detailMaxHeight
+        )
     }
 
     var body: some View {
@@ -309,7 +325,7 @@ struct OfflineHostBanner: View {
                 .buttonStyle(.borderless)
             } else if showsRetry(directReach: luned.directReach(via: away.via)) {
                 Button {
-                    retry(away.via)
+                    triggerRetry(directReach: luned.directReach(via: away.via), sensory: sensory)
                 } label: {
                     Label("Retry", systemImage: "arrow.clockwise")
                         .font(Palette.Typography.rowSubtitle.weight(.medium))
@@ -330,9 +346,10 @@ extension View {
     func offlineHostBannerInset(
         away: AwayMachine?,
         switchAction: HostSwitchAction?,
-        retry: @escaping (String) -> Void
+        retry: @escaping (String) -> Void,
+        refresh: @escaping @MainActor @Sendable () async -> Void
     ) -> some View {
-        safeAreaInset(edge: .top, spacing: 0) {
+        refreshable(action: refresh).safeAreaInset(edge: .top, spacing: 0) {
             if let away {
                 OfflineHostBanner(away: away, switchAction: switchAction, retry: retry)
                     .padding(.horizontal, 14)

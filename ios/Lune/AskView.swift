@@ -80,7 +80,14 @@ struct AskView: View {
         .offlineHostBannerInset(
             away: activeMachineReach?.away,
             switchAction: talkSwitchAction,
-            retry: { luned.refresh(via: $0) }
+            retry: { luned.refresh(via: $0) },
+            refresh: {
+                if !activeMachineIsReached { await luned.refresh() }
+                if place.isTalk, activeMachineIsReached {
+                    await loadBrief()
+                    if briefStatus.isPreparing { briefRetryCount &+= 1 }
+                }
+            }
         )
         .safeAreaInset(edge: .bottom) {
             AskComposer(
@@ -112,13 +119,6 @@ struct AskView: View {
         .onChange(of: activeMachine) { _, _ in resetForHostChange() }
         .onChange(of: activeMachineIsReached) { _, reached in
             if !reached { briefStatus = briefAnnouncement.disconnect(from: briefStatus) }
-        }
-        .refreshable {
-            if !activeMachineIsReached { await luned.refresh() }
-            if place.isTalk, activeMachineIsReached {
-                await loadBrief()
-                if briefStatus.isPreparing { briefRetryCount &+= 1 }
-            }
         }
         .task(id: talkPollKey) {
             guard case .active(let machine, let epoch, _) = talkPollKey else { return }

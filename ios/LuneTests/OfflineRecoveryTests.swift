@@ -1,5 +1,6 @@
 import Foundation
 import LunePhone
+import SwiftUI
 import Testing
 
 @testable import Lune
@@ -313,5 +314,58 @@ extension OfflineRecoveryTests {
             #expect(thread.outbox.typed == "ship the fix")
             #expect(thread.outbox.outgoing == .typing)
         }
+    }
+
+    @Test func offlineHostBannerRetryFiresLightImpactHapticWhenEligible() {
+        let unreached = AwayMachine(name: "mac", via: "hub", status: offlineAway)
+        var retried: [String] = []
+        let banner = OfflineHostBanner(away: unreached, switchAction: nil) { retried.append($0) }
+        let sensory = SensoryBus()
+
+        #expect(banner.triggerRetry(directReach: offline, sensory: sensory))
+        #expect(retried == ["hub"])
+        #expect(sensory.cue.feedback == .impact(weight: .light))
+    }
+
+    @Test func offlineHostBannerRetryEmitsNoHapticWhenHiddenOrIneligible() {
+        let unreached = AwayMachine(name: "mac", via: "hub", status: offlineAway)
+        let reaching = AwayMachine(name: "mac", via: "hub", status: .reaching)
+        let switchAction = HostSwitchAction(target: "linux") {}
+        var retried: [String] = []
+
+        let unreachedBanner = OfflineHostBanner(away: unreached, switchAction: nil) {
+            retried.append($0)
+        }
+        let reachingBanner = OfflineHostBanner(away: reaching, switchAction: nil) {
+            retried.append($0)
+        }
+        let switchBanner = OfflineHostBanner(away: unreached, switchAction: switchAction) {
+            retried.append($0)
+        }
+
+        let cases: [(OfflineHostBanner, Reached?)] = [
+            (unreachedBanner, .reached),
+            (unreachedBanner, .reaching),
+            (unreachedBanner, nil),
+            (reachingBanner, offline),
+            (reachingBanner, .reaching),
+            (switchBanner, offline),
+        ]
+
+        for (banner, directReach) in cases {
+            let sensory = SensoryBus()
+            #expect(!banner.triggerRetry(directReach: directReach, sensory: sensory))
+            #expect(sensory.cue == SensoryCue())
+        }
+        #expect(retried.isEmpty)
+    }
+
+    @Test func offlineHostBannerCapsEmbeddedReachWordsDetailHeight() {
+        let unreached = AwayMachine(name: "mac", via: "mac", status: offlineAway)
+        let banner = OfflineHostBanner(away: unreached, switchAction: nil) { _ in }
+        let unconstrained = ReachWords(reached: offline, via: "mac")
+
+        #expect(banner.reachWords.detailMaxHeight == OfflineHostBanner.detailMaxHeight)
+        #expect(unconstrained.detailMaxHeight == nil)
     }
 }
