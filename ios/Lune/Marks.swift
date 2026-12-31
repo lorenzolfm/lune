@@ -23,23 +23,20 @@ struct StatusDot: View {
     }
 }
 
-enum PillShape: Equatable {
+enum PillShape {
     case capsule
-    case roundedRectangle(cornerRadius: CGFloat)
+    case roundedRectangle
 
     init(for dynamicTypeSize: DynamicTypeSize) {
-        self =
-            dynamicTypeSize.isAccessibilitySize
-            ? .roundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius)
-            : .capsule
+        self = dynamicTypeSize.isAccessibilitySize ? .roundedRectangle : .capsule
     }
 
     var anyShape: AnyShape {
         switch self {
         case .capsule:
             AnyShape(Capsule())
-        case .roundedRectangle(let cornerRadius):
-            AnyShape(RoundedRectangle(cornerRadius: cornerRadius))
+        case .roundedRectangle:
+            AnyShape(RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius))
         }
     }
 }
@@ -77,17 +74,13 @@ struct WorkBadgeChip: View {
     let badge: WorkBadge
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    static func pillShape(for dynamicTypeSize: DynamicTypeSize) -> PillShape {
-        PillShape(for: dynamicTypeSize)
-    }
-
     var body: some View {
         Text(badge.text)
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .foregroundStyle(badge.tone.foreground)
-            .background(badge.tone.background, in: Self.pillShape(for: dynamicTypeSize).anyShape)
+            .background(badge.tone.background, in: PillShape(for: dynamicTypeSize).anyShape)
             .fixedSize(horizontal: false, vertical: true)
     }
 }

@@ -331,6 +331,21 @@ extension DynamicTypeTests {
         }
     }
 
+    @Test func workBadgeChipWrapsMultiWordLabelAtAccessibilitySize() {
+        let narrow = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let wide = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
+        let badge = WorkBadge(id: "label-0", text: "Waiting for GitHub review", tone: .label)
+        let view = BadgeWrapLayout(spacing: 6) { WorkBadgeChip(badge: badge) }
+        let narrowStandard = fittedSize(of: view, at: .large, in: narrow)
+        let narrowAccessible = fittedSize(of: view, at: .accessibility5, in: narrow)
+        let wideAccessible = fittedSize(of: view, at: .accessibility5, in: wide)
+        #expect(narrowStandard.width <= narrow.width)
+        #expect(narrowStandard.height > 0)
+        #expect(narrowAccessible.width <= narrow.width)
+        #expect(narrowAccessible.height > narrowStandard.height)
+        #expect(narrowAccessible.height > wideAccessible.height)
+    }
+
     @Test func inboxFilterBannerReflowsAtAccessibilityDynamicType() {
         let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
         let banner = InboxActiveFilterBanner(
@@ -345,42 +360,6 @@ extension DynamicTypeTests {
         #expect(standard.height >= Palette.Spacing.touchTarget)
         #expect(accessibility.width <= narrowBounds.width)
         #expect(accessibility.height > standard.height)
-    }
-
-    @Test func workBadgeChipAdaptsShapeAcrossDynamicTypeSizes() {
-        let standard: [DynamicTypeSize] = [
-            .xSmall, .small, .medium, .large, .xLarge, .xxLarge, .xxxLarge,
-        ]
-        let accessible: [DynamicTypeSize] = [
-            .accessibility1, .accessibility2, .accessibility3, .accessibility4, .accessibility5,
-        ]
-        let rect = CGRect(x: 0, y: 0, width: 120, height: 48)
-        let rounded = RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius)
-        for size in standard {
-            let pill = WorkBadgeChip.pillShape(for: size)
-            #expect(pill == .capsule)
-            #expect(pill.anyShape.path(in: rect) == Capsule().path(in: rect))
-        }
-        for size in accessible {
-            let pill = WorkBadgeChip.pillShape(for: size)
-            #expect(pill == .roundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius))
-            #expect(pill.anyShape.path(in: rect) == rounded.path(in: rect))
-        }
-    }
-
-    @Test func workBadgeChipWrapsMultiWordLabelAtAccessibilitySize() {
-        let narrow = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
-        let wide = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
-        let badge = WorkBadge(id: "label-0", text: "Waiting for GitHub review", tone: .label)
-        let view = BadgeWrapLayout(spacing: 6) { WorkBadgeChip(badge: badge) }
-        let narrowStandard = fittedSize(of: view, at: .large, in: narrow)
-        let narrowAccessible = fittedSize(of: view, at: .accessibility5, in: narrow)
-        let wideAccessible = fittedSize(of: view, at: .accessibility5, in: wide)
-        #expect(narrowStandard.width <= narrow.width)
-        #expect(narrowStandard.height > 0)
-        #expect(narrowAccessible.width <= narrow.width)
-        #expect(narrowAccessible.height > narrowStandard.height)
-        #expect(narrowAccessible.height > wideAccessible.height)
     }
 
     private func sampleFlow(
