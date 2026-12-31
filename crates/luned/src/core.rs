@@ -672,10 +672,12 @@ impl AllSnapshot {
             .list()
             .iter()
             .find(|remote| remote.destination == destination.as_str())?;
-        let api::remote::Reached::Host(host) = remote.reached.as_ref()? else {
-            return None;
+        let projects = match remote.reached.as_ref()? {
+            api::remote::Reached::Host(host) => host.projects.as_ref()?,
+            api::remote::Reached::Unreached(unreached) => unreached.projects.as_ref()?,
+            api::remote::Reached::Reaching(()) | api::remote::Reached::Here(()) => return None,
         };
-        let api::projects::Held::Kept(kept) = host.projects.as_ref()?.held.as_ref()? else {
+        let api::projects::Held::Kept(kept) = projects.held.as_ref()? else {
             return None;
         };
         Some(&kept.projects)

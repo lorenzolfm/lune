@@ -3630,7 +3630,7 @@ mod tests {
             IssueRepositoriesRequest, On, PruneRequest, PrunesRequest, RebaseRequest,
         };
         use crate::core::{self, Command, Wakes};
-        use crate::remote::{Bridges, Destination, Line, Named, Reached, TestBridge};
+        use crate::remote::{Bridges, Destination, Failed, Line, Named, Reached, TestBridge};
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3700,6 +3700,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
+            let remote_projects = remote_host.projects.clone();
             let (answer, answered) = tokio::sync::oneshot::channel();
             core.send(Command::Remote {
                 destination: far.clone(),
@@ -3881,6 +3882,38 @@ mod tests {
                 .await
                 .expect("a chat runs no tools, so it crosses the bridge");
             assert_eq!(calls.load(Ordering::SeqCst), 9);
+
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            core.send(Command::Remote {
+                destination: far.clone(),
+                reached: Reached::Unreached {
+                    since: SystemTime::now(),
+                    failed: Failed::lost("the bridge dropped".to_owned()),
+                    projects: remote_projects,
+                },
+                answer,
+            })
+            .unwrap();
+            answered.await.unwrap();
+            device
+                .issue_repositories(IssueRepositoriesRequest {
+                    on: on_far(),
+                    dir: "/remote/app".to_owned(),
+                })
+                .await
+                .expect("a dropped machine still serves the projects last heard");
+            assert_eq!(calls.load(Ordering::SeqCst), 10);
+            assert_eq!(
+                device
+                    .issue_repositories(IssueRepositoriesRequest {
+                        on: on_far(),
+                        dir: "/remote/secret".to_owned(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
 
             let (answer, answered) = tokio::sync::oneshot::channel();
             core.send(Command::Remote {
