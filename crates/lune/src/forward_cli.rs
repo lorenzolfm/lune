@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::io::{self, Write as _};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::{Command as Process, ExitCode, Stdio};
@@ -221,7 +222,9 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
     match result {
         Ok(code) => code,
         Err(why) => {
-            eprintln!("lune: {why}");
+            if let Err(error) = writeln!(io::stderr().lock(), "lune: {why}") {
+                luned::log::say(&format!("writing forward error: {error}"));
+            }
             ExitCode::FAILURE
         }
     }
@@ -344,24 +347,17 @@ mod active_forwards {
 mod targets {
     use luned::{Destination, HOSTS_MAX};
 
+    pub(super) struct ReachedHosts(Vec<Destination>);
+
     pub(super) enum Destinations {
-        Single(Destination),
-        Reached(Vec<Destination>),
+        Explicit(Destination),
+        Reached(ReachedHosts),
     }
 
     impl Destinations {
-        pub(super) fn single(destination: Destination) -> Self {
-            const { assert!(HOSTS_MAX >= 1) };
-            Self::Single(destination)
-        }
-
         pub(super) fn from_reached(destinations: Vec<Destination>) -> Option<Self> {
             assert!(destinations.len() <= HOSTS_MAX);
-            (!destinations.is_empty()).then_some(Self::Reached(destinations))
-        }
-
-        pub(super) fn fail_fast_on_host_error(&self) -> bool {
-            matches!(self, Self::Single(_))
+            (!destinations.is_empty()).then_some(Self::Reached(ReachedHosts(destinations)))
         }
 
         pub(super) fn len(&self) -> usize {
@@ -370,15 +366,15 @@ mod targets {
 
         pub(super) fn as_slice(&self) -> &[Destination] {
             match self {
-                Self::Single(destination) => std::slice::from_ref(destination),
-                Self::Reached(destinations) => destinations,
+                Self::Explicit(destination) => std::slice::from_ref(destination),
+                Self::Reached(ReachedHosts(destinations)) => destinations,
             }
         }
 
         pub(super) fn into_vec(self) -> Vec<Destination> {
             match self {
-                Self::Single(destination) => vec![destination],
-                Self::Reached(destinations) => destinations,
+                Self::Explicit(destination) => vec![destination],
+                Self::Reached(ReachedHosts(destinations)) => destinations,
             }
         }
     }
@@ -405,12 +401,6 @@ enum PortsFetch {
     },
 }
 
-struct RenderedPorts {
-    warnings: Vec<String>,
-    lines: Vec<String>,
-    all_failed: bool,
-}
-
 async fn fetch_ports<F, FutF, P, FutP>(
     destinations: Destinations,
     in_flight_max: NonZeroUsize,
@@ -424,7 +414,6 @@ where
     FutP: Future<Output = Result<Vec<ListeningPort>, String>> + Send + 'static,
 {
     let limit = in_flight_max.get();
-    let fail_fast_on_host_error = destinations.fail_fast_on_host_error();
     let mut forwards_source = Some(list_forwards);
     let mut pending = std::iter::once(PortsTask::Forwards)
         .chain((0..destinations.len()).map(PortsTask::ListeningPorts));
@@ -467,14 +456,10 @@ where
                 assert!(previous.is_none(), "list_forwards runs once");
             }
             PortsFetch::ListeningPorts { index, result } => {
-                let outcome = match result {
-                    Ok(ports) => Ok(ports),
-                    Err(why) if fail_fast_on_host_error => {
-                        return Err(format!("{}: {why}", destinations.as_slice()[index]));
-                    }
-                    Err(why) => Err(why),
-                };
-                let previous = parsed_ports[index].replace(outcome);
+                if let (Destinations::Explicit(destination), Err(why)) = (&destinations, &result) {
+                    return Err(format!("{destination}: {why}"));
+                }
+                let previous = parsed_ports[index].replace(result);
                 assert!(previous.is_none(), "each destination is queried once");
             }
         }
@@ -503,24 +488,31 @@ where
     })
 }
 
-fn render_ports(snapshot: &PortsSnapshot) -> RenderedPorts {
-    let mut warnings = Vec::new();
+fn write_ports(
+    snapshot: &PortsSnapshot,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> io::Result<ExitCode> {
+    assert_ne!(snapshot.by_destination.len(), 0);
+    assert!(snapshot.by_destination.len() <= HOSTS_MAX);
     if let Some(warning) = snapshot.active.truncation_warning() {
-        warnings.push(warning);
+        writeln!(stderr, "{warning}")?;
     }
-    let mut lines = Vec::new();
-    let mut succeeded = false;
+    let mut listings = Vec::with_capacity(snapshot.by_destination.len());
     for (destination, outcome) in &snapshot.by_destination {
-        let ports = match outcome {
-            Ok(ports) => {
-                succeeded = true;
-                ports
-            }
-            Err(why) => {
-                warnings.push(format!("lune: {destination}: {why}"));
-                continue;
-            }
-        };
+        match outcome {
+            Ok(ports) => listings.push((destination, ports)),
+            Err(why) => writeln!(stderr, "lune: {destination}: {why}")?,
+        }
+    }
+    if listings.is_empty() {
+        return Ok(ExitCode::FAILURE);
+    }
+    if listings.iter().all(|(_, ports)| ports.is_empty()) {
+        writeln!(stdout, "no listening ports found")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    for (destination, ports) in listings {
         for port in ports {
             let target_host = port.bind_address.remote_host();
             let forwarded = snapshot.active.entries().iter().find(|forward| {
@@ -528,26 +520,22 @@ fn render_ports(snapshot: &PortsSnapshot) -> RenderedPorts {
                     && forward.remote_host == target_host
                     && forward.remote_port == port.port
             });
-            lines.push(format_port_row(destination, port, forwarded));
+            writeln!(stdout, "{}", format_port_row(destination, port, forwarded))?;
         }
     }
-    let all_failed = !succeeded && !snapshot.by_destination.is_empty();
-    if !all_failed && lines.is_empty() {
-        lines.push("no listening ports found".to_owned());
-    }
-    RenderedPorts {
-        warnings,
-        lines,
-        all_failed,
-    }
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<ExitCode, String> {
     let Some(destinations) = (match machine {
-        Some(destination) => Some(Destinations::single(destination.clone())),
+        Some(destination) => Some(Destinations::Explicit(destination.clone())),
         None => Destinations::from_reached(reached_remotes(&daemon).await?),
     }) else {
-        println!("no reached remote machines (run `lune ssh <host>` first)");
+        writeln!(
+            io::stdout().lock(),
+            "no reached remote machines (run `lune ssh <host>` first)"
+        )
+        .map_err(|error| format!("writing listening ports: {error}"))?;
         return Ok(ExitCode::SUCCESS);
     };
     let forwards_daemon = daemon.clone();
@@ -580,17 +568,12 @@ async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<ExitCode
         },
     )
     .await?;
-    let rendered = render_ports(&snapshot);
-    for warning in rendered.warnings {
-        eprintln!("{warning}");
-    }
-    for line in rendered.lines {
-        println!("{line}");
-    }
-    if rendered.all_failed {
-        return Ok(ExitCode::FAILURE);
-    }
-    Ok(ExitCode::SUCCESS)
+    write_ports(
+        &snapshot,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+    )
+    .map_err(|error| format!("writing listening ports: {error}"))
 }
 
 async fn close(
@@ -751,6 +734,23 @@ mod tests {
         Destinations::from_reached(names.iter().map(|name| destination(name)).collect()).unwrap()
     }
 
+    struct PortsOutput {
+        code: ExitCode,
+        stdout: String,
+        stderr: String,
+    }
+
+    fn ports_output(snapshot: &PortsSnapshot) -> PortsOutput {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = write_ports(snapshot, &mut stdout, &mut stderr).unwrap();
+        PortsOutput {
+            code,
+            stdout: String::from_utf8(stdout).unwrap(),
+            stderr: String::from_utf8(stderr).unwrap(),
+        }
+    }
+
     fn sample_port(port: u16, process: &str) -> ListeningPort {
         ListeningPort {
             port: Port::new(port).unwrap(),
@@ -906,72 +906,56 @@ mod tests {
 
             assert_eq!(peak_in_flight.load(Ordering::SeqCst), ASKED_MAX);
 
-            let rendered = render_ports(&snapshot);
-            assert_eq!(rendered.warnings, Vec::<String>::new());
-            assert!(!rendered.all_failed);
-            assert_eq!(rendered.lines.len(), total_hosts);
+            let output = ports_output(&snapshot);
+            assert_eq!(output.code, ExitCode::SUCCESS);
+            assert_eq!(output.stderr, "");
+            let lines: Vec<_> = output.stdout.lines().collect();
+            assert_eq!(lines.len(), total_hosts);
             for index in 1..=total_hosts {
                 let prefix = format!("host{index}  :{}", 3000 + index);
                 assert!(
-                    rendered.lines[index - 1].starts_with(&prefix),
+                    lines[index - 1].starts_with(&prefix),
                     "expected {prefix} at index {}, got {}",
                     index - 1,
-                    rendered.lines[index - 1]
+                    lines[index - 1]
                 );
             }
-            assert!(rendered.lines[1].contains("http://localhost:14002"));
+            assert!(lines[1].contains("http://localhost:14002"));
         });
     }
 
     #[test]
     fn fetch_ports_keeps_healthy_hosts_and_warns_on_multi_host_errors() {
         luned::tasks::shared().block_on(async {
-            let total_hosts = ASKED_MAX + 1;
-            let remotes: Vec<Destination> = (1..=total_hosts)
-                .map(|index| destination(&format!("host-{index}")))
-                .collect();
-            let first_wave = Arc::new(Barrier::new(ASKED_MAX));
-            let queued_started = Arc::new(AtomicBool::new(false));
-            let queued_name = format!("host-{total_hosts}");
+            let limit = NonZeroUsize::new(3).unwrap();
+            let healthy = Arc::new(Barrier::new(limit.get()));
 
             let snapshot = lune_waits::awaited(
-                "multi-host errors keep healthy and queued hosts running",
+                "failed hosts free slots while the forwards and healthy host wait for delta",
                 fetch_ports(
-                    Destinations::from_reached(remotes).unwrap(),
-                    ASKED_LIMIT,
+                    destinations(&["alpha", "beta", "gamma", "delta"]),
+                    limit,
                     || {
-                        let first_wave = Arc::clone(&first_wave);
+                        let healthy = Arc::clone(&healthy);
                         async move {
-                            first_wave.wait().await;
+                            healthy.wait().await;
                             ActiveForwards::parse_api(&[
-                                sample_forward(1, "host-2", 3002, 14002).to_api()
+                                sample_forward(1, "beta", 3002, 14002).to_api()
                             ])
                         }
                     },
                     |host| {
-                        let first_wave = Arc::clone(&first_wave);
-                        let queued_started = Arc::clone(&queued_started);
-                        let queued_name = queued_name.clone();
+                        let healthy = Arc::clone(&healthy);
                         async move {
-                            let index: usize = host
-                                .as_str()
-                                .strip_prefix("host-")
-                                .unwrap()
-                                .parse()
-                                .unwrap();
-                            if index < ASKED_MAX {
-                                first_wave.wait().await;
-                            }
-                            if host.as_str() == "host-1" {
-                                Err("connection refused".to_owned())
-                            } else if index == ASKED_MAX {
-                                Err("timed out".to_owned())
-                            } else {
-                                if host.as_str() == queued_name {
-                                    queued_started.store(true, Ordering::SeqCst);
-                                }
-                                Ok(vec![sample_port(3000 + index as u16, host.as_str())])
-                            }
+                            let port = match host.as_str() {
+                                "alpha" => return Err("connection refused".to_owned()),
+                                "beta" => 3002,
+                                "gamma" => return Err("timed out".to_owned()),
+                                "delta" => 3004,
+                                _ => panic!("unexpected host {host}"),
+                            };
+                            healthy.wait().await;
+                            Ok(vec![sample_port(port, host.as_str())])
                         }
                     },
                 ),
@@ -979,35 +963,22 @@ mod tests {
             .await
             .unwrap();
 
-            assert!(
-                queued_started.load(Ordering::SeqCst),
-                "queued hosts beyond the first wave must still run after a host error"
-            );
-
-            let rendered = render_ports(&snapshot);
-            assert!(!rendered.all_failed);
+            let output = ports_output(&snapshot);
+            assert_eq!(output.code, ExitCode::SUCCESS);
             assert_eq!(
-                rendered.warnings,
-                vec![
-                    "lune: host-1: connection refused".to_owned(),
-                    format!("lune: host-{ASKED_MAX}: timed out"),
-                ]
+                output.stderr,
+                "lune: alpha: connection refused\nlune: gamma: timed out\n"
             );
-            assert_eq!(rendered.lines.len(), total_hosts - 2);
-            assert!(rendered.lines[0].starts_with("host-2  :3002"));
-            assert!(rendered.lines[0].contains("http://localhost:14002"));
-            assert!(
-                rendered
-                    .lines
-                    .last()
-                    .unwrap()
-                    .starts_with(&format!("host-{total_hosts}  :{}", 3000 + total_hosts))
-            );
+            let lines: Vec<_> = output.stdout.lines().collect();
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].starts_with("beta  :3002"));
+            assert!(lines[0].contains("http://localhost:14002"));
+            assert!(lines[1].starts_with("delta  :3004"));
         });
     }
 
     #[test]
-    fn render_ports_handles_partial_empty_and_all_hosts_failed() {
+    fn write_ports_distinguishes_empty_success_from_all_hosts_failed() {
         luned::tasks::shared().block_on(async {
             let partial_empty = fetch_ports(
                 destinations(&["alpha", "beta"]),
@@ -1024,13 +995,10 @@ mod tests {
             .await
             .unwrap();
 
-            let rendered = render_ports(&partial_empty);
-            assert!(!rendered.all_failed);
-            assert_eq!(
-                rendered.warnings,
-                vec!["lune: alpha: connection refused".to_owned()]
-            );
-            assert_eq!(rendered.lines, vec!["no listening ports found".to_owned()]);
+            let output = ports_output(&partial_empty);
+            assert_eq!(output.code, ExitCode::SUCCESS);
+            assert_eq!(output.stderr, "lune: alpha: connection refused\n");
+            assert_eq!(output.stdout, "no listening ports found\n");
 
             let all_failed = fetch_ports(
                 destinations(&["alpha", "beta"]),
@@ -1047,16 +1015,13 @@ mod tests {
             .await
             .unwrap();
 
-            let rendered = render_ports(&all_failed);
-            assert!(rendered.all_failed);
+            let output = ports_output(&all_failed);
+            assert_eq!(output.code, ExitCode::FAILURE);
             assert_eq!(
-                rendered.warnings,
-                vec![
-                    "lune: alpha: connection refused".to_owned(),
-                    "lune: beta: timed out".to_owned(),
-                ]
+                output.stderr,
+                "lune: alpha: connection refused\nlune: beta: timed out\n"
             );
-            assert_eq!(rendered.lines, Vec::<String>::new());
+            assert_eq!(output.stdout, "");
         });
     }
 
@@ -1070,7 +1035,7 @@ mod tests {
             let error = lune_waits::awaited(
                 "single-machine error cancels in-flight forwards query",
                 fetch_ports(
-                    Destinations::single(destination("host-1")),
+                    Destinations::Explicit(destination("host-1")),
                     ASKED_LIMIT,
                     || {
                         let both_started = Arc::clone(&both_started);
@@ -1168,7 +1133,7 @@ mod tests {
             );
 
             let parse_error = fetch_ports(
-                Destinations::single(destination("bad-host")),
+                Destinations::Explicit(destination("bad-host")),
                 ASKED_LIMIT,
                 || async { ActiveForwards::parse_api(&[]) },
                 |_| async {
@@ -1199,7 +1164,7 @@ mod tests {
         let panicked = std::panic::catch_unwind(|| {
             luned::tasks::shared().block_on(async {
                 let _ = fetch_ports(
-                    Destinations::single(destination("boom")),
+                    Destinations::Explicit(destination("boom")),
                     ASKED_LIMIT,
                     || async { ActiveForwards::parse_api(&[]) },
                     |_| async { panic!("simulated port query panic") },
@@ -1214,7 +1179,23 @@ mod tests {
     }
 
     #[test]
-    fn render_ports_handles_empty_results_and_forwards_max_warning() {
+    fn write_ports_propagates_output_errors() {
+        let snapshot = PortsSnapshot {
+            active: ActiveForwards::parse_api(&[]).unwrap(),
+            by_destination: vec![
+                (destination("alpha"), Err("timed out".to_owned())),
+                (destination("beta"), Ok(vec![sample_port(3000, "node")])),
+            ],
+        };
+        let mut full = &mut [][..];
+        let error = write_ports(&snapshot, &mut full, &mut io::sink()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        let error = write_ports(&snapshot, &mut io::sink(), &mut full).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn write_ports_preserves_truncation_warning_on_empty_success_and_host_error() {
         luned::tasks::shared().block_on(async {
             let forwards: Vec<_> = (1..=(FORWARDS_MAX + 2))
                 .map(|index| {
@@ -1228,22 +1209,38 @@ mod tests {
                 })
                 .collect();
 
-            let snapshot = fetch_ports(
+            let empty = fetch_ports(
                 destinations(&["alpha", "beta"]),
                 ASKED_LIMIT,
-                move || async move { ActiveForwards::parse_api(&forwards) },
+                || std::future::ready(ActiveForwards::parse_api(&forwards)),
                 |_| async { Ok(vec![]) },
             )
             .await
             .unwrap();
-
-            let rendered = render_ports(&snapshot);
-            assert!(!rendered.all_failed);
+            let output = ports_output(&empty);
+            assert_eq!(output.code, ExitCode::SUCCESS);
             assert_eq!(
-                rendered.warnings,
-                vec!["lune: showing first 32 of 34 active forwards".to_owned()]
+                output.stderr,
+                "lune: showing first 32 of 34 active forwards\n"
             );
-            assert_eq!(rendered.lines, vec!["no listening ports found".to_owned()]);
+            assert_eq!(output.stdout, "no listening ports found\n");
+
+            let snapshot = fetch_ports(
+                destinations(&["alpha"]),
+                ASKED_LIMIT,
+                move || async move { ActiveForwards::parse_api(&forwards) },
+                |_| async { Err("timed out".to_owned()) },
+            )
+            .await
+            .unwrap();
+
+            let output = ports_output(&snapshot);
+            assert_eq!(output.code, ExitCode::FAILURE);
+            assert_eq!(
+                output.stderr,
+                "lune: showing first 32 of 34 active forwards\nlune: alpha: timed out\n"
+            );
+            assert_eq!(output.stdout, "");
         });
     }
 }
