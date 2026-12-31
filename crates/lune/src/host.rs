@@ -18802,9 +18802,10 @@ impl App {
             let (folder, events) = (self.luned.clone(), &self.events);
             let (number, on) = (self.shown_number_dropped + 1, on.clone());
             let runs_in = self.runs_in;
-            let (started, shown) = Viewed::start(
+            let (mut started, shown) = Viewed::start(
                 number, folder, on, worktree, size, greeting, runs_in, events,
             );
+            started.focus(self.focused && self.reported == Reported::Focused);
             self.replace_right(Right::Worktree(started));
             shown
         };

@@ -663,6 +663,7 @@ pub fn start(
                     statuses_version: 0,
                     resumes: Resumes::new(ProgramResumes::new(token, pid.get(), pty_device)),
                     last_input_told: None,
+                    focus_told: false,
                     input_watermarks: InputWatermarks::default(),
                 };
                 let failed = match panics::contained(|| thread.run()) {
@@ -812,6 +813,7 @@ impl InputWatermarks {
 enum Does {
     Write(Vec<u8>),
     Scroll(isize),
+    Focus(bool),
     Nothing,
 }
 
@@ -857,6 +859,7 @@ struct Thread {
     statuses_version: u64,
     resumes: Resumes,
     last_input_told: Option<Instant>,
+    focus_told: bool,
     input_watermarks: InputWatermarks,
 }
 
@@ -1522,7 +1525,6 @@ impl Thread {
             Err(_) => return Ok(Held::LetGo),
         }
         let Wanted { size, viewers } = self.wants.borrow_and_update().clone();
-        let was_focused = self.any_focused();
         self.watchers
             .retain(|watcher| viewers.iter().any(|it| it.client == watcher.viewer.client));
         for viewer in viewers.iter().cloned() {
@@ -1571,7 +1573,7 @@ impl Thread {
             viewers.len(),
             "a watcher for each viewer the model wants"
         );
-        self.focus_changed(was_focused)?;
+        self.tell_focus()?;
         self.resized(size)?;
         Ok(Held::Still)
     }
@@ -1694,7 +1696,7 @@ impl Thread {
             );
             match self.does(input).map_err(failed)? {
                 Does::Write(written) => bytes.extend(written),
-                Does::Scroll(_) | Does::Nothing => {}
+                Does::Scroll(_) | Does::Focus(_) | Does::Nothing => {}
             }
         }
         let terminal = self.key.id;
@@ -1783,33 +1785,22 @@ impl Thread {
         self.mux.input_seen(self.key.id, SystemTime::now());
     }
 
-    fn any_focused(&self) -> bool {
-        self.watchers.iter().any(|watcher| watcher.focused)
-    }
-
-    fn focus_changed(&mut self, was_focused: bool) -> io::Result<bool> {
-        let now_focused = self.any_focused();
-        if now_focused == was_focused {
-            return Ok(true);
+    fn tell_focus(&mut self) -> io::Result<()> {
+        let focused = self.watchers.iter().any(|watcher| watcher.focused);
+        if focused == self.focus_told {
+            return Ok(());
         }
-        let bytes = self.screen.focus(now_focused).map_err(io::Error::other)?;
-        if bytes.is_empty() {
-            return Ok(true);
-        }
-        let terminal = self.key.id;
-        let mut wrote = false;
-        if let Program::Runs(running) = &mut self.program {
-            match type_into(terminal, &running.pty, &mut running.unread, &bytes) {
-                Ok(()) => wrote = true,
-                Err(refused) => {
-                    eprintln!(
-                        "lune-mux: {}: input dropped",
-                        refused_text(terminal, refused)
-                    );
-                }
+        let bytes = self.screen.focus(focused).map_err(io::Error::other)?;
+        if !bytes.is_empty() {
+            let Program::Runs(running) = &mut self.program else {
+                return Ok(());
+            };
+            if type_into(self.key.id, &running.pty, &mut running.unread, &bytes).is_err() {
+                return Ok(());
             }
         }
-        Ok(wrote)
+        self.focus_told = focused;
+        Ok(())
     }
 
     fn queue_input_ack(&mut self, client: ClientId, ack_seq: u64) {
@@ -1863,45 +1854,43 @@ impl Thread {
                 return Ok(());
             }
         }
-        let applied = if let Input::Focus(focused) = input {
-            let was_focused = self.any_focused();
-            if let Some(watcher) = self.watcher(client) {
-                watcher.focused = focused;
-                self.focus_changed(was_focused)?
-            } else {
-                false
-            }
-        } else {
-            let typed = input.types();
-            if typed {
-                self.back(client, None);
-            }
-            match self.does(input).map_err(io::Error::other)? {
-                Does::Write(bytes) => {
-                    let terminal = self.key.id;
-                    let mut wrote = false;
-                    if let Program::Runs(running) = &mut self.program {
-                        match type_into(terminal, &running.pty, &mut running.unread, &bytes) {
-                            Ok(()) => wrote = true,
-                            Err(refused) => {
-                                eprintln!(
-                                    "lune-mux: {}: input dropped",
-                                    refused_text(terminal, refused)
-                                );
-                            }
+        let typed = input.types();
+        if typed {
+            self.back(client, None);
+        }
+        let applied = match self.does(input).map_err(io::Error::other)? {
+            Does::Write(bytes) => {
+                let terminal = self.key.id;
+                let mut wrote = false;
+                if let Program::Runs(running) = &mut self.program {
+                    match type_into(terminal, &running.pty, &mut running.unread, &bytes) {
+                        Ok(()) => wrote = true,
+                        Err(refused) => {
+                            eprintln!(
+                                "lune-mux: {}: input dropped",
+                                refused_text(terminal, refused)
+                            );
                         }
                     }
-                    if typed && wrote {
-                        self.note_input();
-                    }
-                    wrote
                 }
-                Does::Scroll(rows) => {
-                    self.back(client, Some(rows));
+                if typed && wrote {
+                    self.note_input();
+                }
+                wrote
+            }
+            Does::Scroll(rows) => {
+                self.back(client, Some(rows));
+                true
+            }
+            Does::Focus(focused) => match self.watcher(client) {
+                Some(watcher) => {
+                    watcher.focused = focused;
+                    self.tell_focus()?;
                     true
                 }
-                Does::Nothing => true,
-            }
+                None => false,
+            },
+            Does::Nothing => true,
         };
         if let Some(seq) = seq {
             if applied {
@@ -1944,7 +1933,8 @@ impl Thread {
                 column,
                 row,
             } if within(column, row) => wheeled(screen, wheel, mods, column, row)?,
-            Input::Focus(_) | Input::Mouse { .. } | Input::Wheel { .. } => Does::Nothing,
+            Input::Focus(focused) => Does::Focus(focused),
+            Input::Mouse { .. } | Input::Wheel { .. } => Does::Nothing,
             Input::Scroll(rows) => {
                 Does::Scroll(isize::try_from(rows).expect("an i32 fits in an isize"))
             }
@@ -2154,10 +2144,9 @@ impl Thread {
     }
 
     fn frame(&mut self) -> io::Result<()> {
-        let was_focused = self.any_focused();
         self.watchers
             .retain(|watcher| !watcher.viewer.frames.is_closed());
-        self.focus_changed(was_focused)?;
+        self.tell_focus()?;
         if self.watchers.is_empty() {
             self.dirty = false;
             return Ok(());
@@ -3176,6 +3165,7 @@ mod tests {
                 None,
             )),
             last_input_told: None,
+            focus_told: false,
             input_watermarks: InputWatermarks::default(),
         }
     }
@@ -4339,6 +4329,35 @@ mod tests {
         thread.frame().unwrap();
         assert!(thread.watchers.is_empty());
         assert_eq!(take_unread(&mut thread), b"\x1b[O");
+    }
+
+    #[test]
+    fn focus_a_full_program_refuses_is_told_once_it_reads() {
+        let size = Size::new(16, 4).unwrap();
+        let (mut thread, wanted) = running_test_thread(size);
+        thread.screen.write(b"\x1b[?1004h").unwrap();
+        let client = ClientId::next(&mut None);
+        let (viewer, _rx) = make_viewer(client, &mut None);
+        wanted
+            .send(Wanted {
+                size,
+                viewers: Arc::from(vec![viewer]),
+            })
+            .unwrap();
+        assert_eq!(thread.want().unwrap(), Held::Still);
+        let Program::Runs(running) = &mut thread.program else {
+            panic!("expected running program");
+        };
+        let full = vec![b'x'; crate::unread::TYPED_BYTES_MAX];
+        running.unread.type_in(&full).unwrap();
+
+        thread.input(client, Input::Focus(true), None).unwrap();
+        assert_eq!(take_unread(&mut thread), full);
+
+        thread.frame().unwrap();
+        assert_eq!(take_unread(&mut thread), b"\x1b[I");
+        thread.frame().unwrap();
+        assert_eq!(take_unread(&mut thread), b"");
     }
 
     #[test]
