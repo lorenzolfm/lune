@@ -155,20 +155,27 @@ pub enum Trigger {
 
 #[derive(Debug)]
 struct Hearing {
-    key: Key,
+    capture: Capture,
     stopping: Stopping,
-    model: Model,
-    levels: Vec<f32>,
     words: String,
     skills: Skills,
     listening: Listening,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
+enum Capture {
+    Live {
+        key: Key,
+        model: Model,
+        levels: Vec<f32>,
+    },
+    Done(Ending),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Key {
     Down(Instant),
     Tapped,
-    Done(Ending),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,10 +211,12 @@ impl Dictation {
             Trigger::Toggle => Key::Tapped,
         };
         let hearing = Hearing {
-            key,
+            capture: Capture::Live {
+                key,
+                model: Model::Opening,
+                levels: Vec::new(),
+            },
             stopping,
-            model: Model::Opening,
-            levels: Vec::new(),
             words: String::new(),
             skills,
             listening,
@@ -304,10 +313,13 @@ impl Dictation {
         if pressed && closes {
             return Keyed::Close;
         }
-        match (&hearing.key, key.kind) {
+        let Capture::Live { key: held, .. } = &mut hearing.capture else {
+            return Keyed::Nothing;
+        };
+        match (*held, key.kind) {
             (Key::Down(down), KeyEventKind::Release) if key.code == KEY.0 => {
-                if now.saturating_duration_since(*down) < TAP {
-                    hearing.key = Key::Tapped;
+                if now.saturating_duration_since(down) < TAP {
+                    *held = Key::Tapped;
                 } else {
                     hearing.finish(hearing.stopped(hearing.words.trim()));
                 }
@@ -331,7 +343,13 @@ impl Dictation {
     #[must_use]
     pub fn unfocused(&mut self) -> bool {
         if let Stage::Hearing(hearing) = &mut self.stage
-            && matches!(hearing.key, Key::Down(_))
+            && matches!(
+                hearing.capture,
+                Capture::Live {
+                    key: Key::Down(_),
+                    ..
+                }
+            )
         {
             hearing.finish(Ending::Writes);
             return true;
@@ -343,20 +361,26 @@ impl Dictation {
         let Stage::Hearing(hearing) = &mut self.stage else {
             return None;
         };
-        match spoken {
-            Spoken::Loading => hearing.model = Model::Loading,
-            Spoken::Listening | Spoken::CutIn => hearing.model = Model::Listening(now),
-            Spoken::Level(level) => {
-                if hearing.levels.len() == LEVELS {
-                    hearing.levels.remove(0);
-                }
-                hearing.levels.push(level);
+        match (spoken, &mut hearing.capture) {
+            (Spoken::Loading, Capture::Live { model, .. }) => *model = Model::Loading,
+            (Spoken::Listening | Spoken::CutIn, Capture::Live { model, .. }) => {
+                *model = Model::Listening(now);
             }
-            Spoken::Words(words) => hearing.words = words,
-            Spoken::Ended(Ok(text)) => {
-                let ending = match &hearing.key {
-                    Key::Done(ending) => ending.clone(),
-                    Key::Down(_) | Key::Tapped => hearing.stopped(text.trim()),
+            (Spoken::Level(level), Capture::Live { levels, .. }) => {
+                if levels.len() == LEVELS {
+                    levels.remove(0);
+                }
+                levels.push(level);
+            }
+            (
+                Spoken::Loading | Spoken::Listening | Spoken::CutIn | Spoken::Level(_),
+                Capture::Done(_),
+            ) => {}
+            (Spoken::Words(words), _) => hearing.words = words,
+            (Spoken::Ended(Ok(text)), capture) => {
+                let ending = match capture {
+                    Capture::Done(ending) => ending.clone(),
+                    Capture::Live { .. } => hearing.stopped(text.trim()),
                 };
                 if hearing.skills == Skills::Finding && named::marked(&text) {
                     self.stage = Stage::Naming { said: text, ending };
@@ -364,7 +388,7 @@ impl Dictation {
                 }
                 return Some(Dictated::of(text, &hearing.skills, &ending));
             }
-            Spoken::Ended(Err(why)) => self.stage = Stage::Wrong(why),
+            (Spoken::Ended(Err(why)), _) => self.stage = Stage::Wrong(why),
         }
         None
     }
@@ -406,13 +430,17 @@ impl Dictation {
         let Stage::Hearing(hearing) = &self.stage else {
             return None;
         };
-        if matches!(hearing.key, Key::Done(_)) {
-            return None;
+        match hearing.capture {
+            Capture::Live {
+                model: Model::Listening(since),
+                ..
+            } => Some(since),
+            Capture::Live {
+                model: Model::Opening | Model::Loading,
+                ..
+            }
+            | Capture::Done(_) => None,
         }
-        let Model::Listening(since) = hearing.model else {
-            return None;
-        };
-        Some(since)
     }
 
     pub fn draw(
@@ -517,8 +545,7 @@ impl Hearing {
     }
 
     fn finish(&mut self, ending: Ending) {
-        self.key = Key::Done(ending);
-        self.levels.clear();
+        self.capture = Capture::Done(ending);
         self.listening.finish();
     }
 
@@ -537,15 +564,17 @@ impl Hearing {
             lines.push(Line::default());
             lines.extend(menu::wrap(&said, inner, Style::new().fg(sidebar::ERROR)));
         }
-        let doing = match self.model {
-            _ if matches!(self.key, Key::Done(_)) => Some(WRITING),
-            Model::Opening => Some("Opening the microphone…"),
-            Model::Loading => Some("Reading the speech model in: go on talking…"),
-            Model::Listening(_) if lines.is_empty() => {
-                lines.push(Line::styled(" Listening…", dim));
-                None
-            }
-            Model::Listening(_) => None,
+        let doing = match &self.capture {
+            Capture::Done(_) => Some(WRITING),
+            Capture::Live { model, .. } => match model {
+                Model::Opening => Some("Opening the microphone…"),
+                Model::Loading => Some("Reading the speech model in: go on talking…"),
+                Model::Listening(_) if lines.is_empty() => {
+                    lines.push(Line::styled(" Listening…", dim));
+                    None
+                }
+                Model::Listening(_) => None,
+            },
         };
         let mut spinner = None;
         if let Some(doing) = doing {
@@ -558,33 +587,34 @@ impl Hearing {
                 spinner = Some(start);
             }
         }
-        let keys = match (&self.key, self.stopping) {
-            (Key::Down(_), Stopping::Writes) => {
-                vec![(Hint::Alt('r'), "Let go to write"), (Hint::Esc, "Cancel")]
+        let (keys, right) = match &self.capture {
+            Capture::Done(_) => (vec![(Hint::Esc, "Cancel")], String::new()),
+            Capture::Live { key, model, levels } => {
+                let keys = match (key, self.stopping) {
+                    (Key::Down(_), Stopping::Writes) => {
+                        vec![(Hint::Alt('r'), "Let go to write"), (Hint::Esc, "Cancel")]
+                    }
+                    (Key::Down(_), Stopping::Sends) => {
+                        vec![(Hint::Alt('r'), "Let go to send"), (Hint::Esc, "Cancel")]
+                    }
+                    (Key::Tapped, Stopping::Writes) => vec![
+                        (Hint::Alt('r'), "Write"),
+                        (Hint::Enter, "Write and send"),
+                        (Hint::Esc, "Cancel"),
+                    ],
+                    (Key::Tapped, Stopping::Sends) => {
+                        vec![(Hint::Alt('r'), "Send"), (Hint::Esc, "Cancel")]
+                    }
+                };
+                let heard = match model {
+                    Model::Listening(since) => now.steady.saturating_duration_since(*since),
+                    Model::Opening | Model::Loading => Duration::ZERO,
+                };
+                let seconds = heard.as_secs();
+                let bars: String = levels.iter().map(|level| bar(*level)).collect();
+                let right = format!("● {}:{:02} {bars}", seconds / 60, seconds % 60);
+                (keys, right)
             }
-            (Key::Down(_), Stopping::Sends) => {
-                vec![(Hint::Alt('r'), "Let go to send"), (Hint::Esc, "Cancel")]
-            }
-            (Key::Tapped, Stopping::Writes) => vec![
-                (Hint::Alt('r'), "Write"),
-                (Hint::Enter, "Write and send"),
-                (Hint::Esc, "Cancel"),
-            ],
-            (Key::Tapped, Stopping::Sends) => {
-                vec![(Hint::Alt('r'), "Send"), (Hint::Esc, "Cancel")]
-            }
-            (Key::Done(_), _) => vec![(Hint::Esc, "Cancel")],
-        };
-        let right = if matches!(self.key, Key::Done(_)) {
-            String::new()
-        } else {
-            let heard = match self.model {
-                Model::Listening(since) => now.steady.saturating_duration_since(since),
-                Model::Opening | Model::Loading => Duration::ZERO,
-            };
-            let seconds = heard.as_secs();
-            let bars: String = self.levels.iter().map(|level| bar(*level)).collect();
-            format!("● {}:{:02} {bars}", seconds / 60, seconds % 60)
         };
         ((lines, keys, right), spinner)
     }
@@ -1582,6 +1612,7 @@ mod tests {
         assert_eq!(stop.try_recv(), Ok(()));
 
         let late = at + Duration::from_secs(7);
+        assert_eq!(dictation.spoken(Spoken::Loading, late), None);
         assert_eq!(dictation.spoken(Spoken::Listening, late), None);
         assert_eq!(dictation.spoken(Spoken::CutIn, late), None);
         assert_eq!(dictation.spoken(Spoken::Level(0.8), late), None);
