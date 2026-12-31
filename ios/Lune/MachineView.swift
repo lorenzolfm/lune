@@ -269,12 +269,6 @@ struct ReachWords: View {
         showsRetry: Bool = true,
         detailMaxHeight: CGFloat? = nil
     ) {
-        if let detailMaxHeight {
-            precondition(
-                detailMaxHeight > 0 && detailMaxHeight.isFinite,
-                "detailMaxHeight must be positive and finite"
-            )
-        }
         self.reached = reached
         self.via = via
         self.showsRetry = showsRetry
@@ -343,7 +337,7 @@ struct ReachWords: View {
                 }
                 if let detail = explained.detail {
                     DisclosureGroup(isExpanded: $showingDetails) {
-                        detailContent(detail)
+                        TechnicalDetail(detail, maxHeight: detailMaxHeight)
                     } label: {
                         Text("Technical details")
                             .frame(
@@ -357,26 +351,6 @@ struct ReachWords: View {
                     .foregroundStyle(Palette.mute)
                 }
             }
-        }
-    }
-
-    @ViewBuilder
-    private func detailContent(_ detail: String) -> some View {
-        let text = Text(detail)
-            .font(Palette.Typography.monoLog)
-            .foregroundStyle(Palette.mute)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        if let detailMaxHeight {
-            ViewThatFits(in: .vertical) {
-                text.fixedSize(horizontal: false, vertical: true)
-                ScrollView(.vertical) {
-                    text
-                }
-            }
-            .frame(maxHeight: detailMaxHeight)
-        } else {
-            text
         }
     }
 }

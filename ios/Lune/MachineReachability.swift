@@ -346,9 +346,10 @@ extension View {
     func offlineHostBannerInset(
         away: AwayMachine?,
         switchAction: HostSwitchAction?,
-        retry: @escaping (String) -> Void
+        retry: @escaping (String) -> Void,
+        refresh: @escaping @MainActor @Sendable () async -> Void
     ) -> some View {
-        safeAreaInset(edge: .top, spacing: 0) {
+        refreshable(action: refresh).safeAreaInset(edge: .top, spacing: 0) {
             if let away {
                 OfflineHostBanner(away: away, switchAction: switchAction, retry: retry)
                     .padding(.horizontal, 14)

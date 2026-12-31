@@ -366,7 +366,6 @@ extension OfflineRecoveryTests {
         let unconstrained = ReachWords(reached: offline, via: "mac")
 
         #expect(banner.reachWords.detailMaxHeight == OfflineHostBanner.detailMaxHeight)
-        #expect(OfflineHostBanner.detailMaxHeight > 0)
         #expect(unconstrained.detailMaxHeight == nil)
     }
 }

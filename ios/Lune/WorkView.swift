@@ -54,7 +54,15 @@ struct WorkView: View {
             .offlineHostBannerInset(
                 away: hostReachability.away,
                 switchAction: nil,
-                retry: { luned.refresh(via: $0) }
+                retry: { luned.refresh(via: $0) },
+                refresh: {
+                    if hostReachability.isReached {
+                        await reload()
+                    } else {
+                        request = .due
+                        await refreshHost()
+                    }
+                }
             )
             .safeAreaInset(edge: .bottom) {
                 if hasSelectableItems {
@@ -92,14 +100,6 @@ struct WorkView: View {
                 surface: surface
             )
             .announce(searchAnnouncement, settles: AnnouncementBus.searchSettle, surface: surface)
-            .refreshable {
-                if hostReachability.isReached {
-                    await reload()
-                } else {
-                    request = .due
-                    await refreshHost()
-                }
-            }
             .task(id: hostReachability.isReached) { [isReached = hostReachability.isReached] in
                 guard isReached else {
                     request = request.disconnected
