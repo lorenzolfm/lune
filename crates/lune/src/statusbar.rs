@@ -379,7 +379,7 @@ enum FitTier {
 }
 
 impl FitTier {
-    const WHOLE: [Self; 6] = [
+    const DETAILED: [Self; 6] = [
         Self::Full,
         Self::NoResets,
         Self::NoHardware,
@@ -387,8 +387,6 @@ impl FitTier {
         Self::NoModel,
         Self::NoBranch,
     ];
-
-    const TIGHTEST_WHOLE: Self = Self::WHOLE[Self::WHOLE.len() - 1];
 
     const DEGRADED: [Self; 6] = [
         Self::NoGitDetails,
@@ -503,24 +501,23 @@ impl FitTier {
 #[derive(Clone, Copy)]
 enum FitPolicy {
     Tier(FitTier),
-    CutLabel { room: usize },
+    CutLabel { tier: FitTier, room: usize },
 }
 
 impl FitPolicy {
     const fn tier(self) -> FitTier {
         match self {
-            Self::Tier(tier) => tier,
-            Self::CutLabel { .. } => FitTier::TIGHTEST_WHOLE,
+            Self::Tier(tier) | Self::CutLabel { tier, .. } => tier,
         }
     }
 }
 
 const _: () = {
-    assert!((FitTier::Minimal as usize) + 1 == FitTier::WHOLE.len() + FitTier::DEGRADED.len());
+    assert!((FitTier::Minimal as usize) + 1 == FitTier::DETAILED.len() + FitTier::DEGRADED.len());
     let mut expected = 0u8;
     let mut index = 0;
-    while index < FitTier::WHOLE.len() {
-        let tier = FitTier::WHOLE[index];
+    while index < FitTier::DETAILED.len() {
+        let tier = FitTier::DETAILED[index];
         assert!(tier as u8 == expected);
         expected += 1;
         assert!(tier.show_lock_hint());
@@ -848,33 +845,28 @@ fn fit_segments(
         };
         built.needed_width() + extra
     };
-    let mut needed = 0;
-    for tier in FitTier::WHOLE {
+    let (minimal, tiers) = FitTier::DEGRADED.split_last().expect("a minimal bar tier");
+    assert_eq!(*minimal, FitTier::Minimal);
+    let label_width =
+        std::cell::LazyCell::new(|| snapshot.view.as_ref().map(|view| cells(&view.label)));
+    for tier in FitTier::DETAILED.into_iter().chain(tiers.iter().copied()) {
         let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
-        needed = needed_width(&built);
+        let needed = needed_width(&built);
         if needed <= inner {
             return built;
         }
-    }
-    assert!(needed > inner);
-    if let Some(view) = snapshot.view.as_ref() {
+        if tier < FitTier::NoBranch || !tier.show_view() {
+            continue;
+        }
         let overflow = needed - inner;
-        if let Some(trimmed) = cells(&view.label).checked_sub(overflow)
-            && trimmed >= VIEW_LABEL_SOFT_MIN
+        if let Some(room) = label_width.and_then(|width| width.checked_sub(overflow))
+            && room >= VIEW_LABEL_SOFT_MIN
         {
-            let cut = FitPolicy::CutLabel { room: trimmed };
+            let cut = FitPolicy::CutLabel { tier, room };
             let built = build(snapshot, cut, spinner_frame, wall);
             if needed_width(&built) <= inner {
                 return built;
             }
-        }
-    }
-    let (minimal, tiers) = FitTier::DEGRADED.split_last().expect("a minimal bar tier");
-    assert_eq!(*minimal, FitTier::Minimal);
-    for &tier in tiers {
-        let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
-        if needed_width(&built) <= inner {
-            return built;
         }
     }
     build(snapshot, FitPolicy::Tier(*minimal), spinner_frame, wall)
@@ -1317,7 +1309,7 @@ fn build_view(
         spans.push(Span::styled(icon, label_style));
     }
     let shown = match policy {
-        FitPolicy::CutLabel { room } => {
+        FitPolicy::CutLabel { room, .. } => {
             assert!(room >= VIEW_LABEL_SOFT_MIN);
             cut(&view.label, room)
         }
@@ -1936,10 +1928,22 @@ mod tests {
         assert!(roomy.contains("7d 82% 2d4h"), "{roomy}");
         assert!(!roomy.contains('…'), "{roomy}");
 
+        let compact = drawn(96);
+        assert!(compact.contains(worktree), "{compact}");
+        assert!(compact.contains("Debug and f"), "{compact}");
+        assert!(compact.contains('…'), "{compact}");
+
+        let narrow = drawn(60);
+        assert!(!narrow.contains(worktree), "{narrow}");
+        assert!(narrow.contains("Debug and f"), "{narrow}");
+        assert!(narrow.contains('…'), "{narrow}");
+
         let mut whole_label_widths = 0;
         let mut cut_label_widths = 0;
         for width in (0..260u16).rev() {
             let row = drawn(width);
+            let named = row.contains("fix-the");
+            assert_eq!(named, row.contains(worktree), "width={width}: {row}");
             if row.contains(label) {
                 whole_label_widths += 1;
                 if row.contains("#1018") {
@@ -1949,15 +1953,12 @@ mod tests {
             }
             if row.contains('…') {
                 cut_label_widths += 1;
-                assert!(row.contains(worktree), "width={width}: {row}");
                 assert!(row.contains("Debug and f"), "width={width}: {row}");
                 assert!(!row.contains("2d4h"), "width={width}: {row}");
                 assert!(!row.contains("a-branch"), "width={width}: {row}");
                 continue;
             }
             assert!(!row.contains("Debug"), "width={width}: {row}");
-            let named = row.contains("fix-the");
-            assert_eq!(named, row.contains(worktree), "width={width}: {row}");
         }
         assert!(whole_label_widths > 0);
         assert!(cut_label_widths > 0);
