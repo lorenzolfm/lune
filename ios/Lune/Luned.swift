@@ -243,7 +243,9 @@ final class Luned: OvernightQueueFetching {
     }
 
     func saw(_ terminal: TerminalKey) {
-        visits = visits.noted(terminal: terminal, at: .now)
+        let seen = indexed?.seenTerminal(at: terminal) ?? .unknown
+        guard let seenAt = seen.visitDate() else { return }
+        visits = visits.noted(terminal: terminal, at: seenAt)
         visitsPersistence.schedule(visits)
         regather()
     }
@@ -328,18 +330,10 @@ extension Luned {
         if diff.machinesChanged {
             assignIfChanged(\.machineReaches, model?.machines.map(MachineReach.init) ?? [])
         }
-        if diff.affectsInboxSlice {
-            inboxSlice = next.map(InboxSlice.init)
-        }
-        if diff.affectsTreeSlice {
-            treeSlice = model.map(TreeSlice.init)
-        }
-        if diff.affectsFlowsSlice {
-            flowsSlice = model.map(FlowsSlice.init)
-        }
-        if diff.affectsUsageSlice {
-            usageSlice = model.map(UsageSlice.init)
-        }
+        if diff.affectsInboxSlice { inboxSlice = next.map(InboxSlice.init) }
+        if diff.affectsTreeSlice { treeSlice = model.map(TreeSlice.init) }
+        if diff.affectsFlowsSlice { flowsSlice = model.map(FlowsSlice.init) }
+        if diff.affectsUsageSlice { usageSlice = model.map(UsageSlice.init) }
         assertModelInvariants()
     }
 

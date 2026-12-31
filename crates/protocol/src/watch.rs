@@ -1,6 +1,9 @@
 use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
+use std::time::SystemTime;
+
+use prost_types::Timestamp;
 
 use crate::v1::{self, watch_local_response, watch_response};
 
@@ -168,17 +171,23 @@ impl WatchedAfter {
 pub struct VersionedLocalHost {
     version: LocalVersion,
     host: Box<v1::remote::Host>,
+    server_now: Option<Timestamp>,
 }
 
 impl VersionedLocalHost {
     pub fn of_api(local: v1::LocalHost) -> Result<Self, &'static str> {
-        let v1::LocalHost { version, host } = local;
+        let v1::LocalHost {
+            version,
+            host,
+            server_now,
+        } = local;
         let raw = version.ok_or("an answer with no version")?;
         let version = LocalVersion::of_api(raw).map_err(|_| "an answer with pid 0")?;
         let host = host.ok_or("an answer with no host")?;
         Ok(Self {
             version,
             host: Box::new(host),
+            server_now,
         })
     }
 
@@ -193,8 +202,18 @@ impl VersionedLocalHost {
     }
 
     #[must_use]
+    pub const fn server_now(&self) -> Option<Timestamp> {
+        self.server_now
+    }
+
+    #[must_use]
     pub fn into_parts(self) -> (LocalVersion, v1::remote::Host) {
         (self.version, *self.host)
+    }
+
+    #[must_use]
+    pub fn into_parts_stamped(self) -> (LocalVersion, v1::remote::Host, Option<Timestamp>) {
+        (self.version, *self.host, self.server_now)
     }
 }
 
@@ -211,6 +230,12 @@ impl v1::WatchResponse {
         v1::WatchResponse {
             answer: Some(watch_response::Answer::Host(Box::new(host))),
         }
+    }
+
+    #[must_use]
+    pub fn host_at(version: HostVersion, mut host: v1::Host, server_now: SystemTime) -> Self {
+        host.server_now = Some(Timestamp::from(server_now));
+        Self::host(version, host)
     }
 
     #[must_use]
@@ -255,6 +280,19 @@ impl v1::WatchLocalResponse {
         let local = v1::LocalHost {
             version: Some(version.to_api()),
             host: Some(host),
+            server_now: None,
+        };
+        v1::WatchLocalResponse {
+            answer: Some(watch_local_response::Answer::Host(Box::new(local))),
+        }
+    }
+
+    #[must_use]
+    pub fn host_at(version: LocalVersion, host: v1::remote::Host, server_now: SystemTime) -> Self {
+        let local = v1::LocalHost {
+            version: Some(version.to_api()),
+            host: Some(host),
+            server_now: Some(Timestamp::from(server_now)),
         };
         v1::WatchLocalResponse {
             answer: Some(watch_local_response::Answer::Host(Box::new(local))),
@@ -435,6 +473,7 @@ mod tests {
                 v1::LocalHost {
                     version: Some(first.to_api()),
                     host: None,
+                    server_now: None,
                 },
             ))),
         };
@@ -450,5 +489,30 @@ mod tests {
 
         let empty = v1::WatchLocalResponse { answer: None };
         assert_eq!(empty.read_host(), Err("an empty watch answer"));
+    }
+
+    #[test]
+    fn watch_responses_preserve_server_now_through_round_trip() {
+        let wall = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let expected_stamp = Timestamp::from(wall);
+
+        let all_version = host_version(9, 4);
+        let all_reply = v1::WatchResponse::host_at(all_version, host(None), wall);
+        let all_parsed = all_reply.read_host().unwrap();
+        assert_eq!(all_parsed.version(), all_version);
+        assert_eq!(all_parsed.host().server_now, Some(expected_stamp));
+
+        let local_ver = local_version(9, 5);
+        let body = v1::remote::Host {
+            unread: 2,
+            ..v1::remote::Host::default()
+        };
+        let local_reply = v1::WatchLocalResponse::host_at(local_ver, body.clone(), wall);
+        let local_parsed = local_reply.read_host().unwrap();
+        assert_eq!(local_parsed.server_now(), Some(expected_stamp));
+        assert_eq!(
+            local_parsed.into_parts_stamped(),
+            (local_ver, body, Some(expected_stamp))
+        );
     }
 }

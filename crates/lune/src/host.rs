@@ -40384,6 +40384,72 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
+    fn remote_orchestrator_end_stays_fresh_and_ages_stay_positive_under_leading_and_lagging_clock_skew()
+     {
+        use lune_protocol::clock::ClockSkew;
+
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let told = |app: &App| -> Vec<(Level, String)> {
+            let toasts = app.sidebar.notices().toasts();
+            toasts
+                .map(|notice| (notice.level(), notice.text().to_owned()))
+                .filter(|(_, text)| text.contains("orchestrator"))
+                .collect()
+        };
+
+        let mut clock = ClockSkew::new();
+        let lagging_server = now.system - Duration::from_mins(5);
+        let lagging_end = lagging_server - Duration::from_secs(10);
+        let lagging_base = ended_orchestrator_host(Some(lagging_end));
+        let mut lagging_remote = luned::api::remote::Host {
+            projects: lagging_base.projects.clone(),
+            ..luned::api::remote::Host::default()
+        };
+        let lagging_offset = clock.observe(now.system, Some(lagging_server.into()));
+        lagging_offset.rebase_remote_host(&mut lagging_remote);
+
+        let mut host = luned::api::Host {
+            remotes: vec![luned::api::Remote {
+                destination: "lagging".to_owned(),
+                reached: Some(luned::api::remote::Reached::Host(lagging_remote)),
+            }],
+            ..luned::api::Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(host.clone())), now);
+        let lagging_warn = (
+            Level::Warn,
+            "lune's orchestrator on lagging ended: Enter on its row starts it again".to_owned(),
+        );
+        assert_eq!(told(&app), std::slice::from_ref(&lagging_warn));
+
+        let after_reconnect = Moment {
+            steady: now.steady + Duration::from_secs(15),
+            system: now.system + Duration::from_secs(15),
+        };
+        let leading_server = after_reconnect.system + Duration::from_mins(5);
+        let leading_end = leading_server - Duration::from_secs(12);
+        let leading_base = ended_orchestrator_host(Some(leading_end));
+        let mut leading_remote = luned::api::remote::Host {
+            projects: leading_base.projects.clone(),
+            ..luned::api::remote::Host::default()
+        };
+        let leading_offset = clock.observe(after_reconnect.system, Some(leading_server.into()));
+        leading_offset.rebase_remote_host(&mut leading_remote);
+
+        host.remotes.push(luned::api::Remote {
+            destination: "leading".to_owned(),
+            reached: Some(luned::api::remote::Reached::Host(leading_remote)),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), after_reconnect);
+        let leading_warn = (
+            Level::Warn,
+            "lune's orchestrator on leading ended: Enter on its row starts it again".to_owned(),
+        );
+        assert_eq!(told(&app), [leading_warn, lagging_warn]);
+    }
+
+    #[test]
     fn an_orchestrator_started_again_takes_the_keys_only_from_a_resting_sidebar() {
         let (mut app, _inbox, _state) = test_app(120, 30);
         let now = Moment::now();

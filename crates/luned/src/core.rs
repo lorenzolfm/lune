@@ -614,6 +614,7 @@ impl Local {
             restart_notice: self.restart_notice.clone(),
             launch_warnings: (*self.launch_warnings).clone(),
             automations: (*self.automations).clone(),
+            server_now: None,
         }
     }
 

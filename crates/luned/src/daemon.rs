@@ -1350,9 +1350,11 @@ impl Daemon for Host {
             .transpose()
             .map_err(|why| InvalidRequest::field(RequestField::After, why))?;
         let response = match self.watch_all(waiter, after).await? {
-            WatchAnswer::Changed(snapshot) => {
-                api::WatchResponse::host(snapshot.version(), snapshot.to_api(self.machine))
-            }
+            WatchAnswer::Changed(snapshot) => api::WatchResponse::host_at(
+                snapshot.version(),
+                snapshot.to_api(self.machine),
+                SystemTime::now(),
+            ),
             WatchAnswer::Unchanged(snapshot) => api::WatchResponse::unchanged(snapshot.version()),
         };
         Ok(Response::new(response))
@@ -1371,9 +1373,10 @@ impl Daemon for Host {
             .transpose()
             .map_err(|why| InvalidRequest::field(RequestField::After, why))?;
         let response = match self.watch_local(standing, after).await? {
-            WatchAnswer::Changed(snapshot) => api::WatchLocalResponse::host(
+            WatchAnswer::Changed(snapshot) => api::WatchLocalResponse::host_at(
                 snapshot.version(),
                 snapshot.to_remote_api(self.machine),
+                SystemTime::now(),
             ),
             WatchAnswer::Unchanged(snapshot) => {
                 api::WatchLocalResponse::unchanged(snapshot.version())

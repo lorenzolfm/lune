@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use lune_protocol::agent_status::AgentStatus;
+use lune_protocol::clock::{ClockOffset, ClockSkew};
 use lune_protocol::git::ParsedGitStatuses;
 use lune_protocol::github::{ParsedIssues, ParsedPullRequests};
 use lune_protocol::watch::{LocalVersion, VersionedLocalHost, WatchedLocalAfter};
@@ -859,6 +860,7 @@ async fn watched(
         since: SystemTime::now(),
     });
     let mut anomalies = Troubles::default();
+    let mut clock = ClockSkew::new();
     let said = Arc::default();
     let _endless: Infallible = loop {
         let current = {
@@ -902,7 +904,13 @@ async fn watched(
                                 "{destination}: reached, after {unreached_for}s unreached"
                             ));
                         }
-                        let (version, host) = received(&destination, local, &mut anomalies);
+                        let (version, host) = received(
+                            &destination,
+                            local,
+                            SystemTime::now(),
+                            &mut clock,
+                            &mut anomalies,
+                        );
                         seen = Seen::Following(FollowingSeen::Answered {
                             daemon,
                             packed_frames,
@@ -984,7 +992,13 @@ async fn watched(
                         continue;
                     }
                     Ok(WatchedLocalAfter::Host(local)) => {
-                        let (version, host) = received(&destination, local, &mut anomalies);
+                        let (version, host) = received(
+                            &destination,
+                            local,
+                            SystemTime::now(),
+                            &mut clock,
+                            &mut anomalies,
+                        );
                         let told_already = after == version;
                         seen = Seen::Following(FollowingSeen::Answered {
                             daemon,
@@ -1037,22 +1051,26 @@ async fn watched(
 fn received(
     destination: &Destination,
     local: VersionedLocalHost,
+    local_now: SystemTime,
+    clock: &mut ClockSkew,
     anomalies: &mut Troubles,
 ) -> (LocalVersion, api::remote::Host) {
-    let (version, mut host) = local.into_parts();
+    let (version, mut host, server_now) = local.into_parts_stamped();
+    let offset = clock.observe(local_now, server_now);
     lune_protocol::program_status::bound_fair(
         &mut host.agents,
         |agent| Some(&mut agent.subagents),
         |subagent| prost::Message::encoded_len(subagent).saturating_add(16),
         lune_protocol::HOST_SUBAGENTS_BYTES_MAX,
     );
-    sanitize_remote_host(destination, &mut host, anomalies);
+    sanitize_remote_host(destination, &mut host, offset, anomalies);
     (version, host)
 }
 
 fn sanitize_remote_host(
     destination: &Destination,
     host: &mut api::remote::Host,
+    offset: ClockOffset,
     anomalies: &mut Troubles,
 ) {
     let parsed = ParsedPullRequests::of_api(&host.pull_requests);
@@ -1141,6 +1159,7 @@ fn sanitize_remote_host(
             ));
         }
     }
+    offset.rebase_remote_host(host);
     anomalies.done();
 }
 
@@ -2000,7 +2019,12 @@ mod tests {
             ..api::remote::Host::default()
         };
         let destination: Destination = "nixos".parse().unwrap();
-        sanitize_remote_host(&destination, &mut host, &mut Troubles::default());
+        sanitize_remote_host(
+            &destination,
+            &mut host,
+            ClockOffset::ZERO,
+            &mut Troubles::default(),
+        );
         assert_eq!(host.pull_requests, [pull]);
         assert_eq!(host.issues, [issue]);
     }
@@ -2045,7 +2069,7 @@ mod tests {
             ..api::remote::Host::default()
         };
         let mut anomalies = Troubles::default();
-        sanitize_remote_host(&destination, &mut host, &mut anomalies);
+        sanitize_remote_host(&destination, &mut host, ClockOffset::ZERO, &mut anomalies);
         assert_eq!(host.pull_requests, vec![first]);
         assert_eq!(host.git_statuses, vec![valid_status]);
     }
@@ -2097,7 +2121,7 @@ mod tests {
             ..api::remote::Host::default()
         };
         let mut anomalies = Troubles::default();
-        sanitize_remote_host(&destination, &mut host, &mut anomalies);
+        sanitize_remote_host(&destination, &mut host, ClockOffset::ZERO, &mut anomalies);
 
         let cleaned = host.agents[0].telemetry.as_ref().unwrap();
         assert_eq!(
@@ -2160,7 +2184,7 @@ mod tests {
             ..api::remote::Host::default()
         };
         let mut anomalies = Troubles::default();
-        sanitize_remote_host(&destination, &mut host, &mut anomalies);
+        sanitize_remote_host(&destination, &mut host, ClockOffset::ZERO, &mut anomalies);
 
         for agent in &host.agents {
             assert_eq!(agent.status, None);
@@ -2322,7 +2346,7 @@ mod tests {
             ..api::remote::Host::default()
         };
         let mut anomalies = Troubles::default();
-        sanitize_remote_host(&destination, &mut host, &mut anomalies);
+        sanitize_remote_host(&destination, &mut host, ClockOffset::ZERO, &mut anomalies);
 
         let Some(api::projects::Held::Kept(kept)) =
             host.projects.as_ref().and_then(|p| p.held.as_ref())
@@ -2433,10 +2457,17 @@ mod tests {
                 projects: Some(projects(said)),
                 ..api::remote::Host::default()
             }),
+            server_now: None,
         })
         .unwrap();
 
-        let (_, host) = received(&destination, local, &mut Troubles::default());
+        let (_, host) = received(
+            &destination,
+            local,
+            SystemTime::UNIX_EPOCH,
+            &mut ClockSkew::new(),
+            &mut Troubles::default(),
+        );
         let lost = answered_with(host.projects)
             .failed(refused())
             .failed(refused());
@@ -2445,6 +2476,129 @@ mod tests {
             panic!("{told:?} is not unreached");
         };
         assert_eq!(unreached.projects, Some(projects(canonical)));
+    }
+
+    #[test]
+    fn received_rebases_leading_and_lagging_remote_snapshots_across_reconnect_and_falls_back_without_server_now()
+     {
+        let destination: Destination = "nixos".parse().unwrap();
+        let mut clock = ClockSkew::new();
+        let mut anomalies = Troubles::default();
+        let local_now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let version = |seq| LocalVersion::new(NonZeroU32::MIN, seq);
+
+        let snapshot = |seq, server_now: Option<SystemTime>, event_at: SystemTime| {
+            VersionedLocalHost::of_api(api::LocalHost {
+                version: Some(version(seq).to_api()),
+                host: Some(api::remote::Host {
+                    agents: vec![api::Agent {
+                        status_since: Some(prost_types::Timestamp::from(event_at)),
+                        started_at: Some(prost_types::Timestamp::from(
+                            event_at - Duration::from_secs(30),
+                        )),
+                        ..api::Agent::default()
+                    }],
+                    needs: vec![api::Need {
+                        id: 1,
+                        project: "lune".to_owned(),
+                        what: "check".to_owned(),
+                        action: "open".to_owned(),
+                        since: Some(prost_types::Timestamp::from(event_at)),
+                    }],
+                    projects: Some(api::Projects {
+                        held: Some(api::projects::Held::Kept(api::projects::Kept {
+                            projects: vec![api::Project {
+                                id: 1,
+                                holds: Some(api::project::Holds::Folder(api::Worktree {
+                                    terminals: vec![api::Terminal {
+                                        orchestrator: Some(api::OrchestratorStatus {
+                                            pacing: true,
+                                            last_pass: Some(prost_types::Timestamp::from(event_at)),
+                                            state: api::OrchestratorState::Ended.into(),
+                                            end_noted_at: Some(prost_types::Timestamp::from(
+                                                event_at,
+                                            )),
+                                        }),
+                                        ..api::Terminal::default()
+                                    }],
+                                    ..api::Worktree::default()
+                                })),
+                                ..api::Project::default()
+                            }],
+                            version: None,
+                        })),
+                    }),
+                    ..api::remote::Host::default()
+                }),
+                server_now: server_now.map(prost_types::Timestamp::from),
+            })
+            .unwrap()
+        };
+
+        let leading_server = local_now + Duration::from_mins(5);
+        let leading_event = leading_server - Duration::from_secs(20);
+        let (_, host) = received(
+            &destination,
+            snapshot(1, Some(leading_server), leading_event),
+            local_now,
+            &mut clock,
+            &mut anomalies,
+        );
+        let expected_local = prost_types::Timestamp::from(local_now - Duration::from_secs(20));
+        assert_eq!(host.agents[0].status_since, Some(expected_local));
+        assert_eq!(host.needs[0].since, Some(expected_local));
+
+        let after_reconnect = local_now + Duration::from_secs(10);
+        let jittered_server = after_reconnect + Duration::from_mins(5) - Duration::from_millis(200);
+        let (_, reconnected) = received(
+            &destination,
+            snapshot(2, Some(jittered_server), leading_event),
+            after_reconnect,
+            &mut clock,
+            &mut anomalies,
+        );
+        assert_eq!(reconnected.agents[0].status_since, Some(expected_local));
+
+        let lagging_now = after_reconnect + Duration::from_secs(5);
+        let lagging_server = lagging_now - Duration::from_mins(5);
+        let lagging_event = lagging_server - Duration::from_secs(15);
+        let (_, lagged) = received(
+            &destination,
+            snapshot(3, Some(lagging_server), lagging_event),
+            lagging_now,
+            &mut clock,
+            &mut anomalies,
+        );
+        let expected_lagged = prost_types::Timestamp::from(lagging_now - Duration::from_secs(15));
+        assert_eq!(lagged.agents[0].status_since, Some(expected_lagged));
+        let Some(api::projects::Held::Kept(kept)) = lagged.projects.as_ref().unwrap().held.as_ref()
+        else {
+            panic!("kept projects");
+        };
+        let Some(api::project::Holds::Folder(worktree)) = kept.projects[0].holds.as_ref() else {
+            panic!("folder worktree");
+        };
+        assert_eq!(
+            worktree.terminals[0]
+                .orchestrator
+                .as_ref()
+                .unwrap()
+                .end_noted_at,
+            Some(expected_lagged)
+        );
+
+        let raw_event = lagging_now + Duration::from_mins(5);
+        let (_, legacy) = received(
+            &destination,
+            snapshot(4, None, raw_event),
+            lagging_now,
+            &mut clock,
+            &mut anomalies,
+        );
+        assert_eq!(
+            legacy.agents[0].status_since,
+            Some(prost_types::Timestamp::from(raw_event))
+        );
     }
 
     #[test]

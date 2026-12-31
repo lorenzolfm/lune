@@ -297,8 +297,8 @@ impl News {
         let _ = self.ledgers.unread_set(key, Some(now));
     }
 
-    pub fn read(&mut self, key: Key, finished: Option<SystemTime>, now: SystemTime) {
-        let _ = self.saw(key, finished, now);
+    pub fn read(&mut self, key: Key, finished: Option<SystemTime>) {
+        let _ = self.saw(key, finished);
         if self.is_unread(key) {
             let _ = self.ledgers.unread_set(key, None);
         }
@@ -347,7 +347,7 @@ impl News {
         {
             lost |= self.ledgers.stayed_set(key.session, Some(now));
         }
-        let mut dwell = self.saw(key, finished, now);
+        let mut dwell = self.saw(key, finished);
         dwell.lost |= lost;
         if self
             .ledgers
@@ -360,13 +360,12 @@ impl News {
         dwell
     }
 
-    fn saw(&mut self, key: Key, finished: Option<SystemTime>, now: SystemTime) -> Dwell {
+    fn saw(&mut self, key: Key, finished: Option<SystemTime>) -> Dwell {
         if !self.is_new(key, finished) {
             return Dwell::default();
         }
-        let lost = self
-            .ledgers
-            .seen_set(key, finished.map(|finished| finished.max(now)));
+        let finished = finished.expect("new news carries when it finished");
+        let lost = self.ledgers.seen_set(key, Some(finished));
         Dwell { rows: true, lost }
     }
 
@@ -721,7 +720,7 @@ mod tests {
         dwell(&mut news, Some(view(1)), at(209));
         assert!(!news.is_unread(view(1)) && news.is_unread(view(3)));
 
-        news.read(view(3), None, at(210));
+        news.read(view(3), None);
         assert!(!news.is_unread(view(3)));
     }
 
@@ -729,8 +728,8 @@ mod tests {
     fn a_view_marked_read_loses_its_dot_until_something_new_finishes() {
         let mut news = News::default();
         news.mark_unread(view(2), at(101));
-        news.read(view(1), finished(view(1)), ms(101_500));
-        news.read(view(2), finished(view(2)), ms(101_500));
+        news.read(view(1), finished(view(1)));
+        news.read(view(2), finished(view(2)));
         assert_eq!(new(&news), [false, false]);
         assert!(!news.is_unread(view(2)));
 
@@ -745,8 +744,32 @@ mod tests {
     #[test]
     fn marking_a_view_read_does_not_say_you_were_in_it() {
         let mut news = News::default();
-        news.read(view(1), finished(view(1)), at(200));
+        news.read(view(1), finished(view(1)));
         assert_eq!(news.last_seen(session(10)), None);
+    }
+
+    #[test]
+    fn remote_completions_remain_detectable_and_clearable_under_leading_and_lagging_clock_skew() {
+        let mut news = News::default();
+        let local_now = at(10_000);
+
+        let lagging_first = local_now - Duration::from_mins(5);
+        assert!(news.is_new(view(1), Some(lagging_first)));
+        news.read(view(1), Some(lagging_first));
+        assert!(!news.is_new(view(1), Some(lagging_first)));
+
+        let lagging_second = lagging_first + Duration::from_secs(10);
+        assert!(news.is_new(view(1), Some(lagging_second)));
+        news.read(view(1), Some(lagging_second));
+        assert!(!news.is_new(view(1), Some(lagging_second)));
+
+        let leading_first = local_now + Duration::from_mins(5);
+        assert!(news.is_new(view(2), Some(leading_first)));
+        news.read(view(2), Some(leading_first));
+        assert!(!news.is_new(view(2), Some(leading_first)));
+
+        let leading_second = leading_first + Duration::from_secs(10);
+        assert!(news.is_new(view(2), Some(leading_second)));
     }
 
     #[test]
@@ -937,7 +960,7 @@ mod tests {
         for index in 1..=100 {
             let key = view(index);
             peer.mark_unread(key, at(100 + index));
-            peer.read(key, Some(at(50 + index)), at(100 + index));
+            peer.read(key, Some(at(50 + index)));
             peer.mark_unread(key, at(200 + index));
             let _ = peer
                 .ledgers
@@ -991,7 +1014,7 @@ mod tests {
         assert_eq!(here.last_seen(session(10)), Some(at(250)));
 
         peer.mark_unread(view(1), at(300));
-        peer.read(view(2), finished(view(2)), at(301));
+        peer.read(view(2), finished(view(2)));
         let (rescan, raced) = targets.load(&Changes::Rescan);
         assert!(!raced);
         assert!(here.apply(rescan.unwrap()));
