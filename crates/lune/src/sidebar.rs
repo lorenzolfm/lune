@@ -7866,22 +7866,21 @@ impl SidebarState {
                 );
             }
             Err(Unfiled::Refused(why)) => {
-                let tail = match followup {
-                    Some(id) => format!("press f on {id} to try again"),
-                    None => "i has your words again".to_owned(),
+                let message = match followup {
+                    Some(id) => {
+                        format!("press f on {id} to try again. Issue in {repository}: {why}")
+                    }
+                    None => format!("issue in {repository}: {why}; i has your words again"),
                 };
-                self.notify(
-                    Level::Error,
-                    format!("issue in {repository}: {why}; {tail}"),
-                );
+                self.notify(Level::Error, message);
             }
             Err(Unfiled::InDoubt(why)) => {
                 let doubt = format!("issue in {repository} may be filed: {why}");
-                let tail = match followup {
-                    Some(id) => format!("check GitHub before re-filing {id}"),
-                    None => "i has your words, look first".to_owned(),
+                let message = match followup {
+                    Some(id) => format!("check GitHub before re-filing {id}. The {doubt}"),
+                    None => format!("{doubt}; i has your words, look first"),
                 };
-                self.notify(Level::Warn, format!("{doubt}; {tail}"));
+                self.notify(Level::Warn, message);
             }
         }
     }
