@@ -73,11 +73,6 @@ impl Column {
     }
 
     #[must_use]
-    pub const fn is_ordered(self) -> bool {
-        matches!(self, Column::UpNext | Column::Landing)
-    }
-
-    #[must_use]
     pub fn of(flow: &FlowEntry) -> Column {
         if let Some(FlowPlace::Start(_)) = flow.place {
             return Column::UpNext;
@@ -727,6 +722,12 @@ impl Board {
                 ))
             }
         }
+    }
+
+    #[must_use]
+    pub fn can_reorder(&self, at: At) -> bool {
+        let mut ways = [-1, 1].into_iter();
+        ways.any(|by| matches!(self.step(at, by), Ok(Some(_))))
     }
 
     pub fn step(&self, at: At, by: isize) -> Result<Option<Asks>, String> {

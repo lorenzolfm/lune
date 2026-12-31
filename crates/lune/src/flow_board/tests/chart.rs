@@ -504,7 +504,7 @@ fn a_wide_chart_draws_both_kinds_of_line_from_left_to_right() {
         "Serve a read-only MCP server · serialmint",
         "Say which hook refused a commit",
         "h/l along a chain",
-        "a/A start/land after",
+        "A land after",
         "Tab board",
         "Enter open",
         "Space s ship",
@@ -594,7 +594,7 @@ fn the_narrowest_chart_still_shows_three_levels_and_what_each_line_means() {
     assert!(shown.contains("━▶ starts  ╌▶ lands after"), "{shown}");
     assert!(shown.contains("┡━▶▌"), "{shown}");
     assert!(shown.contains("┗━▶▌  #1647"), "{shown}");
-    assert!(shown.contains("a/A start/land after"), "{shown}");
+    assert!(shown.contains("A land after"), "{shown}");
     assert!(shown.contains("Enter open   Space s ship"), "{shown}");
     let shown = text(&drawn(&mut pane, 24, 60));
     assert!(!shown.contains("starts  "), "no half of a legend: {shown}");

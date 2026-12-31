@@ -997,6 +997,7 @@ impl BoardPane {
             return None;
         }
         let Some(board) = self.board.clone() else {
+            render::draw_loading(buffer, area);
             return crate::cursor::navigation_on_row(buffer, area, area.y);
         };
         let bare = Frame::of(area, false, 0);
@@ -1045,15 +1046,14 @@ impl BoardPane {
         }
         match &self.asks {
             Asking::Nothing => {
-                let card = match self.tab {
-                    BoardTab::Board => self.selected.as_ref().map(|it| it.at),
-                    BoardTab::Dependencies => self.chart.card(board).map(|(at, _)| at),
-                };
-                render::hints(self.tab, &does(board, card), shortcuts, width, rows_max)
+                let does = does(board, self.aim().as_ref());
+                render::hints(self.tab, &does, shortcuts, width, rows_max)
             }
             Asking::Points(pointing) => {
                 let (said, tone) = self.pointing_said(board, pointing);
-                render::pointing_lines(&said, tone, shortcuts, width, rows_max)
+                let source = board.find(&pointing.source).and_then(|at| board.card(at));
+                let waits = source.map(points::may_wait).unwrap_or_default();
+                render::pointing_lines(&said, tone, &waits, shortcuts, width, rows_max)
             }
             Asking::Clears(source) => {
                 let card = board.find(source).and_then(|at| board.card(at));
@@ -1200,28 +1200,46 @@ fn or_redraw(action: BoardAction, dismissed: bool) -> BoardAction {
     }
 }
 
-fn does(board: &Board, selected: Option<At>) -> Vec<Does> {
-    let Some((at, card)) = selected.and_then(|at| Some((at, board.card(at)?))) else {
+fn does(board: &Board, held: Option<&Held>) -> Vec<Does> {
+    let Some(held) = held else {
         return Vec::new();
     };
+    let (at, card) = match held {
+        Held::Card(at) => {
+            let Some(card) = board.card(*at) else {
+                return Vec::new();
+            };
+            (*at, card)
+        }
+        Held::Pull(pull) => {
+            return if PageLink::of_pull(pull).is_some() {
+                vec![Does::OpensPull]
+            } else {
+                Vec::new()
+            };
+        }
+        Held::Unlisted(_) => return Vec::new(),
+    };
     let done = at.column == Column::Done;
+    let opens_pull = done && matches!(card.opens, Opens::Browse(_));
     let relates = || {
         let mut others = board.places();
         others.any(|(_, other)| other.relation_to(card).is_some())
     };
-    let may = |waits| Waiter::of(card, waits).is_ok();
+    let ends_wait = || {
+        let mut kept = points::kept_waits(card).into_iter();
+        kept.any(|waits| points::cleared(card, waits).is_ok())
+    };
     let does = [
-        (Does::Reorders, at.column.is_ordered()),
+        (Does::Reorders, board.can_reorder(at)),
         (Does::Relates, relates()),
-        (Does::OpensPull, done),
-        (Does::Waits, may(Waits::ToStart) || may(Waits::ToLand)),
-        (
-            Does::EndsWait,
-            !done && !points::kept_waits(card).is_empty(),
-        ),
+        (Does::OpensPull, opens_pull),
+        (Does::Opens, !opens_pull),
+        (Does::EndsWait, ends_wait()),
     ];
     let does = does.into_iter().filter(|(_, holds)| *holds);
-    does.map(|(does, _)| does).collect()
+    let waits = points::may_wait(card).into_iter().map(Does::Waits);
+    does.map(|(does, _)| does).chain(waits).collect()
 }
 
 fn answered(asked: Result<Option<Asks>, String>) -> BoardAction {
