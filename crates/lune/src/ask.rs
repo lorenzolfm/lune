@@ -54,6 +54,8 @@ const AGENT_ROOM_MIN: usize = 4;
 
 const TALK_MAX: usize = 1024;
 
+pub const QUEUE_MAX: usize = 16;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Mouse {
     Ignored,
@@ -75,6 +77,7 @@ pub enum ReadAloud {
 pub enum Keyed {
     Nothing,
     Send,
+    SendNow,
     SwitchAgent,
     Copy(Excerpt),
     Dismiss,
@@ -85,6 +88,7 @@ pub enum DockedKeyed {
     Ignored,
     Changed,
     Send,
+    SendNow,
     Copy(Excerpt),
     Interrupt,
 }
@@ -93,6 +97,7 @@ enum Edited {
     Ignored,
     Changed,
     Send,
+    SendNow,
     Copy(Excerpt),
 }
 
@@ -315,6 +320,90 @@ impl Typed {
         if changed {
             self.bump();
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Queue {
+    items: VecDeque<String>,
+    version: u64,
+}
+
+impl Queue {
+    fn bump(&mut self) {
+        self.version = self
+            .version
+            .checked_add(1)
+            .expect("queue versions do not wrap");
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn is_full(&self) -> bool {
+        self.items.len() >= QUEUE_MAX
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    const fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, String> {
+        self.items.iter()
+    }
+
+    fn enqueue(&mut self, text: &str) -> bool {
+        assert!(self.items.len() <= QUEUE_MAX, "queued prompts stay bounded");
+        let trimmed = text.trim();
+        if trimmed.is_empty() || self.is_full() {
+            return false;
+        }
+        self.items.push_back(trimmed.to_owned());
+        self.bump();
+        assert!(self.items.len() <= QUEUE_MAX, "queued prompts stay bounded");
+        true
+    }
+
+    fn push_front(&mut self, text: String) {
+        assert!(
+            self.items.len() < QUEUE_MAX,
+            "restored prompt fits in queue"
+        );
+        self.items.push_front(text);
+        self.bump();
+    }
+
+    fn pop_front(&mut self) -> Option<String> {
+        let item = self.items.pop_front()?;
+        self.bump();
+        Some(item)
+    }
+
+    fn pop_back(&mut self) -> Option<String> {
+        let item = self.items.pop_back()?;
+        self.bump();
+        Some(item)
+    }
+
+    #[cfg(test)]
+    fn remove(&mut self, index: usize) -> Option<String> {
+        let item = self.items.remove(index)?;
+        self.bump();
+        Some(item)
+    }
+
+    fn clear(&mut self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        self.items.clear();
+        self.bump();
+        true
     }
 }
 
@@ -732,16 +821,24 @@ struct TalkCache {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BodyTailKey {
-    Prompt {
-        typed_version: u64,
-        rows_below: usize,
-    },
-    Turning {
-        harness: Harness,
-        read_once_written: bool,
-        frame: SpinnerFrame,
-    },
+struct TurningTail {
+    harness: Harness,
+    read_once_written: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TurningTailKey {
+    harness: Harness,
+    read_once_written: bool,
+    frame: SpinnerFrame,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BodyTailKey {
+    turning: Option<TurningTailKey>,
+    queue_version: u64,
+    typed_version: u64,
+    rows_below: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -757,7 +854,7 @@ impl BodyCacheKey {
     const fn body_version(self) -> BodyVersion {
         BodyVersion {
             talk: self.talk_version,
-            turning: matches!(self.tail, BodyTailKey::Turning { .. }),
+            turning: self.tail.turning.is_some(),
             scroll: self.scroll,
         }
     }
@@ -778,39 +875,43 @@ impl BodyCache {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Tail {
-    Turning {
-        harness: Harness,
-        read_once_written: bool,
-    },
-    Prompt {
-        caret: Caret,
-        rows_below: usize,
-    },
+struct PromptTail {
+    caret: Caret,
+    rows_below: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Tail {
+    turning: Option<TurningTail>,
+    prompt: Option<PromptTail>,
 }
 
 impl Tail {
     fn of(
         turn: Option<&ActiveTurn>,
         talk: &Talk,
+        queue: &Queue,
         typed: &Typed,
         inner: usize,
         rows_max: usize,
     ) -> Tail {
-        if let Some(turn) = turn {
-            return Tail::Turning {
-                harness: turn.harness,
-                read_once_written: turn.read_once_written,
-            };
-        }
-        let caret = typed.caret(inner);
-        let from_top = caret.row == 0 && talk.is_empty();
-        let mark_rows = usize::from(!from_top);
-        let room = rows_max.saturating_sub(mark_rows).max(1);
-        Tail::Prompt {
-            caret,
-            rows_below: (caret.rows - caret.row).saturating_sub(room),
-        }
+        let turning = turn.map(|turn| TurningTail {
+            harness: turn.harness,
+            read_once_written: turn.read_once_written,
+        });
+        let show_prompt = turning.is_none() || !typed.as_str().is_empty() || !queue.is_empty();
+        let prompt = show_prompt.then(|| {
+            let caret = typed.caret(inner);
+            let from_top =
+                caret.row == 0 && talk.is_empty() && turning.is_none() && queue.is_empty();
+            let mark_rows = usize::from(!from_top);
+            let room = rows_max.saturating_sub(mark_rows).max(1);
+            PromptTail {
+                caret,
+                rows_below: (caret.rows - caret.row).saturating_sub(room),
+            }
+        });
+        Tail { turning, prompt }
     }
 }
 
@@ -831,9 +932,14 @@ struct LayoutCache {
 }
 
 impl LayoutCache {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prepare_body caches layout from borrowed ask state and viewport dimensions"
+    )]
     fn prepare_body(
         &mut self,
         talk: &Talk,
+        queue: &Queue,
         typed: &Typed,
         tail: Tail,
         inner: usize,
@@ -841,19 +947,15 @@ impl LayoutCache {
         scroll: &mut usize,
         wall: SystemTime,
     ) -> &BodyCache {
-        let tail = match tail {
-            Tail::Turning {
-                harness,
-                read_once_written,
-            } => BodyTailKey::Turning {
-                harness,
-                read_once_written,
+        let tail = BodyTailKey {
+            turning: tail.turning.map(|turning| TurningTailKey {
+                harness: turning.harness,
+                read_once_written: turning.read_once_written,
                 frame: sidebar::frame(wall),
-            },
-            Tail::Prompt { rows_below, .. } => BodyTailKey::Prompt {
-                typed_version: typed.version(),
-                rows_below,
-            },
+            }),
+            queue_version: queue.version(),
+            typed_version: typed.version(),
+            rows_below: tail.prompt.map(|prompt| prompt.rows_below),
         };
         let talk_version = talk.version();
         let reuse = self.body.as_ref().is_some_and(|cached| {
@@ -889,7 +991,7 @@ impl LayoutCache {
             if *scroll > 0 && added_rows > 0 {
                 *scroll = scroll.saturating_add(added_rows);
             }
-            let tail_rows = build_tail(talk, typed, tail, inner, dim, yours);
+            let tail_rows = build_tail(talk, queue, typed, tail, inner, dim, yours);
             window_body(talk_rows, tail_rows, inner, rows_max, *scroll)
         };
         *scroll = clamped;
@@ -1049,6 +1151,7 @@ pub struct Ask {
     mode: AskMode,
     turn: Option<ActiveTurn>,
     talk: Talk,
+    queue: Queue,
     typed: Typed,
     readable: Readable,
     discard: DiscardGuard,
@@ -1079,6 +1182,7 @@ impl Ask {
             },
             turn: None,
             talk: Talk::default(),
+            queue: Queue::default(),
             typed: Typed::default(),
             readable: Readable::Nothing,
             discard: DiscardGuard::new(),
@@ -1112,6 +1216,7 @@ impl Ask {
             },
             turn: None,
             talk: Talk::default(),
+            queue: Queue::default(),
             typed: Typed::default(),
             readable: Readable::Nothing,
             discard: DiscardGuard::new(),
@@ -1178,6 +1283,7 @@ impl Ask {
             mode: AskMode::Review(ReviewSession::Unstarted { context }),
             turn: None,
             talk: Talk::default(),
+            queue: Queue::default(),
             typed: Typed::new(initial),
             readable: Readable::Nothing,
             discard: DiscardGuard::new(),
@@ -1267,20 +1373,17 @@ impl Ask {
         if body.key.talk_version != self.talk.version() {
             return None;
         }
-        let same_tail = match (&self.turn, body.key.tail) {
-            (
-                Some(turn),
-                BodyTailKey::Turning {
-                    harness,
-                    read_once_written,
-                    ..
-                },
-            ) => turn.harness == harness && turn.read_once_written == read_once_written,
-            (None, BodyTailKey::Prompt { typed_version, .. }) => {
-                typed_version == self.typed.version()
+        let same_turning = match (&self.turn, body.key.tail.turning) {
+            (Some(turn), Some(turning)) => {
+                turn.harness == turning.harness
+                    && turn.read_once_written == turning.read_once_written
             }
-            (Some(_), BodyTailKey::Prompt { .. }) | (None, BodyTailKey::Turning { .. }) => false,
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
         };
+        let same_tail = same_turning
+            && body.key.tail.queue_version == self.queue.version()
+            && body.key.tail.typed_version == self.typed.version();
         same_tail.then_some(body.viewport.scroll_max())
     }
 
@@ -1325,23 +1428,96 @@ impl Ask {
         }
     }
 
+    #[cfg(test)]
+    pub fn queued_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[cfg(test)]
+    pub fn remove_queued(&mut self, index: usize) -> Option<String> {
+        let removed = self.queue.remove(index)?;
+        self.reset_scroll();
+        self.clear_selection();
+        Some(removed)
+    }
+
+    pub fn clear_queue(&mut self) -> bool {
+        if !self.queue.clear() {
+            return false;
+        }
+        self.reset_scroll();
+        self.clear_selection();
+        true
+    }
+
+    fn edit_newest_queued(&mut self) -> bool {
+        let Some(newest) = self.queue.pop_back() else {
+            return false;
+        };
+        let current = self.typed.take();
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            let queued = self.queue.enqueue(trimmed);
+            assert!(queued, "swapping draft into queue fits after pop");
+        }
+        self.typed.restore(newest);
+        self.reset_scroll();
+        self.clear_selection();
+        true
+    }
+
+    fn enqueue_draft(&mut self) -> bool {
+        if self.typed.as_str().trim().is_empty() || self.queue.is_full() {
+            return false;
+        }
+        let words = self.typed.take();
+        let queued = self.queue.enqueue(&words);
+        assert!(queued, "non-empty draft enqueues when queue has room");
+        self.reset_scroll();
+        self.clear_selection();
+        true
+    }
+
     fn edit_key(&mut self, key: &PressedKey) -> Edited {
         if key.is_press() && key.chord() == COPY_KEY {
             return self.latest_reply().map_or(Edited::Ignored, Edited::Copy);
         }
-        if self.turning() {
-            return Edited::Ignored;
-        }
         let bare = key.modifiers().is_empty();
         let shift_or_bare = key.modifiers().difference(KeyModifiers::SHIFT).is_empty();
         let control = key.modifiers() == KeyModifiers::CONTROL;
+        let alt = key.modifiers() == KeyModifiers::ALT;
+        if key.is_press() && alt {
+            match key.code() {
+                KeyCode::Up if self.edit_newest_queued() => return Edited::Changed,
+                KeyCode::Backspace | KeyCode::Delete if self.queue.pop_back().is_some() => {
+                    self.reset_scroll();
+                    self.clear_selection();
+                    return Edited::Changed;
+                }
+                KeyCode::Char('x') if self.clear_queue() => return Edited::Changed,
+                KeyCode::Enter if !self.queue.is_empty() => {
+                    self.reset_scroll();
+                    self.clear_selection();
+                    return Edited::SendNow;
+                }
+                _ => {}
+            }
+        }
         match key.code() {
             KeyCode::Enter
                 if shift_or_bare && key.is_press() && !self.typed.as_str().trim().is_empty() =>
             {
-                self.reset_scroll();
-                self.clear_selection();
-                Edited::Send
+                if self.turning() {
+                    if self.enqueue_draft() {
+                        Edited::Changed
+                    } else {
+                        Edited::Ignored
+                    }
+                } else {
+                    self.reset_scroll();
+                    self.clear_selection();
+                    Edited::Send
+                }
             }
             KeyCode::Backspace if shift_or_bare => {
                 self.reset_scroll();
@@ -1435,7 +1611,8 @@ impl Ask {
             if key.is_press() {
                 self.clear_selection();
             }
-            return match self.discard.on_esc(kind, !self.typed.as_str().is_empty()) {
+            let has_unsent = !self.typed.as_str().is_empty() || !self.queue.is_empty();
+            return match self.discard.on_esc(kind, has_unsent) {
                 DiscardOutcome::Close => Keyed::Dismiss,
                 DiscardOutcome::Ignore | DiscardOutcome::Armed => Keyed::Nothing,
             };
@@ -1468,6 +1645,7 @@ impl Ask {
         }
         match self.edit_key(key) {
             Edited::Send => Keyed::Send,
+            Edited::SendNow => Keyed::SendNow,
             Edited::Copy(excerpt) => Keyed::Copy(excerpt),
             Edited::Changed | Edited::Ignored => Keyed::Nothing,
         }
@@ -1507,6 +1685,7 @@ impl Ask {
             Edited::Ignored => DockedKeyed::Ignored,
             Edited::Changed => DockedKeyed::Changed,
             Edited::Send => DockedKeyed::Send,
+            Edited::SendNow => DockedKeyed::SendNow,
             Edited::Copy(excerpt) => DockedKeyed::Copy(excerpt),
         }
     }
@@ -1514,18 +1693,13 @@ impl Ask {
     pub fn paste(&mut self, text: &str) {
         self.clear_selection();
         self.discard.disarm();
-        if !self.turning() {
-            self.reset_scroll();
-            self.typed.edit(|field| field.insert_str(&plain(text)));
-        }
+        self.reset_scroll();
+        self.typed.edit(|field| field.insert_str(&plain(text)));
     }
 
     pub fn dictated(&mut self, text: &str) {
         self.clear_selection();
         self.discard.disarm();
-        if self.turning() {
-            return;
-        }
         self.reset_scroll();
         self.typed.edit(|field| field.insert_dictated(&plain(text)));
     }
@@ -1536,14 +1710,40 @@ impl Ask {
         marked: Marked,
         picked: Harness,
     ) -> Option<Pending> {
+        self.discard.disarm();
         if self.turning() {
+            let _ = self.enqueue_draft();
             return None;
         }
-        self.discard.disarm();
         let words = self.typed.take().trim().to_owned();
         if words.is_empty() {
             return None;
         }
+        self.start_turn(words, turns, marked, picked, false)
+    }
+
+    pub fn prepare_queued_turn(
+        &mut self,
+        turns: &mut Option<TurnId>,
+        marked: Marked,
+        picked: Harness,
+    ) -> Option<Pending> {
+        if self.turning() {
+            return None;
+        }
+        let words = self.queue.pop_front()?;
+        self.discard.disarm();
+        self.start_turn(words, turns, marked, picked, true)
+    }
+
+    fn start_turn(
+        &mut self,
+        words: String,
+        turns: &mut Option<TurnId>,
+        marked: Marked,
+        picked: Harness,
+        from_queue: bool,
+    ) -> Option<Pending> {
         self.reset_scroll();
         self.clear_selection();
         let (on, cwd) = match &self.works {
@@ -1564,7 +1764,11 @@ impl Ask {
                     None => match CommandHarness::from_picked(picked) {
                         Ok(harness) => harness,
                         Err(why) => {
-                            self.typed.restore(words);
+                            if from_queue {
+                                self.queue.push_front(words);
+                            } else {
+                                self.typed.restore(words);
+                            }
                             let wrong = format!("ask: {why}");
                             self.talk.push(Said::Wrong(wrong.clone()));
                             self.set_unread(wrong);
@@ -1920,10 +2124,14 @@ impl Ask {
             .then(|| CommandHarness::from_picked(picked).err())
             .flatten();
         let mut footer = vec![Line::default()];
-        let mut keys = if self.turning() {
-            vec![(Hint::Esc, "Close")]
-        } else if self.discard.is_armed() {
+        let mut keys = if self.discard.is_armed() {
             vec![DiscardGuard::hint()]
+        } else if self.turning() {
+            if self.typed.as_str().is_empty() {
+                vec![(Hint::Esc, "Close")]
+            } else {
+                vec![(Hint::Enter, "Queue"), (Hint::Esc, "Close")]
+            }
         } else if let Some(why) = &unsupported {
             footer.extend(menu::says_lines(menu::Says::Wrong(why), inner));
             vec![(Hint::Tab, "Switch"), (Hint::Esc, "Close")]
@@ -1949,16 +2157,19 @@ impl Ask {
         let tail = Tail::of(
             self.turn.as_ref(),
             &self.talk,
+            &self.queue,
             &self.typed,
             inner,
             body_rows_max,
         );
         let has_reply = self.has_reply();
+        let has_queued = !self.queue.is_empty();
         let offers_read_aloud = self.offers_read_aloud();
         let discard_armed = self.discard.is_armed();
         let layout = self.layout.get_or_insert_default();
         let body = layout.prepare_body(
             &self.talk,
+            &self.queue,
             &self.typed,
             tail,
             inner,
@@ -1967,6 +2178,9 @@ impl Ask {
             wall,
         );
         let kept_spinner = body.kept_spinner && inner > 0;
+        if has_queued && !discard_armed {
+            keys.insert(keys.len() - 1, (Hint::Alt('x'), "Clear queue"));
+        }
         if body.scrollable() && !discard_armed {
             keys.insert(keys.len() - 1, (Hint::Moves, "Scroll"));
         }
@@ -2034,6 +2248,7 @@ impl Ask {
         let tail = Tail::of(
             self.turn.as_ref(),
             &self.talk,
+            &self.queue,
             &self.typed,
             inner,
             body_rows_max,
@@ -2041,6 +2256,7 @@ impl Ask {
         let layout = self.layout.get_or_insert_default();
         let body = layout.prepare_body(
             &self.talk,
+            &self.queue,
             &self.typed,
             tail,
             inner,
@@ -2097,12 +2313,16 @@ fn cursor_placement(
     tail: Tail,
 ) -> Option<crate::cursor::CursorPlacement> {
     let content_area = crate::cursor::box_content(box_area);
-    if let Tail::Prompt { caret, rows_below } = tail
+    if let Some(prompt) = tail.prompt
         && !body.rows.is_empty()
     {
-        let rows_from_caret = caret.rows - caret.row - rows_below;
+        let rows_from_caret = prompt.caret.rows - prompt.caret.row - prompt.rows_below;
         let row = body.rows.len().saturating_sub(rows_from_caret);
-        return crate::cursor::CursorPlacement::text_input_at(content_area, row, caret.column);
+        return crate::cursor::CursorPlacement::text_input_at(
+            content_area,
+            row,
+            prompt.caret.column,
+        );
     }
     crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
 }
@@ -2178,23 +2398,21 @@ fn finish_draw(
 
 fn build_tail(
     talk: &Talk,
+    queue: &Queue,
     typed: &Typed,
     tail: BodyTailKey,
     inner: usize,
     dim: Style,
     yours: Style,
 ) -> Vec<BodyRow> {
-    match tail {
-        BodyTailKey::Turning {
-            harness,
-            read_once_written,
-            frame,
-        } => {
-            let mut asking = format!("Asking {}…", headless::writer(harness, asks::MODEL));
-            if read_once_written {
-                asking.push_str(" It is read aloud once written.");
-            }
-            menu::waiting(&asking, inner, dim, frame)
+    let mut rows = Vec::new();
+    if let Some(turning) = tail.turning {
+        let mut asking = format!("Asking {}…", headless::writer(turning.harness, asks::MODEL));
+        if turning.read_once_written {
+            asking.push_str(" It is read aloud once written.");
+        }
+        rows.extend(
+            menu::waiting(&asking, inner, dim, turning.frame)
                 .into_iter()
                 .enumerate()
                 .map(|(index, line)| BodyRow {
@@ -2202,15 +2420,62 @@ fn build_tail(
                     join: None,
                     cut: None,
                     spinner: index == 0,
-                })
-                .collect()
-        }
-        BodyTailKey::Prompt { rows_below, .. } => {
-            let mut rows = prompt_rows(typed.as_str(), !talk.is_empty(), inner, yours);
-            rows.truncate(rows.len() - rows_below);
-            rows
-        }
+                }),
+        );
     }
+    if !queue.is_empty() {
+        if !rows.is_empty() || !talk.is_empty() {
+            rows.push(BodyRow {
+                line: Line::default(),
+                join: None,
+                cut: None,
+                spinner: false,
+            });
+        }
+        rows.extend(queue_rows(queue, tail.turning.is_none(), inner, dim));
+    }
+    if let Some(rows_below) = tail.rows_below {
+        let after_above = !talk.is_empty() || !rows.is_empty();
+        let mut prompt = prompt_rows(typed.as_str(), after_above, inner, yours);
+        prompt.truncate(prompt.len() - rows_below);
+        rows.extend(prompt);
+    }
+    rows
+}
+
+fn queue_rows(queue: &Queue, paused: bool, inner: usize, dim: Style) -> Vec<BodyRow> {
+    let mut rows = Vec::with_capacity(queue.len() + 1);
+    let header = if paused {
+        format!("Queued ({}, paused)", queue.len())
+    } else {
+        format!("Queued ({})", queue.len())
+    };
+    let header_line = if inner <= 1 {
+        " ".to_owned()
+    } else {
+        format!(" {}", sidebar::cut(&header, inner - 1))
+    };
+    rows.push(BodyRow {
+        line: Line::styled(header_line, dim),
+        join: None,
+        cut: None,
+        spinner: false,
+    });
+    for (index, item) in queue.iter().enumerate() {
+        let entry = format!("{}. {}", index + 1, plain(item));
+        let line = if inner <= 1 {
+            " ".to_owned()
+        } else {
+            format!(" {}", sidebar::cut(&entry, inner - 1))
+        };
+        rows.push(BodyRow {
+            line: Line::styled(line, dim),
+            join: None,
+            cut: None,
+            spinner: false,
+        });
+    }
+    rows
 }
 
 fn cached_talk_rows<'a>(
@@ -2644,7 +2909,10 @@ mod tests {
         assert_eq!(ask.typed.as_str(), "Open a tab. Then run the tests.");
         let _ = ask.in_a_turn(Harness::ClaudeCode, Some(1));
         ask.dictated("Close it.");
-        assert_eq!(ask.typed.as_str(), "Open a tab. Then run the tests.");
+        assert_eq!(
+            ask.typed.as_str(),
+            "Open a tab. Then run the tests. Close it."
+        );
     }
 
     #[test]
@@ -2702,9 +2970,14 @@ mod tests {
             Some(&session)
         );
         assert_eq!(ask.key(&key(KeyCode::Char('y'))), Keyed::Nothing);
+        assert_eq!(ask.typed.as_str(), "y");
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
-        ask.paste("y");
         assert_eq!(ask.typed.as_str(), "");
+        assert_eq!(ask.queued_len(), 1);
+        ask.paste("z");
+        assert_eq!(ask.typed.as_str(), "z");
+        let _ = ask.typed.take();
+        assert!(ask.clear_queue());
         let mut asked = [
             "╭─ Ask ────────────────────────────── lune/main ─╮",
             "│ › close bipa and elo                           │",
@@ -5018,5 +5291,135 @@ mod tests {
                 .to_string()
                 .contains("↓ 3 lines below")
         );
+    }
+
+    #[test]
+    fn typing_pasting_dictating_and_queueing_work_during_active_turn_up_to_cap() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let _turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
+
+        typed(&mut ask, "check ");
+        ask.paste("clip");
+        ask.dictated("now");
+        assert_eq!(ask.typed.as_str(), "check clip now");
+        assert_eq!(ask.key(&key(KeyCode::Left)), Keyed::Nothing);
+        assert_eq!(ask.key(&key(KeyCode::Char('!'))), Keyed::Nothing);
+        assert_eq!(ask.typed.as_str(), "check clip no!w");
+        assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(ask.typed.as_str(), "");
+        assert_eq!(ask.queued_len(), 1);
+
+        for index in 2..=QUEUE_MAX {
+            ask.paste(&format!("follow-up {index}"));
+            assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        }
+        assert_eq!(ask.queued_len(), QUEUE_MAX);
+
+        ask.paste("overflow draft");
+        assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(ask.queued_len(), QUEUE_MAX);
+        assert_eq!(ask.typed.as_str(), "overflow draft");
+    }
+
+    #[test]
+    fn queue_renders_above_composer_with_order_edit_remove_clear_and_send_now_controls() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
+        ask.talk.push(Said::You("first".to_owned()));
+
+        typed(&mut ask, "second check");
+        assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        typed(&mut ask, "third check");
+        assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
+
+        let lines = shown(&mut ask, 56, 14);
+        assert!(
+            lines.iter().any(|row| row.contains("Queued (2)")),
+            "queued header renders while turning: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|row| row.contains("1. second check")),
+            "first queued item renders in order: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|row| row.contains("2. third check")),
+            "second queued item renders in order: {lines:#?}"
+        );
+
+        let alt_up = key_event(KeyCode::Up, KeyModifiers::ALT, KeyEventKind::Press);
+        assert_eq!(ask.key(&alt_up), Keyed::Nothing);
+        assert_eq!(ask.typed.as_str(), "third check");
+        assert_eq!(ask.queued_len(), 1);
+
+        typed(&mut ask, " edited");
+        assert_eq!(ask.key(&alt_up), Keyed::Nothing);
+        assert_eq!(ask.typed.as_str(), "second check");
+        assert_eq!(ask.queued_len(), 1);
+
+        let alt_enter = key_event(KeyCode::Enter, KeyModifiers::ALT, KeyEventKind::Press);
+        assert_eq!(ask.key(&alt_enter), Keyed::SendNow);
+        assert_eq!(ask.key_docked(&alt_enter), DockedKeyed::SendNow);
+
+        assert_eq!(ask.remove_queued(0).as_deref(), Some("third check edited"));
+        assert_eq!(ask.queued_len(), 0);
+
+        let _ = ask.typed.take();
+        typed(&mut ask, "alpha");
+        assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        typed(&mut ask, "beta");
+        assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        let alt_bs = key_event(KeyCode::Backspace, KeyModifiers::ALT, KeyEventKind::Press);
+        assert_eq!(ask.key(&alt_bs), Keyed::Nothing);
+        assert_eq!(ask.queued_len(), 1);
+
+        let alt_x = key_event(KeyCode::Char('x'), KeyModifiers::ALT, KeyEventKind::Press);
+        assert_eq!(ask.key(&alt_x), Keyed::Nothing);
+        assert_eq!(ask.queued_len(), 0);
+
+        typed(&mut ask, "after error");
+        assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        ask.heard(turn, Heard::Ended(Err("boom".to_owned())));
+        assert!(!ask.turning());
+        assert_eq!(ask.queued_len(), 1);
+        let paused_lines = shown(&mut ask, 56, 14);
+        assert!(
+            paused_lines
+                .iter()
+                .any(|row| row.contains("Queued (1, paused)")),
+            "paused queue header renders after error: {paused_lines:#?}"
+        );
+    }
+
+    #[test]
+    fn esc_discard_guard_protects_non_empty_queue_and_stop_preserves_queued_items() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let _turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
+        typed(&mut ask, "keep me");
+        assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
+        assert_eq!(ask.typed.as_str(), "");
+        assert_eq!(ask.queued_len(), 1);
+
+        assert_eq!(ask.key(&key(KeyCode::Esc)), Keyed::Nothing);
+        assert_eq!(ask.key(&key(KeyCode::Esc)), Keyed::Dismiss);
+
+        ask.stop(AskId::of(2));
+        assert!(!ask.turning());
+        assert_eq!(ask.queued_len(), 1);
+
+        let mut turns = None;
+        let unsupported = ask.prepare_queued_turn(&mut turns, Marked::default(), Harness::Codex);
+        assert!(unsupported.is_none());
+        assert_eq!(
+            ask.queued_len(),
+            1,
+            "unsupported harness restores queued prompt to front of queue"
+        );
+
+        let pending = ask
+            .prepare_queued_turn(&mut turns, Marked::default(), Harness::ClaudeCode)
+            .expect("supported harness drains queued prompt");
+        assert_eq!(pending.number(), AskId::of(2));
+        assert_eq!(ask.queued_len(), 0);
+        assert!(ask.turning());
     }
 }

@@ -106,7 +106,8 @@ struct ChatView: View {
                     } label: {
                         Text(
                             verbatim: String(
-                                (chat.turns.first?.words ?? chat.outbox.typed).prefix(72)))
+                                (chat.turns.first?.words ?? chat.queued.first?.words
+                                    ?? chat.outbox.typed).prefix(72)))
                         Text("\(chat.harness.title) · \(chat.machine)")
                     }
                     .disabled(!machines.contains { $0.name == chat.machine })
@@ -156,6 +157,7 @@ private struct ChatTranscript: View {
     @FocusState private var typing: Bool
     @State private var awayFromEnd = false
     @State private var pendingEdit: String?
+    @State private var pendingQueuedEdit: QueuedPrompt?
     @State private var surface = UUID()
 
     var body: some View {
@@ -247,26 +249,65 @@ private struct ChatTranscript: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            AskComposer(
-                outbox: thread.outbox, dictation: dictation,
-                prompt: "Message \(thread.harness.title)",
-                access: access, typing: $typing,
-                send: {
-                    guard access.canSend else { return }
-                    dictation.stop()
-                    dictation.clearNotice()
-                    if GCKeyboard.coalesced == nil { typing = false }
-                    thread.send(using: luned, announcements: announcements, surface: surface)
-                },
-                toggleDictation: {
-                    typing = false
-                    dictation.toggle(
-                        into: thread.outbox, announcements: announcements, surface: surface)
-                },
-                stop: thread.busy ? { thread.cancel(on: surface) } : nil
-            )
+            VStack(spacing: 0) {
+                if !thread.queued.isEmpty {
+                    QueuedPromptsTray(
+                        items: thread.queued,
+                        paused: !thread.busy,
+                        canSendNow: activeMachine?.isReached == true,
+                        edit: editQueued,
+                        sendNow: { item in
+                            dictation.stop()
+                            dictation.clearNotice()
+                            if GCKeyboard.coalesced == nil { typing = false }
+                            thread.sendNow(
+                                item.id, using: luned, announcements: announcements,
+                                surface: surface
+                            )
+                        },
+                        remove: { item in
+                            _ = thread.removeQueued(item.id)
+                        }
+                    )
+                }
+                AskComposer(
+                    outbox: thread.outbox, dictation: dictation,
+                    prompt: "Message \(thread.harness.title)",
+                    access: access, typing: $typing,
+                    send: {
+                        guard access.canSubmit else { return }
+                        dictation.stop()
+                        dictation.clearNotice()
+                        if GCKeyboard.coalesced == nil { typing = false }
+                        thread.send(using: luned, announcements: announcements, surface: surface)
+                    },
+                    toggleDictation: {
+                        typing = false
+                        dictation.toggle(
+                            into: thread.outbox, announcements: announcements, surface: surface)
+                    },
+                    stop: thread.busy ? { thread.cancel(on: surface) } : nil
+                )
+            }
         }
         .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
+        .alert(
+            "Replace current draft?",
+            isPresented: Binding(
+                get: { pendingQueuedEdit != nil },
+                set: { if !$0 { pendingQueuedEdit = nil } }
+            ),
+            presenting: pendingQueuedEdit
+        ) { item in
+            Button("Replace", role: .destructive) {
+                if thread.editQueued(item.id, replacingDraft: true) {
+                    typing = true
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Replacing your draft will discard the unsent text in the composer.")
+        }
         .announce(
             thread.waitingAnnouncement,
             surface: surface
@@ -295,7 +336,7 @@ private struct ChatTranscript: View {
     }
 
     private var access: ComposerAccess {
-        ComposerAccess(busy: thread.busy, reach: activeMachine)
+        ComposerAccess(busy: thread.busy, reach: activeMachine, allowsQueue: true)
     }
 
     private var switchAction: HostSwitchAction? {
@@ -332,6 +373,17 @@ private struct ChatTranscript: View {
             typing = true
         } else {
             pendingEdit = words
+        }
+    }
+
+    private func editQueued(_ item: QueuedPrompt) {
+        guard !thread.outbox.locked else { return }
+        dictation.stop()
+        dictation.clearNotice()
+        if thread.editQueued(item.id) {
+            typing = true
+        } else {
+            pendingQueuedEdit = item
         }
     }
 
@@ -384,5 +436,84 @@ private struct ChatTranscript: View {
             TapGesture().onEnded { _ in typing = false },
             including: typing ? .all : .subviews
         )
+    }
+}
+
+private struct QueuedPromptsTray: View {
+    let items: [QueuedPrompt]
+    let paused: Bool
+    let canSendNow: Bool
+    let edit: (QueuedPrompt) -> Void
+    let sendNow: (QueuedPrompt) -> Void
+    let remove: (QueuedPrompt) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(
+                paused
+                    ? "Queued (\(items.count)) · Paused"
+                    : "Queued (\(items.count))"
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Palette.mute)
+            if items.count > 3 {
+                ScrollView {
+                    rows
+                }
+                .frame(maxHeight: 168)
+            } else {
+                rows
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+        .background(Palette.ink)
+    }
+
+    private var rows: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                HStack(spacing: 8) {
+                    Text("\(index + 1).")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Palette.mute)
+                    Text(item.words)
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.text)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        edit(item)
+                    } label: {
+                        Label("Edit", systemImage: "pencil")
+                            .labelStyle(.iconOnly)
+                            .font(.subheadline)
+                            .touchTarget()
+                    }
+                    Button {
+                        sendNow(item)
+                    } label: {
+                        Label("Send now", systemImage: "arrow.up.circle")
+                            .labelStyle(.iconOnly)
+                            .font(.subheadline)
+                            .touchTarget()
+                    }
+                    .disabled(!canSendNow)
+                    Button {
+                        remove(item)
+                    } label: {
+                        Label("Remove", systemImage: "xmark.circle")
+                            .labelStyle(.iconOnly)
+                            .font(.subheadline)
+                            .foregroundStyle(Palette.mute)
+                            .touchTarget()
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
     }
 }

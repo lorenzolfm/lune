@@ -264,11 +264,16 @@ struct TalkHostMenu: View {
 enum ComposerAccess: Equatable {
     case locked
     case draftOnly
+    case queueOnly
     case full
 
-    init(busy: Bool, reach: MachineReach?) {
+    init(busy: Bool, reach: MachineReach?, allowsQueue: Bool = false) {
         if busy {
-            self = .locked
+            if allowsQueue {
+                self = reach?.isReached == true ? .queueOnly : .draftOnly
+            } else {
+                self = .locked
+            }
         } else if let reach, reach.isReached {
             self = .full
         } else {
@@ -277,6 +282,8 @@ enum ComposerAccess: Equatable {
     }
 
     var canSend: Bool { self == .full }
+    var canQueue: Bool { self == .queueOnly }
+    var canSubmit: Bool { canSend || canQueue }
     var canDictate: Bool { self != .locked }
 }
 
@@ -295,7 +302,7 @@ struct AskComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            OutboxNote(outbox: outbox, enabled: access.canSend, retry: send)
+            OutboxNote(outbox: outbox, enabled: access.canSubmit, retry: send)
             DictationStatus(dictation: dictation)
             composerContainer
                 .padding(.horizontal, 5)
@@ -380,12 +387,18 @@ struct AskComposer: View {
     @ViewBuilder
     private var primaryActionButton: some View {
         if let stop {
-            Button(action: stop) {
-                Label("Stop", systemImage: "stop.circle.fill")
+            if access.canQueue {
+                HStack(spacing: 4) {
+                    stopButton(stop)
+                    SendButton(
+                        title: "Queue", systemImage: "arrow.up.circle.fill", outbox: outbox,
+                        enabled: true, touchTarget: true, action: send
+                    )
                     .labelStyle(.iconOnly)
                     .font(.title)
-                    .foregroundStyle(Palette.red)
-                    .touchTarget()
+                }
+            } else {
+                stopButton(stop)
             }
         } else {
             SendButton(
@@ -394,6 +407,16 @@ struct AskComposer: View {
             )
             .labelStyle(.iconOnly)
             .font(.title)
+        }
+    }
+
+    private func stopButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label("Stop", systemImage: "stop.circle.fill")
+                .labelStyle(.iconOnly)
+                .font(.title)
+                .foregroundStyle(Palette.red)
+                .touchTarget()
         }
     }
 }

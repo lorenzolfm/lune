@@ -2,14 +2,25 @@ import Foundation
 import LunePhone
 import Observation
 
+struct QueuedPrompt: Identifiable, Equatable {
+    let id: UUID
+    let words: String
+
+    init(id: UUID = UUID(), words: String) {
+        self.id = id
+        self.words = words
+    }
+}
+
 @Observable
 final class ChatThread: Identifiable {
     private enum ActiveDelivery {
         case idle
-        case sending(task: Task<Void, Never>, surface: UUID)
-        case retrying(task: Task<Void, Never>)
+        case sending(id: UUID, task: Task<Void, Never>, surface: UUID)
+        case retrying(id: UUID, task: Task<Void, Never>)
     }
 
+    static let queueMax = 16
     private static let turnsMax = 100
     private static let transcriptBytesMax = 2 * 1024 * 1024
 
@@ -20,6 +31,7 @@ final class ChatThread: Identifiable {
     private let chat: LunePhone.Chat
     private(set) var trimmed = false
     private(set) var turns: [AskTurn] = []
+    private(set) var queued: [QueuedPrompt] = []
     private var activeDelivery: ActiveDelivery = .idle
 
     init(machine: String, harness: Harness) {
@@ -39,13 +51,23 @@ final class ChatThread: Identifiable {
         waiting ? .waiting(for: harness.title) : nil
     }
 
-    var canDiscard: Bool { !busy && outbox.typed.isEmpty }
+    var canQueue: Bool { queued.count < Self.queueMax }
+    var canDiscard: Bool { !busy && outbox.typed.isEmpty && queued.isEmpty }
     var unsent: Bool { turns.isEmpty && !busy }
     var empty: Bool { turns.isEmpty && canDiscard }
 
     func send(using luned: Luned, announcements: AnnouncementBus, surface: UUID) {
-        guard access(in: luned).canSend else { return }
-        send(announcements: announcements, surface: surface) { [self] words in
+        let currentAccess = access(in: luned)
+        if currentAccess.canQueue {
+            _ = enqueue()
+            return
+        }
+        guard currentAccess.canSend else { return }
+        send(
+            announcements: announcements,
+            surface: surface,
+            canDrain: { [self] in isReached(in: luned) }
+        ) { [self] words in
             try luned.send(words, to: chat, on: machine)
         }
     }
@@ -53,12 +75,93 @@ final class ChatThread: Identifiable {
     func send(
         announcements: AnnouncementBus,
         surface: UUID,
+        canDrain: @escaping () -> Bool = { true },
         asking: @escaping (String) throws -> Asking
     ) {
         guard !busy, outbox.ready else { return }
+        let deliveryID = UUID()
         activeDelivery = .sending(
+            id: deliveryID,
             task: Task {
-                await deliver(announcements: announcements, asking: asking)
+                await deliver(
+                    id: deliveryID,
+                    announcements: announcements,
+                    canDrain: canDrain,
+                    asking: asking
+                )
+            },
+            surface: surface
+        )
+    }
+
+    @discardableResult
+    func enqueue() -> Bool {
+        guard !outbox.locked, canQueue else { return false }
+        let trimmed = outbox.typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        queued.append(QueuedPrompt(words: trimmed))
+        outbox.typed = ""
+        outbox.dismissFailure()
+        assert(queued.count <= Self.queueMax)
+        return true
+    }
+
+    @discardableResult
+    func editQueued(_ id: QueuedPrompt.ID, replacingDraft: Bool = false) -> Bool {
+        guard !outbox.locked, let index = queued.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        let words = queued[index].words
+        let loaded = replacingDraft ? outbox.replaceDraft(words) : outbox.loadDraft(words)
+        guard loaded else { return false }
+        queued.remove(at: index)
+        return true
+    }
+
+    @discardableResult
+    func removeQueued(_ id: QueuedPrompt.ID) -> QueuedPrompt? {
+        guard let index = queued.firstIndex(where: { $0.id == id }) else { return nil }
+        return queued.remove(at: index)
+    }
+
+    func sendNow(
+        _ id: QueuedPrompt.ID,
+        using luned: Luned,
+        announcements: AnnouncementBus,
+        surface: UUID
+    ) {
+        guard isReached(in: luned) else { return }
+        sendNow(
+            id,
+            announcements: announcements,
+            surface: surface,
+            canDrain: { [self] in isReached(in: luned) }
+        ) { [self] words in
+            try luned.send(words, to: chat, on: machine)
+        }
+    }
+
+    func sendNow(
+        _ id: QueuedPrompt.ID,
+        announcements: AnnouncementBus,
+        surface: UUID,
+        canDrain: @escaping () -> Bool = { true },
+        asking: @escaping (String) throws -> Asking
+    ) {
+        guard let item = removeQueued(id) else { return }
+        let previousTask = activeTask
+        previousTask?.cancel()
+        let deliveryID = UUID()
+        activeDelivery = .sending(
+            id: deliveryID,
+            task: Task {
+                await previousTask?.value
+                await deliverQueued(
+                    words: item.words,
+                    id: deliveryID,
+                    canDrain: canDrain,
+                    asking: asking
+                )
             },
             surface: surface
         )
@@ -68,36 +171,67 @@ final class ChatThread: Identifiable {
         switch activeDelivery {
         case .idle:
             return
-        case .sending(let task, let current):
+        case .sending(let id, let task, let current):
             if let surface, surface != current {
-                activeDelivery = .sending(task: task, surface: surface)
+                activeDelivery = .sending(id: id, task: task, surface: surface)
             }
             task.cancel()
-        case .retrying(let task):
+        case .retrying(_, let task):
             task.cancel()
         }
     }
 
     func retry(_ turn: AskTurn, using luned: Luned) {
         guard access(in: luned).canSend, let index = turns.restart(turn) else { return }
+        let deliveryID = UUID()
         activeDelivery = .retrying(
-            task: Task { await redeliver(words: turn.words, into: index, using: luned) }
+            id: deliveryID,
+            task: Task {
+                await redeliver(id: deliveryID, words: turn.words, into: index, using: luned)
+            }
         )
+    }
+
+    private var activeTask: Task<Void, Never>? {
+        switch activeDelivery {
+        case .idle: nil
+        case .sending(_, let task, _), .retrying(_, let task): task
+        }
+    }
+
+    private func isReached(in luned: Luned) -> Bool {
+        luned.machineReaches.first { $0.name == machine }?.isReached == true
     }
 
     private func access(in luned: Luned) -> ComposerAccess {
         ComposerAccess(
             busy: busy,
-            reach: luned.machineReaches.first { $0.name == machine }
+            reach: luned.machineReaches.first { $0.name == machine },
+            allowsQueue: true
         )
     }
 
+    private func clearDelivery(id: UUID) {
+        switch activeDelivery {
+        case .idle:
+            return
+        case .sending(let current, _, _) where current == id:
+            activeDelivery = .idle
+        case .retrying(let current, _) where current == id:
+            activeDelivery = .idle
+        case .sending, .retrying:
+            return
+        }
+    }
+
     private func deliver(
+        id: UUID,
         announcements: AnnouncementBus,
+        canDrain: () -> Bool,
         asking: (String) throws -> Asking
     ) async {
         precondition(busy, "deliver requires an active sending delivery")
-        defer { activeDelivery = .idle }
+        defer { clearDelivery(id: id) }
         var accepted: Asking?
         let outcome = await outbox.send { [self] words in
             let turn = try asking(words)
@@ -106,39 +240,100 @@ final class ChatThread: Identifiable {
             accepted = turn
         }
         if outcome == .cancelled {
-            if case .sending(_, let surface) = activeDelivery {
+            if case .sending(let current, _, let surface) = activeDelivery, current == id {
                 announcements.post(.cancelled, on: surface)
-            } else {
-                assertionFailure("chat delivery must be in sending state")
             }
         }
         guard let accepted else { return }
         outbox.movedOn()
         precondition(!turns.isEmpty)
-        await stream(accepted, into: turns.count - 1)
-    }
-
-    private func redeliver(words: String, into index: Int, using luned: Luned) async {
-        precondition(busy, "redeliver requires an active retrying delivery")
-        defer { activeDelivery = .idle }
-        do {
-            let turn = try luned.send(words, to: chat, on: machine)
-            try await turn.arrivedUnlessCancelled()
-            await stream(turn, into: index)
-        } catch {
-            turns[index].stopped = .current(error)
+        let completed = await stream(accepted, into: turns.count - 1)
+        if completed {
+            await drainQueue(canDrain: canDrain, asking: asking)
         }
     }
 
-    private func stream(_ accepted: Asking, into index: Int) async {
+    private func deliverQueued(
+        words: String,
+        id: UUID,
+        canDrain: () -> Bool,
+        asking: (String) throws -> Asking
+    ) async {
+        precondition(busy, "deliverQueued requires an active sending delivery")
+        defer { clearDelivery(id: id) }
+        let completed = await runQueuedTurn(words: words, asking: asking)
+        if completed {
+            await drainQueue(canDrain: canDrain, asking: asking)
+        }
+    }
+
+    private func redeliver(id: UUID, words: String, into index: Int, using luned: Luned) async {
+        precondition(busy, "redeliver requires an active retrying delivery")
+        defer { clearDelivery(id: id) }
         do {
-            while let step = try await accepted.nextUnlessCancelled() {
-                turns[index].steps.append(step)
+            let turn = try luned.send(words, to: chat, on: machine)
+            try await turn.arrivedUnlessCancelled()
+            let completed = await stream(turn, into: index)
+            if completed {
+                await drainQueue(
+                    canDrain: { [self] in isReached(in: luned) },
+                    asking: { [self] next in try luned.send(next, to: chat, on: machine) }
+                )
             }
         } catch {
             turns[index].stopped = .current(error)
         }
+    }
+
+    private func drainQueue(
+        canDrain: () -> Bool,
+        asking: (String) throws -> Asking
+    ) async {
+        while !Task.isCancelled, canDrain(), !queued.isEmpty {
+            let next = queued.removeFirst()
+            let completed = await runQueuedTurn(words: next.words, asking: asking)
+            if !completed {
+                if Task.isCancelled && turns.last?.words != next.words {
+                    queued.insert(next, at: 0)
+                }
+                return
+            }
+        }
+    }
+
+    private func runQueuedTurn(
+        words: String,
+        asking: (String) throws -> Asking
+    ) async -> Bool {
+        do {
+            let turn = try asking(words)
+            try await turn.arrivedUnlessCancelled()
+            turns.append(AskTurn(words: words))
+            return await stream(turn, into: turns.count - 1)
+        } catch {
+            if Task.isCancelled || error is CancellationError {
+                return false
+            }
+            var failed = AskTurn(words: words)
+            failed.stopped = .current(error)
+            turns.append(failed)
+            trimTranscript()
+            return false
+        }
+    }
+
+    private func stream(_ accepted: Asking, into index: Int) async -> Bool {
+        var completed = false
+        do {
+            while let step = try await accepted.nextUnlessCancelled() {
+                turns[index].steps.append(step)
+            }
+            completed = !Task.isCancelled
+        } catch {
+            turns[index].stopped = .current(error)
+        }
         trimTranscript()
+        return completed
     }
 
     private func trimTranscript() {

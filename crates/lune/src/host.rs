@@ -2107,30 +2107,9 @@ impl Default for HandsFree {
 }
 
 #[derive(Debug)]
-struct IdleAsk(Ask);
-
-impl IdleAsk {
-    fn new(ask: Ask) -> Result<IdleAsk, Ask> {
-        if ask.turning() {
-            Err(ask)
-        } else {
-            Ok(IdleAsk(ask))
-        }
-    }
-
-    fn into_inner(self) -> Ask {
-        self.0
-    }
-
-    fn as_mut(&mut self) -> &mut Ask {
-        &mut self.0
-    }
-}
-
-#[derive(Debug)]
 enum Where {
     Session(Option<HereAgent>),
-    Ask(IdleAsk),
+    Ask(Box<Ask>),
     Issue(Issue),
     HandsFree,
 }
@@ -10006,23 +9985,54 @@ impl App {
                 turn,
                 heard,
             } => {
-                let (read, dirty) = if let Some(Over::Ask(ask)) = &mut self.over
+                let picked = self.sidebar.kept_harness();
+                let ended_ok = matches!(heard, ask::Heard::Ended(Ok(())));
+                let active_ask = match &mut self.over {
+                    Some(Over::Ask(ask)) => Some(ask),
+                    Some(Over::Dictation(_, Where::Ask(ask))) => Some(ask.as_mut()),
+                    _ => None,
+                };
+                let (read, next, dirty) = if let Some(ask) = active_ask
                     && ask.number() == number
                 {
-                    (ask.heard(turn, heard), true)
+                    let drain = ended_ok && ask.turning_turn() == Some(turn);
+                    let read = ask.heard(turn, heard);
+                    let next = drain
+                        .then(|| {
+                            ask.prepare_queued_turn(&mut self.ask_turns, Marked::default(), picked)
+                        })
+                        .flatten();
+                    (read, next, true)
                 } else if let Some(Right::Home(shown)) = self.pane.right()
-                    && let Some(ask) = self.homes.shown_mut(shown).ask_numbered(number)
+                    && let Some(home) = Some(self.homes.shown_mut(shown))
+                    && let Some(ask) = home.ask_numbered(number)
                 {
-                    (ask.heard(turn, heard), true)
-                } else if let Some(ask) = self
+                    let drain = ended_ok && ask.turning_turn() == Some(turn);
+                    let read = ask.heard(turn, heard);
+                    let next = drain
+                        .then(|| home.drain_ask_queue(number, &mut self.ask_turns, picked))
+                        .flatten();
+                    (read, next, true)
+                } else if let Some(home) = self
                     .homes
                     .iter_mut()
-                    .find_map(|home| home.ask_numbered(number))
+                    .find(|home| home.has_ask_numbered(number))
                 {
-                    (ask.heard(turn, heard), false)
+                    let ask = home
+                        .ask_numbered(number)
+                        .expect("matched home holds ask with number");
+                    let drain = ended_ok && ask.turning_turn() == Some(turn);
+                    let read = ask.heard(turn, heard);
+                    let next = drain
+                        .then(|| home.drain_ask_queue(number, &mut self.ask_turns, picked))
+                        .flatten();
+                    (read, next, false)
                 } else {
-                    (None, false)
+                    (None, None, false)
                 };
+                if let Some(pending) = next {
+                    self.queue_effect(Effect::Ask(pending));
+                }
                 if let Some(answer) = read {
                     dirty | self.read_ask(&answer)
                 } else {
@@ -11683,6 +11693,7 @@ impl App {
                     match ask.key(&pressed) {
                         Keyed::Nothing => {}
                         Keyed::Send => self.converse(),
+                        Keyed::SendNow => self.converse_queued_now(),
                         Keyed::SwitchAgent => {
                             let next = agents::next(self.sidebar.kept_harness());
                             self.sidebar.keep_agent(next);
@@ -12772,6 +12783,13 @@ impl App {
             home::Keyed::Changed => true,
             home::Keyed::Send(pending) => {
                 self.queue_effect(Effect::Ask(*pending));
+                true
+            }
+            home::Keyed::SendNow { cancel, send } => {
+                if let Some(turn) = cancel {
+                    self.effects.cancel_ask(turn);
+                }
+                self.queue_effect(Effect::Ask(*send));
                 true
             }
             home::Keyed::Copy(excerpt) => {
@@ -17396,6 +17414,28 @@ impl App {
         }
     }
 
+    fn converse_queued_now(&mut self) {
+        let picked = self.sidebar.kept_harness();
+        let (cancel, pending) = if let Some(Over::Ask(ask)) = &mut self.over {
+            let cancel = ask.turning_turn();
+            if cancel.is_some() {
+                let next = ask::AskId::next(self.asks);
+                self.asks = Some(next);
+                ask.stop(next);
+            }
+            let pending = ask.prepare_queued_turn(&mut self.ask_turns, Marked::default(), picked);
+            (cancel, pending)
+        } else {
+            (None, None)
+        };
+        if let Some(turn) = cancel {
+            self.effects.cancel_ask(turn);
+        }
+        if let Some(pending) = pending {
+            self.queue_effect(Effect::Ask(pending));
+        }
+    }
+
     fn draft_issue(&mut self) {
         let drafting = if let Some(Over::Issue(issue)) = &mut self.over {
             issue.start_draft()
@@ -17523,16 +17563,10 @@ impl App {
                 self.unsweep_ask();
                 Some(Where::Session(self.sidebar.here_agent()))
             }
-            Some(Over::Ask(ask)) => match IdleAsk::new(ask) {
-                Ok(mut idle) => {
-                    idle.as_mut().clear_selection();
-                    Some(Where::Ask(idle))
-                }
-                Err(turning) => {
-                    self.over = Some(Over::Ask(turning));
-                    None
-                }
-            },
+            Some(Over::Ask(mut ask)) => {
+                ask.clear_selection();
+                Some(Where::Ask(Box::new(ask)))
+            }
             Some(Over::Issue(issue)) if issue.accepts_dictation() => Some(Where::Issue(issue)),
             other => {
                 self.over = other;
@@ -18494,12 +18528,11 @@ impl App {
                     );
                 }
             }
-            Where::Ask(ask) => {
-                let mut ask = ask.into_inner();
+            Where::Ask(mut ask) => {
                 if let Some(dictated) = &dictated {
                     ask.dictated(&dictated.written.to_string());
                 }
-                self.give(side, Some(Over::Ask(ask)), now);
+                self.give(side, Some(Over::Ask(*ask)), now);
                 if dictated.is_some_and(|dictated| dictated.sends) {
                     self.converse();
                 }
@@ -20007,7 +20040,7 @@ impl App {
             Some(Over::Dictation(dictation, under)) => {
                 match under {
                     Where::Ask(ask) => {
-                        let (ask_cadence, _) = ask.as_mut().draw(
+                        let (ask_cadence, _) = ask.draw(
                             buffer,
                             right,
                             self.sidebar.kept_harness(),
@@ -45461,5 +45494,186 @@ diff --git a/src/lib.rs b/src/lib.rs
             "Over::Ask routes ScrollDown wheel events back to bottom: {back_down:#?}"
         );
         assert!(back_down.iter().any(|row| row.contains("overlay line 20")));
+    }
+
+    #[test]
+    fn floating_ask_drains_queued_followups_fifo_pauses_on_error_and_supports_send_now() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+
+        let context = menu::Context::of_machine(Machine::Local, Origin::Views);
+        app.follow(Asked::Ask(Box::new(context)), now);
+        let _ = app.take_effects();
+
+        let enter = || {
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+        };
+        let alt_enter =
+            || Event::Input(Input::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
+
+        app.handle_at(Event::Input(Input::Paste("first".to_owned())), now);
+        app.handle_at(enter(), now);
+        let (ask_id, turn1) = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => (pending.number(), pending.turn()),
+            other => panic!("expected turn 1 Effect::Ask, got {other:?}"),
+        };
+
+        app.handle_at(Event::Input(Input::Paste("second".to_owned())), now);
+        app.handle_at(enter(), now);
+        app.handle_at(Event::Input(Input::Paste("third".to_owned())), now);
+        app.handle_at(enter(), now);
+        assert!(app.take_effects().is_empty());
+        assert!(matches!(&app.over, Some(Over::Ask(ask)) if ask.queued_len() == 2));
+
+        app.handle_at(
+            Event::Heard {
+                number: ask_id,
+                turn: turn1,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            now,
+        );
+        let (ask_id_2, turn2) = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => (pending.number(), pending.turn()),
+            other => panic!("expected auto-drained turn 2 Effect::Ask, got {other:?}"),
+        };
+        assert_eq!(ask_id_2, ask_id);
+        assert_ne!(turn2, turn1);
+        assert!(matches!(&app.over, Some(Over::Ask(ask)) if ask.queued_len() == 1));
+
+        app.handle_at(
+            Event::Heard {
+                number: ask_id,
+                turn: turn2,
+                heard: ask::Heard::Ended(Err("boom".to_owned())),
+            },
+            now,
+        );
+        assert!(
+            app.take_effects().is_empty(),
+            "turn error must pause queue drain"
+        );
+        assert!(
+            matches!(&app.over, Some(Over::Ask(ask)) if !ask.turning() && ask.queued_len() == 1)
+        );
+
+        app.handle_at(alt_enter(), now);
+        let turn3 = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => pending.turn(),
+            other => panic!("expected paused send-now Effect::Ask, got {other:?}"),
+        };
+        assert!(matches!(&app.over, Some(Over::Ask(ask)) if ask.turning_turn() == Some(turn3)));
+
+        app.handle_at(Event::Input(Input::Paste("urgent".to_owned())), now);
+        app.handle_at(enter(), now);
+        app.handle_at(alt_enter(), now);
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(
+                |effect| matches!(effect, Effect::CancelAsk(cancelled) if *cancelled == turn3)
+            ),
+            "send-now while turning must cancel active turn: {effects:?}"
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Ask(pending) if pending.turn() != turn3)),
+            "send-now while turning must dispatch queued prompt: {effects:?}"
+        );
+        assert!(
+            matches!(&app.over, Some(Over::Ask(ask)) if ask.turning() && ask.queued_len() == 0)
+        );
+    }
+
+    #[test]
+    fn docked_home_ask_drains_fifo_pauses_on_ctrl_c_and_supports_send_now() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        let _ = app.take_effects();
+        assert!(
+            matches!(app.pane.right(), Some(Right::Home(_))),
+            "expected Home pane to be open"
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('i'),
+                KeyModifiers::NONE,
+            ))),
+            now,
+        );
+        let _ = app.take_effects();
+
+        let enter = || {
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+        };
+        let ctrl_c = || {
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )))
+        };
+        let alt_enter =
+            || Event::Input(Input::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
+
+        app.handle_at(Event::Input(Input::Paste("first docked".to_owned())), now);
+        app.handle_at(enter(), now);
+        let (ask_id, turn1) = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => (pending.number(), pending.turn()),
+            other => panic!("expected docked turn 1 Effect::Ask, got {other:?}"),
+        };
+
+        app.handle_at(Event::Input(Input::Paste("second docked".to_owned())), now);
+        app.handle_at(enter(), now);
+        app.handle_at(Event::Input(Input::Paste("third docked".to_owned())), now);
+        app.handle_at(enter(), now);
+        assert!(app.take_effects().is_empty());
+
+        app.handle_at(
+            Event::Heard {
+                number: ask_id,
+                turn: turn1,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            now,
+        );
+        let turn2 = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => pending.turn(),
+            other => panic!("expected docked auto-drained turn 2 Effect::Ask, got {other:?}"),
+        };
+        assert_ne!(turn2, turn1);
+
+        app.handle_at(ctrl_c(), now);
+        let cancel_effects = app.take_effects();
+        assert!(
+            cancel_effects.iter().any(
+                |effect| matches!(effect, Effect::CancelAsk(cancelled) if *cancelled == turn2)
+            ),
+            "ctrl-c must cancel active docked turn: {cancel_effects:?}"
+        );
+        assert!(
+            !cancel_effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Ask(_))),
+            "ctrl-c must pause draining instead of starting queued prompt: {cancel_effects:?}"
+        );
+
+        app.handle_at(alt_enter(), now);
+        let resumed = app.take_effects();
+        assert!(
+            resumed
+                .iter()
+                .any(|effect| matches!(effect, Effect::Ask(pending) if pending.turn() != turn2)),
+            "alt-enter sends remaining queued prompt on home: {resumed:?}"
+        );
     }
 }

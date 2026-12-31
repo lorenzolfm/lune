@@ -761,6 +761,10 @@ pub enum Keyed {
     Ignored,
     Changed,
     Send(Box<ask::Pending>),
+    SendNow {
+        cancel: Option<ask::TurnId>,
+        send: Box<ask::Pending>,
+    },
     Copy(Excerpt),
     Cancel(ask::TurnId),
 }
@@ -793,6 +797,10 @@ impl Home {
             on: self.on.clone(),
             project: self.project,
         }
+    }
+
+    pub fn has_ask_numbered(&self, number: ask::AskId) -> bool {
+        matches!(&self.named, Named::As { ask, .. } if ask.number() == number)
     }
 
     pub fn ask_numbered(&mut self, number: ask::AskId) -> Option<&mut Ask> {
@@ -895,6 +903,21 @@ impl Home {
         Some(stopped_turn)
     }
 
+    pub fn drain_ask_queue(
+        &mut self,
+        number: ask::AskId,
+        turns: &mut Option<ask::TurnId>,
+        picked: Harness,
+    ) -> Option<ask::Pending> {
+        let Named::As { ask, .. } = &mut self.named else {
+            return None;
+        };
+        if ask.number() != number {
+            return None;
+        }
+        ask.prepare_queued_turn(turns, self.list.marked().clone(), picked)
+    }
+
     fn prompt(
         &mut self,
         key: &PressedKey,
@@ -911,6 +934,19 @@ impl Home {
             ask::DockedKeyed::Send => ask
                 .prepare_turn(turns, self.list.marked().clone(), picked)
                 .map_or(Keyed::Changed, |pending| Keyed::Send(Box::new(pending))),
+            ask::DockedKeyed::SendNow => {
+                let cancel = self.stop_turn(asks);
+                let Named::As { ask, .. } = &mut self.named else {
+                    unreachable!("named home remains named after stopping turn");
+                };
+                match ask.prepare_queued_turn(turns, self.list.marked().clone(), picked) {
+                    Some(pending) => Keyed::SendNow {
+                        cancel,
+                        send: Box::new(pending),
+                    },
+                    None => cancel.map_or(Keyed::Changed, Keyed::Cancel),
+                }
+            }
             ask::DockedKeyed::Copy(excerpt) => Keyed::Copy(excerpt),
             ask::DockedKeyed::Interrupt => {
                 self.stop_turn(asks).map_or(Keyed::Ignored, Keyed::Cancel)
@@ -1047,6 +1083,7 @@ impl Home {
             Focus::Insert if self.turning() => vec![
                 (Hint::Moves, "Move"),
                 (Hint::Tab, "Mark"),
+                (Hint::Enter, "Queue"),
                 (Hint::Esc, "Stop"),
             ],
             Focus::Insert => vec![
