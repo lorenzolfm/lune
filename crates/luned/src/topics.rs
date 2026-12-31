@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -200,13 +201,7 @@ impl Kept {
         self.behind = true;
     }
 
-    fn grown(
-        &mut self,
-        folders: &Folders,
-        key: &TopicKey,
-        runs_in: &RunsIn,
-    ) -> io::Result<Option<Digest>> {
-        let now = runs_in.transcript(key.harness(), key.id());
+    fn clear_if_moved(&mut self, now: Option<&TranscriptFile>) {
         if self
             .transcript
             .as_ref()
@@ -214,23 +209,40 @@ impl Kept {
         {
             self.transcript = None;
         }
-        let tail = if let Some(opened) = &mut self.transcript {
-            assert_eq!(
-                opened.tail.harness(),
-                key.harness(),
-                "cached tail matches topic harness"
-            );
-            &mut opened.tail
-        } else {
-            let Some(path) = folders.find(key.harness(), key.id(), runs_in)? else {
-                return Ok(None);
-            };
-            let named = now.filter(|named| named.path() == path).cloned();
-            let tail = Tail::new(path, key.harness(), TAIL_LIMITS)
-                .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
-            &mut self.transcript.insert(Opened { tail, named }).tail
+    }
+
+    fn open(
+        &mut self,
+        key: &TopicKey,
+        runs_in: &RunsIn,
+        found: io::Result<Option<PathBuf>>,
+    ) -> io::Result<bool> {
+        assert!(
+            self.transcript.is_none(),
+            "opening a transcript replaces no existing tail"
+        );
+        let Some(path) = found? else {
+            return Ok(false);
         };
-        let result = tail.grown();
+        let now = runs_in.transcript(key.harness(), key.id());
+        let named = now.filter(|named| named.path() == path).cloned();
+        let tail = Tail::new(path, key.harness(), TAIL_LIMITS)
+            .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
+        self.transcript = Some(Opened { tail, named });
+        Ok(true)
+    }
+
+    fn read_grown(&mut self, key: &TopicKey) -> io::Result<Option<Digest>> {
+        let opened = self
+            .transcript
+            .as_mut()
+            .expect("reading growth requires an opened transcript");
+        assert_eq!(
+            opened.tail.harness(),
+            key.harness(),
+            "cached tail matches topic harness"
+        );
+        let result = opened.tail.grown();
         if let Err(error) = &result
             && error.kind() == io::ErrorKind::NotFound
         {
@@ -238,6 +250,48 @@ impl Kept {
         }
         result
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LookAction {
+    Seed,
+    Read,
+    SeedAndRead,
+}
+
+impl LookAction {
+    const fn of(seed: bool, read: bool) -> Option<Self> {
+        match (seed, read) {
+            (false, false) => None,
+            (true, false) => Some(Self::Seed),
+            (false, true) => Some(Self::Read),
+            (true, true) => Some(Self::SeedAndRead),
+        }
+    }
+
+    const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Seed, Self::Seed) => Self::Seed,
+            (Self::Read, Self::Read) => Self::Read,
+            (Self::Seed, Self::Read)
+            | (Self::Read, Self::Seed)
+            | (Self::SeedAndRead, _)
+            | (_, Self::SeedAndRead) => Self::SeedAndRead,
+        }
+    }
+
+    const fn seeds(self) -> bool {
+        matches!(self, Self::Seed | Self::SeedAndRead)
+    }
+
+    const fn reads(self) -> bool {
+        matches!(self, Self::Read | Self::SeedAndRead)
+    }
+}
+
+struct Prepared {
+    key: TopicKey,
+    action: LookAction,
 }
 
 fn evict_oldest_left(kept: &mut HashMap<TopicKey, Kept>) -> bool {
@@ -290,9 +344,13 @@ impl Topics {
             .filter_map(|agent| Some((topical(agent)?, agent)))
             .collect();
         self.forget_gone(&named, Instant::now());
-        let folders = &self.folders;
+        let mut prepared: Vec<Prepared> = Vec::with_capacity(named.len());
+        let mut prepared_index: HashMap<TopicKey, usize> = HashMap::with_capacity(named.len());
+        let mut unresolved: [Vec<SessionId>; TranscriptHarness::ALL.len()] = Default::default();
         for (key, agent) in named {
-            if !self.kept.contains_key(&key) {
+            let seed = if self.kept.contains_key(&key) {
+                false
+            } else {
                 if self.kept.len() == KEPT_MAX && !evict_oldest_left(&mut self.kept) {
                     self.read_troubles
                         .say(format!("topics: keeping at most {KEPT_MAX} sessions"));
@@ -300,22 +358,10 @@ impl Topics {
                 }
                 let mut kept = Kept::default();
                 kept.went_unread();
-                if agent.started_at.is_none_or(|started| started < self.began) {
-                    match kept.grown(folders, &key, &runs_in) {
-                        Ok(Some(digest)) => kept.asked = digest.asked,
-                        Ok(None) => {}
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            self.read_troubles.say(format!(
-                                "topics: could not read {} transcript: {error}",
-                                key.id().as_str()
-                            ));
-                        }
-                    }
-                }
                 let replaced = self.kept.insert(key.clone(), kept);
                 assert!(replaced.is_none(), "new topic key was not already kept");
-            }
+                agent.started_at.is_none_or(|started| started < self.began)
+            };
             let kept = self
                 .kept
                 .get_mut(&key)
@@ -325,18 +371,76 @@ impl Topics {
                 .as_ref()
                 .and_then(Name::auto)
                 .and_then(|title| Said::new(one_line(title, TITLE_CHARS)));
-            if !shown {
+            let read = if shown {
+                let status_since = agent.status_since();
+                let moved = agent.is_working() || status_since != kept.status_since;
+                kept.status_since = status_since;
+                kept.read_due |= moved;
+                kept.read_due
+            } else {
                 kept.went_unread();
+                false
+            };
+            let Some(action) = LookAction::of(seed, read) else {
+                continue;
+            };
+            if let Some(&index) = prepared_index.get(&key) {
+                prepared[index].action = prepared[index].action.merge(action);
                 continue;
             }
-            let status_since = agent.status_since();
-            let moved = agent.is_working() || status_since != kept.status_since;
-            kept.status_since = status_since;
-            kept.read_due |= moved;
-            if !kept.read_due {
-                continue;
+            kept.clear_if_moved(runs_in.transcript(key.harness(), key.id()));
+            if kept.transcript.is_none() {
+                unresolved[key.harness().index()].push(key.id().clone());
             }
-            let grown = match kept.grown(folders, &key, &runs_in) {
+            prepared_index.insert(key.clone(), prepared.len());
+            prepared.push(Prepared { key, action });
+        }
+        assert!(
+            prepared.len() <= self.kept.len(),
+            "at most one prepared entry per kept topic"
+        );
+        let mut resolved: [HashMap<SessionId, io::Result<Option<PathBuf>>>;
+            TranscriptHarness::ALL.len()] = Default::default();
+        for harness in TranscriptHarness::ALL {
+            let ids = &unresolved[harness.index()];
+            if !ids.is_empty() {
+                resolved[harness.index()] = self.folders.find_many(harness, ids, &runs_in);
+            }
+        }
+        for Prepared { key, action } in prepared {
+            let by_harness = &mut resolved[key.harness().index()];
+            let kept = self
+                .kept
+                .get_mut(&key)
+                .expect("prepared topic key remains in kept");
+            if kept.transcript.is_none() {
+                let found = by_harness
+                    .remove(key.id())
+                    .expect("unresolved topic key was looked up");
+                match kept.open(&key, &runs_in, found) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if action.reads() {
+                            kept.read_due = false;
+                        }
+                        continue;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        self.read_troubles.say(format!(
+                            "topics: could not read {} transcript: {error}",
+                            key.id().as_str()
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                assert!(
+                    !by_harness.contains_key(key.id()),
+                    "already-opened topic key was not looked up"
+                );
+            }
+            let grown = match kept.read_grown(&key) {
                 Ok(grown) => grown,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -347,6 +451,16 @@ impl Topics {
                     continue;
                 }
             };
+            if action.seeds() {
+                if let Some(digest) = grown {
+                    kept.asked = digest.asked;
+                }
+                if action.reads() {
+                    kept.read_due = false;
+                }
+                continue;
+            }
+            assert!(action.reads());
             kept.read_due = false;
             let Some(digest) = grown else {
                 continue;
@@ -363,6 +477,9 @@ impl Topics {
                     kept.behind = false;
                 }
             }
+        }
+        for by_harness in &resolved {
+            assert!(by_harness.is_empty(), "every resolved lookup was consumed");
         }
         self.read_troubles.done();
         assert!(
@@ -1819,5 +1936,220 @@ mod tests {
             let said = written_running(harness, fake, stdin).unwrap();
             assert_eq!(said.as_str(), "Auth flow fix");
         }
+    }
+
+    #[test]
+    fn topics_look_batches_unresolved_agents_above_ids_max_across_harnesses() {
+        let scratch = tempfile::tempdir().unwrap();
+        let claude_root = scratch.path().join("claude");
+        let codex_root = scratch.path().join("codex");
+        let pi_root = scratch.path().join("pi");
+        let claude_dir = claude_root.join("projects/-w");
+        let codex_dir = codex_root.join("sessions/2025/11/24");
+        let pi_shut = pi_root.join("sessions/--w-a--");
+        let pi_open = pi_root.join("sessions/--w-b--");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&pi_shut).unwrap();
+        fs::create_dir_all(&pi_open).unwrap();
+
+        let per_harness = transcripts::IDS_MAX + 2;
+        let mut agents = Vec::new();
+        let mut expected_keys = HashSet::new();
+        let mut pid = 10u32;
+
+        for index in 0..per_harness {
+            let claude_id = format!("10000000-0000-4000-8000-{index:012x}");
+            let claude_record =
+                json!({"type": "user", "message": {"content": format!("claude task {index}")}});
+            fs::write(
+                claude_dir.join(format!("{claude_id}.jsonl")),
+                format!("{claude_record}\n"),
+            )
+            .unwrap();
+            agents.push(Agent {
+                pid: AgentPid::new(pid).unwrap(),
+                ..agent(&claude_id, ActiveStatus::Working, 2)
+            });
+            expected_keys.insert(key_of(TranscriptHarness::Claude, &claude_id));
+            pid += 1;
+
+            let codex_id = format!("019ab560-0000-7000-8000-{index:012x}");
+            let codex_record = json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": format!("codex task {index}")}]
+                }
+            });
+            fs::write(
+                codex_dir.join(format!("rollout-2025-11-24T10-00-00-{codex_id}.jsonl")),
+                format!("{codex_record}\n"),
+            )
+            .unwrap();
+            agents.push(Agent {
+                pid: AgentPid::new(pid).unwrap(),
+                harness: Harness::Codex,
+                session_id: Some(Said::new(codex_id.clone()).unwrap()),
+                cwd: Cwd::parse("/w").unwrap(),
+                status: decided(
+                    crate::codex::READS,
+                    ActiveStatus::Working,
+                    Some(SystemTime::UNIX_EPOCH + Duration::from_mins(2)),
+                ),
+                started_at: Some(began() + Duration::from_secs(1)),
+                name: None,
+                entrypoint: Some(Said::new("tui".to_owned()).unwrap()),
+                terminal: Some(TerminalKey {
+                    id: NonZeroU32::MIN,
+                    made: OwnMade::from_nanos(60),
+                }),
+                transcript: None,
+            });
+            expected_keys.insert(key_of(TranscriptHarness::Codex, &codex_id));
+            pid += 1;
+
+            let pi_id = format!("20000000-0000-4000-8000-{index:012x}");
+            pi_asked(
+                &pi_open.join(format!("2026-11-29T10-00-00-000Z_{pi_id}.jsonl")),
+                &format!("pi task {index}"),
+            );
+            agents.push(Agent {
+                session_id: Some(Said::new(pi_id.clone()).unwrap()),
+                ..pi_agent(pid, None)
+            });
+            expected_keys.insert(key_of(TranscriptHarness::Pi, &pi_id));
+            pid += 1;
+        }
+
+        let missing_pi_id = "20000000-0000-4000-8000-ffffffffffff";
+        agents.push(Agent {
+            session_id: Some(Said::new(missing_pi_id.to_owned()).unwrap()),
+            ..pi_agent(pid, None)
+        });
+
+        fs::set_permissions(&pi_shut, Permissions::from_mode(0o000)).unwrap();
+
+        let mut topics = Topics::new(
+            Folders {
+                claude: Folder::parse(claude_root),
+                agy: None,
+                pi: Folder::parse(pi_root),
+                codex: Folder::parse(codex_root),
+            },
+            began(),
+        );
+        let due = topics.look(&agents, true);
+        assert_eq!(due.len(), CALLS_MAX);
+        for key in &expected_keys {
+            let kept = &topics.kept[key];
+            assert!(kept.transcript.is_some(), "resolved transcript for {key:?}");
+            assert!(kept.asked.is_some(), "digested prompt for {key:?}");
+        }
+        let missing_key = key_of(TranscriptHarness::Pi, missing_pi_id);
+        let missing_kept = &topics.kept[&missing_key];
+        assert!(missing_kept.transcript.is_none());
+        assert!(missing_kept.read_due);
+
+        fs::set_permissions(&pi_shut, Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn duplicate_topic_keys_keep_read_due_when_opened_transcript_vanishes() {
+        let projects = Projects::new();
+        let first = Agent {
+            pid: AgentPid::new(2).unwrap(),
+            ..agent(ID, ActiveStatus::Idle, 2)
+        };
+        let second = Agent {
+            pid: AgentPid::new(3).unwrap(),
+            ..agent(ID, ActiveStatus::Idle, 2)
+        };
+        let idle_pair = [first, second];
+        let mut topics = with_a_topic(&projects, &idle_pair);
+        assert!(topics.kept[&claude_key(ID)].transcript.is_some());
+
+        fs::remove_file(projects.transcript(ID)).unwrap();
+        let moved_pair = [
+            Agent {
+                pid: AgentPid::new(2).unwrap(),
+                ..agent(ID, ActiveStatus::Idle, 3)
+            },
+            Agent {
+                pid: AgentPid::new(3).unwrap(),
+                ..agent(ID, ActiveStatus::Idle, 3)
+            },
+        ];
+        assert_eq!(topics.look(&moved_pair, true), []);
+        let kept = &topics.kept[&claude_key(ID)];
+        assert!(kept.transcript.is_none());
+        assert!(kept.read_due);
+
+        fs::create_dir(projects.0.path().join("projects/-other")).unwrap();
+        let relocated = projects
+            .0
+            .path()
+            .join(format!("projects/-other/{ID}.jsonl"));
+        let record = json!({"type": "user", "message": {"content": "now the tabs"}});
+        fs::write(&relocated, format!("{record}\n")).unwrap();
+        assert_eq!(topics.look(&moved_pair, true).len(), 1);
+        assert!(topics.kept[&claude_key(ID)].transcript.is_some());
+        assert!(!topics.kept[&claude_key(ID)].read_due);
+    }
+
+    #[test]
+    fn seeding_when_shown_reads_once_and_retries_after_lookup_error() {
+        let projects = Projects::new();
+        projects.prompted(ID, "fold the sessions");
+        let mut topics = projects.topics();
+        let before = Agent {
+            started_at: Some(began() - Duration::from_secs(1)),
+            ..agent(ID, ActiveStatus::Idle, 2)
+        };
+        assert_eq!(topics.look(std::slice::from_ref(&before), true), []);
+        let kept = &topics.kept[&claude_key(ID)];
+        assert!(kept.transcript.is_some());
+        assert_eq!(
+            kept.asked,
+            Some(Asked::Whole("fold the sessions".to_owned()))
+        );
+        assert!(!kept.read_due);
+
+        projects.prompted(ID, "now the tabs");
+        let later = Agent {
+            started_at: Some(began() - Duration::from_secs(1)),
+            ..agent(ID, ActiveStatus::Idle, 3)
+        };
+        assert_eq!(topics.look(&[later], true).len(), 1);
+
+        let scratch = tempfile::tempdir().unwrap();
+        let pi_root = scratch.path().join("pi");
+        let pi_shut = pi_root.join("sessions/--w-a--");
+        fs::create_dir_all(&pi_shut).unwrap();
+        fs::set_permissions(&pi_shut, Permissions::from_mode(0o000)).unwrap();
+        let mut pi_topics = Topics::new(
+            Folders {
+                claude: None,
+                agy: None,
+                pi: Folder::parse(pi_root),
+                codex: None,
+            },
+            began(),
+        );
+        let pre_pi = Agent {
+            started_at: Some(began() - Duration::from_secs(1)),
+            status: decided(
+                pi::READS,
+                ActiveStatus::Idle,
+                Some(SystemTime::UNIX_EPOCH + Duration::from_mins(2)),
+            ),
+            ..pi_agent(4, None)
+        };
+        assert_eq!(pi_topics.look(&[pre_pi], true), []);
+        let pi_kept = &pi_topics.kept[&key_of(TranscriptHarness::Pi, ID)];
+        assert!(pi_kept.transcript.is_none());
+        assert!(pi_kept.read_due);
+        fs::set_permissions(&pi_shut, Permissions::from_mode(0o755)).unwrap();
     }
 }
