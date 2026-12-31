@@ -2854,44 +2854,67 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (says, mut heard) = mpsc::channel(SAID_HELD);
-        let (tell, seen) = watch::channel(Seen::Opening);
-        let view = TerminalView {
-            terminal: key_of(),
-            says,
-            tell: Arc::new(tell),
-            seen: tokio::sync::Mutex::new(seen),
-            reading: runtime.spawn(async {}),
-        };
+        let (_painter, _tell_seen, mut heard, view) = test_view(&runtime);
 
         for _ in 0..SAID_HELD {
             view.typed("a", false).unwrap();
         }
 
-        let Err(Unanswered::Refused { why }) = view.typed("b", false) else {
-            panic!("a full outbound queue must refuse typed input");
+        let full = Unanswered::Refused {
+            why: crate::unanswered::Explained::plain(format!(
+                "{SAID_HELD} words to luned wait already"
+            )),
         };
-        assert!(why.summary.contains("wait already"), "{}", why.summary);
+        assert_eq!(view.typed("b", false), Err(full.clone()));
+        assert_eq!(view.pasted("prompt"), Err(full.clone()));
+        assert_eq!(view.pressed(KeyName::Enter, false), Err(full.clone()));
+        assert_eq!(view.scroll(1), Err(full));
 
-        let Err(Unanswered::Refused { why }) = view.pasted("prompt") else {
-            panic!("a full outbound queue must refuse pasted input");
+        let recv_typed = |heard: &mut mpsc::Receiver<api::FramesRequest>| match heard.try_recv() {
+            Ok(api::FramesRequest {
+                event:
+                    Some(frames_request::Event::Said(mux::FromViewer {
+                        event: Some(mux::from_viewer::Event::Typed(typed)),
+                    })),
+            }) => typed,
+            other => panic!("expected queued typed input, got {other:?}"),
         };
-        assert!(why.summary.contains("wait already"), "{}", why.summary);
-
+        let expected_a = mux::typed::Event::Key(mux::Key {
+            press: mux::Press::Down.into(),
+            modifiers: Some(mux::Modifiers {
+                shift: false,
+                alt: false,
+                ctrl: false,
+                super_key: false,
+            }),
+            key: Some(mux::key::Key::Character('a'.into())),
+            text: "a".to_owned(),
+        });
         for _ in 0..SAID_HELD {
-            assert!(heard.try_recv().is_ok());
+            let typed = recv_typed(&mut heard);
+            assert_eq!(typed.terminal, Some(key_of()));
+            assert_eq!(typed.event.as_ref(), Some(&expected_a));
         }
-        assert!(matches!(
-            heard.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assert_eq!(heard.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        view.scroll(1).unwrap();
+        let scrolled = recv_typed(&mut heard);
+        assert_eq!(scrolled.terminal, Some(key_of()));
+        assert_eq!(
+            scrolled.event,
+            Some(mux::typed::Event::Scroll(mux::Scroll { back: 1 }))
+        );
+        assert_eq!(heard.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
         drop(heard);
 
-        let Err(Unanswered::Refused { why }) = view.pressed(KeyName::Enter, false) else {
-            panic!("a closed outbound stream must refuse key input");
+        let closed = Unanswered::Refused {
+            why: crate::unanswered::Explained::plain("the terminal is shown no more"),
         };
-        assert_eq!(why.summary, "the terminal is shown no more");
+        assert_eq!(view.typed("c", false), Err(closed.clone()));
+        assert_eq!(view.pasted("prompt"), Err(closed.clone()));
+        assert_eq!(view.pressed(KeyName::Enter, false), Err(closed.clone()));
+        assert_eq!(view.scroll(1), Err(closed));
     }
 
     #[test]
