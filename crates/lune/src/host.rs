@@ -118,7 +118,7 @@ use crate::issue::{self, Issue, IssueId};
 use crate::jobs::{self, Job};
 use crate::local_time;
 use crate::log_window::{self, LogCommand, LogWindow};
-use crate::machines::{self, Added, Machine};
+use crate::machines::{self, Added, Forgotten, Machine};
 use crate::making::Shown;
 use crate::menu::{self, ActivePane, Choice, MenuId, Origin, PaneKey, Rename, SourceControlIntent};
 use crate::models::Fetched;
@@ -6134,7 +6134,7 @@ impl Runner {
                 }
             },
             Effect::Forget(destination) => match machines::forget(&destination) {
-                Ok(_) => {
+                Ok(Forgotten::Removed | Forgotten::Absent) => {
                     self.reconnects.remove(&destination);
                     app.clear_reconnecting_remote(&destination);
                     let machine = Machine::Remote(destination);

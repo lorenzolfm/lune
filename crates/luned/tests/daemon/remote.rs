@@ -939,9 +939,8 @@ fn lune_ssh_adds_a_machine_and_says_how_luned_reaches_it() {
     ssh.reaches("far", far.vars());
     let _far = start(far.vars()).unwrap();
     hosts(&here, "nowhere\n");
-    let ssh_to = |destination: &str| {
-        let output =
-            program::output(here.vars().command(&LUNE).args(["ssh", destination])).unwrap();
+    let ssh_args = |args: &[&str]| {
+        let output = program::output(here.vars().command(&LUNE).arg("ssh").args(args)).unwrap();
         let said = String::from_utf8(output.stdout).unwrap();
         (
             output.status.success(),
@@ -949,6 +948,12 @@ fn lune_ssh_adds_a_machine_and_says_how_luned_reaches_it() {
             String::from_utf8(output.stderr).unwrap(),
         )
     };
+    let ssh_to = |destination: &str| ssh_args(&[destination]);
+
+    let (ok, said, stderr) = ssh_args(&["--list"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(said, "nowhere\n");
+    assert_eq!(stderr, "");
 
     let (ok, said, _) = ssh_to("far");
     assert!(ok);
@@ -975,9 +980,13 @@ fn lune_ssh_adds_a_machine_and_says_how_luned_reaches_it() {
     let ssh_said = "ssh: Could not resolve hostname elsewhere: Name or service not known";
     assert_eq!(
         lines[1..],
-        [format!("lune: ssh said \"{ssh_said}\"")],
+        [
+            format!("lune: ssh said \"{ssh_said}\""),
+            "lune: elsewhere: removed from lune's hosts file (not saved)".to_owned(),
+        ],
         "{stderr}"
     );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "nowhere\nfar\n");
     let log = here.home.path().join(".local/state/lune/lune.log");
     eventually("what ssh said is in the log", || {
         let logged = fs::read_to_string(&log).ok()?;
@@ -985,6 +994,16 @@ fn lune_ssh_adds_a_machine_and_says_how_luned_reaches_it() {
             .contains(&format!("elsewhere: {ssh_said}"))
             .then_some(())
     });
+
+    let (ok, said, stderr) = ssh_to("nowhere");
+    assert!(!ok);
+    assert_eq!(said, "nowhere: lune's hosts file names it already\n");
+    assert!(stderr.starts_with("lune: nowhere: unreached: "), "{stderr}");
+    assert!(
+        !stderr.contains("removed from lune's hosts file"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "nowhere\nfar\n");
 
     let node = rustix::system::uname()
         .nodename()
@@ -1000,10 +1019,39 @@ fn lune_ssh_adds_a_machine_and_says_how_luned_reaches_it() {
         );
         assert_eq!(ssh.runs(&destination), 0, "no ssh runs to {destination}");
     }
-    assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        "nowhere\nfar\nelsewhere\n"
-    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "nowhere\nfar\n");
+
+    let (ok, said, stderr) = ssh_args(&["--list"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(said, "nowhere\nfar\n");
+    assert_eq!(stderr, "");
+
+    let (ok, said, stderr) = ssh_args(&["--remove", "nowhere"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(said, "nowhere: removed from lune's hosts file\n");
+    assert_eq!(stderr, "");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "far\n");
+
+    let (ok, said, stderr) = ssh_args(&["--remove", "nowhere"]);
+    assert!(!ok);
+    assert_eq!(said, "");
+    assert_eq!(stderr, "lune: nowhere: not in lune's hosts file\n");
+
+    let (ok, said, stderr) = ssh_args(&["--remove", "far"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(said, "far: removed from lune's hosts file\n");
+    assert_eq!(stderr, "");
+
+    let (ok, said, stderr) = ssh_args(&["--list"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(said, "no ssh hosts saved in lune's hosts file\n");
+    assert_eq!(stderr, "");
+
+    hosts(&here, "-oops\nfar\n");
+    let (ok, said, stderr) = ssh_args(&["--list"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(said, "far\n");
+    assert!(stderr.contains("lune: hosts file: "), "{stderr}");
 }
 
 #[test]

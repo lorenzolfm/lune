@@ -59,6 +59,8 @@ lune commit --message "<message>" [--amend] [--all] [--dir <dir>] [--on <machine
 lune push [--force-with-lease] [--dir <dir>] [--on <machine>] [<dir>]
 lune pr --title "<title>" [--body "<body>"] [--base <branch>] [--draft] [--dir <dir>] [--on <machine>]
 lune ssh <destination>
+lune ssh --list
+lune ssh --remove <destination>
 lune forward <open|ls|ports|close> ...
 lune term list [--on <machine>]
 lune term new [--name <name>] [--dir <dir>] [--on <machine>] [-- <command>...]
@@ -256,9 +258,11 @@ lune update [--mux]
   `--on <machine>`), printing the created pull request URL and exiting 4 if the
   status is in doubt.
 - `ssh` has luned watch another machine, as **Machine => Add…** (`m a`) does: it adds
-  the machine to lune's hosts file, and says how the first ssh to it went.
+  the machine to lune's hosts file, and says how the first ssh to it went, rolling back
+  a newly added host if that first reach fails.
   luned's ssh asks nothing, so a machine whose host key ssh has yet to know is
-  reached once the user has run `ssh` to it themselves. Tell them so.
+  reached once the user has run `ssh` to it themselves. Tell them so. Pass `--list` to
+  list saved hosts or `--remove <destination>` to delete one from lune's hosts file.
 - `forward` manages remote-to-local TCP port forwards over luned's ssh bridge:
   `lune forward open [machine] <port>` forwards a remote port to localhost (preferring
   the same port and falling back to a free one), prints the local URL, and opens it

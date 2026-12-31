@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use lune_domain::mux::TerminalKey;
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::github::PullPage;
@@ -33,7 +33,7 @@ use crate::flow;
 use crate::forward_cli;
 use crate::handoff;
 use crate::journal_cli;
-use crate::machines::{self, Added};
+use crate::machines::{self, Added, Forgotten};
 use crate::mcp_cli;
 use crate::orchestrate;
 use crate::prune;
@@ -148,6 +148,77 @@ pub struct StartArgs {
     first: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshAction {
+    Add(Destination),
+    List,
+    Remove(Destination),
+}
+
+#[derive(Args)]
+#[command(group(
+    ArgGroup::new("ssh_action")
+        .required(true)
+        .multiple(false)
+        .args(["destination", "list", "remove"])
+))]
+struct SshArgs {
+    #[arg(
+        help = "What ssh takes for a destination: a Tailscale name, a `Host` of your ssh \
+                config, or `me@vps`"
+    )]
+    destination: Option<Destination>,
+    #[arg(long, help = "List saved ssh destinations from lune's hosts file")]
+    list: bool,
+    #[arg(
+        long,
+        value_name = "DESTINATION",
+        help = "Remove a saved ssh destination from lune's hosts file"
+    )]
+    remove: Option<Destination>,
+}
+
+impl clap::Args for SshAction {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        SshArgs::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        SshArgs::augment_args_for_update(cmd)
+    }
+}
+
+impl clap::FromArgMatches for SshAction {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        SshArgs::from_arg_matches(matches).and_then(Self::try_from)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl TryFrom<SshArgs> for SshAction {
+    type Error = clap::Error;
+
+    fn try_from(args: SshArgs) -> Result<Self, Self::Error> {
+        match (args.destination, args.list, args.remove) {
+            (Some(destination), false, None) => Ok(Self::Add(destination)),
+            (None, true, None) => Ok(Self::List),
+            (None, false, Some(destination)) => Ok(Self::Remove(destination)),
+            (None, false, None) => Err(clap::Error::raw(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "provide a destination, `--list`, or `--remove <DESTINATION>`",
+            )),
+            _ => Err(clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "destination, `--list`, and `--remove` cannot be combined",
+            )),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     #[command(
@@ -223,15 +294,10 @@ pub enum Command {
         about = "Have luned watch another machine through ssh, as the sidebar's `Space m a` does: \
                  add it to lune's hosts file, and say how the first ssh to it goes, where luned \
                  runs. luned's ssh asks you nothing, so a machine whose host key ssh has yet to \
-                 know is reached once you have run `ssh` to it yourself"
+                 know is reached once you have run `ssh` to it yourself. Pass `--list` to list \
+                 saved hosts, or `--remove` to delete one from lune's hosts file"
     )]
-    Ssh {
-        #[arg(
-            help = "What ssh takes for a destination: a Tailscale name, a `Host` of your ssh \
-                    config, or `me@vps`"
-        )]
-        destination: Destination,
-    },
+    Ssh(SshAction),
     #[command(
         about = "Start a worktree, and say its folder. A folder opens a worktree there, in \
                  the project it is in, or in a project made of it, named after it. A branch has \
@@ -1004,7 +1070,11 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         Command::Devices(args) => devices_cli::run(args, folder),
         Command::Mcp { action } => mcp_cli::run(action, folder),
         Command::Tray => crate::tray::run(folder),
-        Command::Ssh { destination } => ssh(destination, folder),
+        Command::Ssh(action) => match action {
+            SshAction::Add(destination) => ssh(destination, folder),
+            SshAction::List => ssh_list(),
+            SshAction::Remove(destination) => ssh_remove(destination),
+        },
         Command::Prune { repo, yes } => prune::run(repo.as_deref(), *yes, folder),
         Command::Rebase { dir } => rebase::run(dir.as_deref(), folder),
         Command::Commit {
@@ -1378,14 +1448,22 @@ fn from_stdin() -> Result<String, String> {
 }
 
 fn ssh(destination: &Destination, folder: &Path) -> ExitCode {
-    match machines::add(destination) {
-        Ok(Added::Named) => println!("{destination}: added to lune's hosts file"),
-        Ok(Added::Already) => println!("{destination}: lune's hosts file names it already"),
+    assert_ne!(destination.as_str(), "");
+    assert!(!destination.as_str().starts_with('-'));
+    let added = match machines::add(destination) {
+        Ok(Added::Named) => {
+            println!("{destination}: added to lune's hosts file");
+            Added::Named
+        }
+        Ok(Added::Already) => {
+            println!("{destination}: lune's hosts file names it already");
+            Added::Already
+        }
         Err(why) => {
             eprintln!("lune: {why}");
             return ExitCode::FAILURE;
         }
-    }
+    };
     let tasks = luned::tasks::shared();
     let daemon = match tasks.block_on(daemon::running(folder)) {
         Ok(daemon) => daemon,
@@ -1410,10 +1488,16 @@ fn ssh(destination: &Destination, folder: &Path) -> ExitCode {
             if let Some(said) = &unreached.ssh_said {
                 eprintln!("lune: ssh said \"{said}\"");
             }
+            if added == Added::Named {
+                ssh_rollback(destination);
+            }
             ExitCode::FAILURE
         }
         Ok(Some(Reached::Here(()))) => {
             eprintln!("lune: {destination}: {}", luned::THIS_MACHINE);
+            if added == Added::Named {
+                ssh_rollback(destination);
+            }
             ExitCode::FAILURE
         }
         Ok(Some(Reached::Reaching(())) | None) => {
@@ -1426,6 +1510,103 @@ fn ssh(destination: &Destination, folder: &Path) -> ExitCode {
                 folder.join(SOCKET).display(),
                 causes(&*error)
             );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn ssh_rollback(destination: &Destination) {
+    assert_ne!(destination.as_str(), "");
+    assert!(!destination.as_str().starts_with('-'));
+    match machines::forget(destination) {
+        Ok(Forgotten::Removed) => {
+            eprintln!("lune: {destination}: removed from lune's hosts file (not saved)");
+        }
+        Ok(Forgotten::Absent) => {
+            eprintln!("lune: {destination}: already removed from lune's hosts file (not saved)");
+        }
+        Err(why) => {
+            eprintln!("lune: {destination}: could not remove from lune's hosts file: {why}");
+        }
+    }
+}
+
+const SSH_LIST_LINES_MAX: usize = 1024;
+
+const _: () = assert!(SSH_LIST_LINES_MAX >= luned::HOSTS_MAX);
+
+fn ssh_list() -> ExitCode {
+    let parsed = match machines::parsed() {
+        Ok(parsed) => parsed,
+        Err(why) => {
+            eprintln!("lune: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    if let Err(error) = write_ssh_list(&parsed, &mut stdout, &mut stderr) {
+        eprintln!("lune: {error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn write_ssh_list(
+    parsed: &luned::HostsParsed,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> io::Result<()> {
+    let mut unread_written: usize = 0;
+    for why in parsed.unread.iter().take(SSH_LIST_LINES_MAX) {
+        writeln!(stderr, "lune: hosts file: {why}")?;
+        unread_written += 1;
+    }
+    assert!(unread_written <= SSH_LIST_LINES_MAX);
+    if let Some(omitted) = parsed.unread.len().checked_sub(SSH_LIST_LINES_MAX)
+        && omitted > 0
+    {
+        writeln!(
+            stderr,
+            "lune: hosts file: {omitted} more unread lines omitted"
+        )?;
+    }
+    if parsed.lines.is_empty() {
+        writeln!(stdout, "no ssh hosts saved in lune's hosts file")?;
+        return Ok(());
+    }
+    let mut lines_written: usize = 0;
+    for line in parsed.lines.iter().take(SSH_LIST_LINES_MAX) {
+        writeln!(stdout, "{}", line.destination())?;
+        lines_written += 1;
+    }
+    assert!(lines_written > 0);
+    assert!(lines_written <= SSH_LIST_LINES_MAX);
+    if let Some(omitted) = parsed.lines.len().checked_sub(SSH_LIST_LINES_MAX)
+        && omitted > 0
+    {
+        writeln!(
+            stderr,
+            "lune: hosts file: {omitted} more saved hosts omitted"
+        )?;
+    }
+    Ok(())
+}
+
+fn ssh_remove(destination: &Destination) -> ExitCode {
+    assert_ne!(destination.as_str(), "");
+    assert!(!destination.as_str().starts_with('-'));
+    match machines::forget(destination) {
+        Ok(Forgotten::Removed) => {
+            println!("{destination}: removed from lune's hosts file");
+            ExitCode::SUCCESS
+        }
+        Ok(Forgotten::Absent) => {
+            eprintln!("lune: {destination}: not in lune's hosts file");
+            ExitCode::FAILURE
+        }
+        Err(why) => {
+            eprintln!("lune: {why}");
             ExitCode::FAILURE
         }
     }
@@ -1803,7 +1984,7 @@ fn span(secs: u64) -> String {
 mod tests {
     use clap::Parser;
 
-    use super::{Command, Destination};
+    use super::{Command, Destination, SSH_LIST_LINES_MAX, SshAction, SshArgs, write_ssh_list};
 
     #[derive(Parser)]
     struct TestCli {
@@ -1960,5 +2141,98 @@ mod tests {
                 "  review_watch::fetch_pull_activity  1 request, 1 point",
             ]
         );
+    }
+
+    #[test]
+    fn parses_ssh_destination_list_and_remove_flags() {
+        for host in ["devbox", "ls", "rm", "list", "remove", "me@vps"] {
+            let parsed = TestCli::try_parse_from(["lune", "ssh", host]).unwrap();
+            match parsed.command {
+                Command::Ssh(SshAction::Add(destination)) => {
+                    assert_eq!(destination.as_str(), host);
+                }
+                _ => panic!("expected Ssh(Add) subcommand"),
+            }
+        }
+
+        let parsed = TestCli::try_parse_from(["lune", "ssh", "--list"]).unwrap();
+        assert!(matches!(parsed.command, Command::Ssh(SshAction::List)));
+
+        let parsed = TestCli::try_parse_from(["lune", "ssh", "--remove", "devbox"]).unwrap();
+        match parsed.command {
+            Command::Ssh(SshAction::Remove(destination)) => {
+                assert_eq!(destination.as_str(), "devbox");
+            }
+            _ => panic!("expected Ssh(Remove) subcommand"),
+        }
+
+        for invalid in [
+            &["lune", "ssh"][..],
+            &["lune", "ssh", "devbox", "--list"],
+            &["lune", "ssh", "devbox", "--remove", "other"],
+            &["lune", "ssh", "--list", "--remove", "devbox"],
+            &["lune", "ssh", "--remove"],
+        ] {
+            assert!(
+                TestCli::try_parse_from(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+
+        let devbox: Destination = "devbox".parse().unwrap();
+        for invalid in [
+            SshArgs {
+                destination: None,
+                list: false,
+                remove: None,
+            },
+            SshArgs {
+                destination: Some(devbox.clone()),
+                list: true,
+                remove: None,
+            },
+            SshArgs {
+                destination: Some(devbox.clone()),
+                list: false,
+                remove: Some(devbox.clone()),
+            },
+            SshArgs {
+                destination: None,
+                list: true,
+                remove: Some(devbox.clone()),
+            },
+            SshArgs {
+                destination: Some(devbox.clone()),
+                list: true,
+                remove: Some(devbox),
+            },
+        ] {
+            assert!(SshAction::try_from(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn write_ssh_list_bounds_saved_hosts_and_unread_lines() {
+        let lines = (0..=SSH_LIST_LINES_MAX)
+            .map(|index| format!("host-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let unread = (0..=SSH_LIST_LINES_MAX)
+            .map(|index| format!("-bad-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = luned::hosts_parsed(&format!("{lines}\n{unread}\n"));
+        assert_eq!(parsed.lines.len(), SSH_LIST_LINES_MAX + 1);
+        assert_eq!(parsed.unread.len(), SSH_LIST_LINES_MAX + 1);
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        write_ssh_list(&parsed, &mut stdout, &mut stderr).unwrap();
+
+        let stdout = String::from_utf8(stdout).unwrap();
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(stdout.lines().count(), SSH_LIST_LINES_MAX);
+        assert!(stderr.contains("lune: hosts file: 1 more unread lines omitted"));
+        assert!(stderr.contains("lune: hosts file: 1 more saved hosts omitted"));
     }
 }
