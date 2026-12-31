@@ -372,7 +372,6 @@ struct AskComposer: View {
             } else {
                 stopButton(stop)
             }
-            .accessibilityHint("Stops the current turn")
         } else {
             SendButton(
                 title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
@@ -391,5 +390,6 @@ struct AskComposer: View {
                 .foregroundStyle(Palette.red)
                 .touchTarget()
         }
+        .accessibilityHint("Stops the current turn")
     }
 }
