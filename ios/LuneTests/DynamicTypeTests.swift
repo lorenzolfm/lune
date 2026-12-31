@@ -331,6 +331,22 @@ extension DynamicTypeTests {
         }
     }
 
+    @Test func inboxFilterBannerReflowsAtAccessibilityDynamicType() {
+        let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let banner = InboxActiveFilterBanner(
+            presentation: InboxActiveFilterBannerPresentation(
+                machine: "workstation-with-a-long-name", hiddenAttentionCount: 3),
+            clearFilter: {})
+
+        let standard = fittedSize(of: banner, at: .large, in: narrowBounds)
+        let accessibility = fittedSize(of: banner, at: .accessibility5, in: narrowBounds)
+
+        #expect(standard.width <= narrowBounds.width)
+        #expect(standard.height >= Palette.Spacing.touchTarget)
+        #expect(accessibility.width <= narrowBounds.width)
+        #expect(accessibility.height > standard.height)
+    }
+
     private func sampleFlow(
         harness: Harness?,
         harnessNext: Harness?,

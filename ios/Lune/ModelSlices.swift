@@ -46,7 +46,7 @@ nonisolated struct IndexedModel: Sendable {
             waitingBadgeCount = previous.waitingBadgeCount
         } else {
             layout = InboxLayout(machines: model.machines, needs: model.needs, inbox: model.inbox)
-            waitingBadgeCount = model.needs.count + layout.all.waiting.count
+            waitingBadgeCount = layout.all.attentionCount
         }
         inboxLayout = layout
         flowsBadgeCount =

@@ -154,12 +154,11 @@ nonisolated struct InboxLayout: Sendable {
         return byMachine[machine] ?? .empty
     }
 
-    func hiddenAttentionCount(only machine: String?) -> Int {
-        guard let machine else { return 0 }
+    func hiddenAttentionCount(only machine: String) -> Int {
         let total = all.attentionCount
         let visible = partition(only: machine).attentionCount
         assert(visible <= total)
-        return max(0, total - visible)
+        return total - visible
     }
 
     private static func machinePartitions(

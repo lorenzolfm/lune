@@ -116,7 +116,6 @@ struct InboxMachineFilterTests {
         let layout = indexed.inboxLayout
 
         #expect(indexed.waitingBadgeCount == 5)
-        #expect(layout.hiddenAttentionCount(only: nil) == 0)
 
         let macVisible = layout.partition(only: "mac").attentionCount
         let macHidden = layout.hiddenAttentionCount(only: "mac")
