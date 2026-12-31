@@ -371,6 +371,7 @@ struct Kept {
     changed_draws: Vec<Draw>,
     draw_whole: Draw,
     draw: Draw,
+    epoch: u64,
     deltas: VecDeque<DrawDelta>,
     delta_base: Draw,
 }
@@ -952,6 +953,7 @@ impl Screen {
             if changed {
                 kept.draw = draw;
             }
+            kept.epoch = self.epoch;
             kept
         } else {
             let initial_lines = lines(
@@ -973,6 +975,7 @@ impl Screen {
                 changed_draws: vec![draw; row_count],
                 draw_whole: draw,
                 draw,
+                epoch: self.epoch,
                 deltas: VecDeque::new(),
                 delta_base: draw,
             }
@@ -1137,25 +1140,40 @@ impl Screen {
         let end = from.saturating_add(count).min(total);
         let expected = end - from;
         assert!(expected <= READ_ROWS_MAX);
+        let kept_lines = self
+            .kept
+            .as_ref()
+            .filter(|kept| kept.epoch == self.epoch && kept.view.size == self.size)
+            .map(|kept| kept.view.lines.as_slice());
+        let default_style = Style::default();
         let terminal = self.answering.terminal();
         let mut lines = Vec::with_capacity(expected);
         let mut scratch_text = String::new();
-        let mut scratch_cells = Vec::with_capacity(usize::from(columns));
+        let mut scratch_cells = Vec::new();
         for row_index in from..end {
-            let point_row = if row_index >= scrollback {
-                let y = u32::try_from(row_index - scrollback).map_err(|_| Error::InvalidValue)?;
-                RowPoint::Active(y)
+            if let Some(active_index) = row_index.checked_sub(scrollback) {
+                if let Some(active_lines) = kept_lines {
+                    lines.push(plain_line(&active_lines[active_index], default_style));
+                    continue;
+                }
+                let y = u32::try_from(active_index).map_err(|_| Error::InvalidValue)?;
+                lines.push(read_row(
+                    terminal,
+                    columns,
+                    RowPoint::Active(y),
+                    &mut scratch_text,
+                    &mut scratch_cells,
+                )?);
             } else {
                 let y = u32::try_from(row_index).map_err(|_| Error::InvalidValue)?;
-                RowPoint::Screen(y)
-            };
-            lines.push(read_row(
-                terminal,
-                columns,
-                point_row,
-                &mut scratch_text,
-                &mut scratch_cells,
-            )?);
+                lines.push(read_row(
+                    terminal,
+                    columns,
+                    RowPoint::Screen(y),
+                    &mut scratch_text,
+                    &mut scratch_cells,
+                )?);
+            }
         }
         assert_eq!(lines.len(), expected);
         Ok(lines)
@@ -1363,8 +1381,26 @@ enum CellGlyph {
     TwoBlanks,
 }
 
-fn cell_bg_style(raw: libghostty_vt::screen::Cell, mut style: Style) -> Result<Style, Error> {
-    match raw.content_tag()? {
+fn plain_line(line: &Line, default_style: Style) -> Line {
+    if line.cells.iter().all(|cell| cell.style == default_style) {
+        line.clone()
+    } else {
+        Line {
+            cells: Arc::from_iter(line.cells.iter().map(|cell| Cell {
+                glyph: cell.glyph.clone(),
+                style: default_style,
+            })),
+            ending: line.ending,
+        }
+    }
+}
+
+fn cell_bg_style(
+    raw: libghostty_vt::screen::Cell,
+    content_tag: CellContentTag,
+    mut style: Style,
+) -> Result<Style, Error> {
+    match content_tag {
         CellContentTag::BgColorPalette => {
             style.bg_color = StyleColor::Palette(raw.bg_color_palette()?);
         }
@@ -1375,14 +1411,23 @@ fn cell_bg_style(raw: libghostty_vt::screen::Cell, mut style: Style) -> Result<S
 }
 
 fn cell_style(cell: &CellIteration<'static, '_>) -> Result<Style, Error> {
-    cell_bg_style(cell.raw_cell()?, cell.style()?)
+    let raw = cell.raw_cell()?;
+    cell_bg_style(raw, raw.content_tag()?, cell.style()?)
 }
 
 fn grid_ref_style(
     grid_ref: &GridRef<'_>,
     raw: libghostty_vt::screen::Cell,
+    content_tag: CellContentTag,
+    has_styling: bool,
+    default_style: Style,
 ) -> Result<Style, Error> {
-    cell_bg_style(raw, grid_ref.style()?)
+    let base = if has_styling {
+        grid_ref.style()?
+    } else {
+        default_style
+    };
+    cell_bg_style(raw, content_tag, base)
 }
 
 fn classify_cell(
@@ -1515,48 +1560,126 @@ fn read_row_with_style(
     let column_count = usize::from(columns);
     kept.clear();
     kept.reserve(column_count);
+    let default_style = Style::default();
     let mut visited = 0usize;
     let mut spacer_owed = false;
     let mut padded = false;
     let mut wraps = false;
+    let mut row_has_grapheme = false;
+    let mut row_styled = false;
+    let mut empty_raw = None;
     let mut stack_buffer = ['\0'; 16];
+    let mut char_buffer = [0u8; 4];
     for x in 0..columns {
         let grid_ref = terminal.grid_ref(row.at(x))?;
         if x == 0 {
-            wraps = grid_ref.row()?.is_wrapped()?;
+            let raw_row = grid_ref.row()?;
+            wraps = raw_row.is_wrapped()?;
+            row_has_grapheme = raw_row.has_grapheme_cluster()?;
+            row_styled = match row_style {
+                RowStyle::Plain => false,
+                RowStyle::Styled => raw_row.is_styled()?,
+            };
         }
         let raw = grid_ref.cell()?;
-        let wide = raw.wide()?;
-        text.clear();
-        match grid_ref.graphemes(&mut stack_buffer) {
-            Ok(0) => {}
-            Ok(len) => text.extend(stack_buffer[..len].iter().copied()),
-            Err(Error::OutOfSpace { required }) => {
-                if required > GRAPHEME_CHARS_MAX {
-                    return Err(Error::InvalidValue);
-                }
-                let mut heap_buffer = vec!['\0'; required];
-                let len = grid_ref.graphemes(&mut heap_buffer)?;
-                text.extend(heap_buffer[..len].iter().copied());
-            }
-            Err(error) => return Err(error),
+        if !spacer_owed && empty_raw == Some(raw) {
+            kept.push(Cell {
+                glyph: Glyph::Blank,
+                style: default_style,
+            });
+            visited += 1;
+            continue;
         }
-        let glyph = classify_cell(wide, text, visited, column_count, spacer_owed);
+        let wide = raw.wide()?;
+        match wide {
+            CellWide::SpacerTail => {
+                assert!(spacer_owed, "{wide:?} in column {visited}");
+                spacer_owed = false;
+                visited += 1;
+                continue;
+            }
+            CellWide::SpacerHead => {
+                assert!(!spacer_owed, "{wide:?} in column {visited}");
+                assert_eq!(visited + 1, column_count, "padding in column {visited}");
+                padded = true;
+                visited += 1;
+                continue;
+            }
+            CellWide::Narrow | CellWide::Wide => {}
+        }
+        let codepoint = raw.codepoint()?;
+        let content_tag = if codepoint == 0 {
+            match row_style {
+                RowStyle::Plain => CellContentTag::Codepoint,
+                RowStyle::Styled => raw.content_tag()?,
+            }
+        } else if row_has_grapheme {
+            raw.content_tag()?
+        } else {
+            CellContentTag::Codepoint
+        };
+        let cell_text = if codepoint == 0
+            || matches!(
+                content_tag,
+                CellContentTag::BgColorPalette | CellContentTag::BgColorRgb
+            ) {
+            ""
+        } else if content_tag == CellContentTag::Codepoint {
+            let ch = char::from_u32(codepoint).ok_or(Error::InvalidValue)?;
+            ch.encode_utf8(&mut char_buffer)
+        } else {
+            text.clear();
+            match grid_ref.graphemes(&mut stack_buffer) {
+                Ok(0) => {}
+                Ok(len) => text.extend(stack_buffer[..len].iter().copied()),
+                Err(Error::OutOfSpace { required }) => {
+                    if required > GRAPHEME_CHARS_MAX {
+                        return Err(Error::InvalidValue);
+                    }
+                    let mut heap_buffer = vec!['\0'; required];
+                    let len = grid_ref.graphemes(&mut heap_buffer)?;
+                    text.extend(heap_buffer[..len].iter().copied());
+                }
+                Err(error) => return Err(error),
+            }
+            text.as_str()
+        };
+        let glyph = classify_cell(wide, cell_text, visited, column_count, spacer_owed);
         spacer_owed = wide == CellWide::Wide;
         match glyph {
             CellGlyph::None => {}
             CellGlyph::Padding => padded = true,
             CellGlyph::One(glyph) => {
                 let style = match row_style {
-                    RowStyle::Plain => Style::default(),
-                    RowStyle::Styled => grid_ref_style(&grid_ref, raw)?,
+                    RowStyle::Plain => {
+                        if wide == CellWide::Narrow && codepoint == 0 {
+                            empty_raw = Some(raw);
+                        }
+                        default_style
+                    }
+                    RowStyle::Styled => {
+                        let has_styling = row_styled && raw.has_styling()?;
+                        if wide == CellWide::Narrow
+                            && codepoint == 0
+                            && content_tag == CellContentTag::Codepoint
+                            && !has_styling
+                        {
+                            empty_raw = Some(raw);
+                            default_style
+                        } else {
+                            grid_ref_style(&grid_ref, raw, content_tag, has_styling, default_style)?
+                        }
+                    }
                 };
                 kept.push(Cell { glyph, style });
             }
             CellGlyph::TwoBlanks => {
                 let style = match row_style {
-                    RowStyle::Plain => Style::default(),
-                    RowStyle::Styled => grid_ref_style(&grid_ref, raw)?,
+                    RowStyle::Plain => default_style,
+                    RowStyle::Styled => {
+                        let has_styling = row_styled && raw.has_styling()?;
+                        grid_ref_style(&grid_ref, raw, content_tag, has_styling, default_style)?
+                    }
                 };
                 kept.push(Cell {
                     glyph: Glyph::Blank,
@@ -3262,5 +3385,130 @@ mod tests {
             foreign.since(&after_roundtrip),
             foreign.view().since(after_roundtrip.view())
         );
+    }
+
+    #[test]
+    fn read_rows_reuses_fresh_kept_and_falls_back_when_absent_or_stale() {
+        let mut screen = scrolling(12, 4);
+        let payload = concat!(
+            "sb0\r\n",
+            "sb1\r\n",
+            "plain-active\r\n",
+            "\x1b[1;31;44mstyled\x1b[0m \x1b[48;5;200m  \x1b[0m\r\n",
+            "12345678901中"
+        );
+        assert_eq!(answered(&mut screen, payload.as_bytes()), b"");
+        let scrollback = screen.scrollback();
+        assert!(scrollback >= 2);
+        let total = scrollback + 4;
+        let count = ReadRowsCount::new(u32::try_from(total).unwrap()).unwrap();
+
+        assert!(screen.kept.is_none());
+        let before_drawn = screen.read_rows(0, count).unwrap();
+        assert_eq!(before_drawn.len(), total);
+
+        let drawn = screen.drawn().unwrap().view().lines().to_vec();
+        assert_eq!(
+            screen.kept.as_ref().map(|kept| kept.epoch),
+            Some(screen.epoch())
+        );
+        let while_fresh = screen.read_rows(0, count).unwrap();
+        assert_eq!(while_fresh, before_drawn);
+        let default_style = Style::default();
+        for line in &while_fresh {
+            assert!(
+                line.cells().iter().all(|cell| cell.style == default_style),
+                "read_rows must emit plain default styles"
+            );
+        }
+        assert!(Arc::ptr_eq(&while_fresh[scrollback].cells, &drawn[0].cells));
+        for (offset, expected) in drawn.iter().enumerate() {
+            let actual = &while_fresh[scrollback + offset];
+            assert_eq!(actual.ending(), expected.ending());
+            let actual_glyphs: Vec<&Glyph> = actual.cells().iter().map(|c| &c.glyph).collect();
+            let expected_glyphs: Vec<&Glyph> = expected.cells().iter().map(|c| &c.glyph).collect();
+            assert_eq!(actual_glyphs, expected_glyphs);
+        }
+
+        let scrolled = screen.scrolled(scrollback).unwrap().lines().to_vec();
+        for (offset, expected) in scrolled.iter().take(scrollback).enumerate() {
+            let actual = &while_fresh[offset];
+            assert_eq!(actual.ending(), expected.ending());
+            let actual_glyphs: Vec<&Glyph> = actual.cells().iter().map(|c| &c.glyph).collect();
+            let expected_glyphs: Vec<&Glyph> = expected.cells().iter().map(|c| &c.glyph).collect();
+            assert_eq!(actual_glyphs, expected_glyphs);
+        }
+
+        assert_eq!(answered(&mut screen, b"\x1b[1;1HUPDATED"), b"");
+        assert_ne!(
+            screen.kept.as_ref().map(|kept| kept.epoch),
+            Some(screen.epoch())
+        );
+        let while_stale = screen.read_rows(0, count).unwrap();
+        let drawn_after_write = screen.drawn().unwrap().view().lines().to_vec();
+        for (offset, expected) in drawn_after_write.iter().enumerate() {
+            let actual = &while_stale[scrollback + offset];
+            assert_eq!(actual.ending(), expected.ending());
+            let actual_glyphs: Vec<&Glyph> = actual.cells().iter().map(|c| &c.glyph).collect();
+            let expected_glyphs: Vec<&Glyph> = expected.cells().iter().map(|c| &c.glyph).collect();
+            assert_eq!(actual_glyphs, expected_glyphs);
+        }
+
+        assert_eq!(
+            screen.kept.as_ref().map(|kept| kept.epoch),
+            Some(screen.epoch())
+        );
+        assert_eq!(answered(&mut screen, b"\x1b[?1049halt-0\r\nalt-1"), b"");
+        assert_ne!(
+            screen.kept.as_ref().map(|kept| kept.epoch),
+            Some(screen.epoch())
+        );
+        let alt_rows = screen.read_rows(0, ReadRowsCount::new(4).unwrap()).unwrap();
+        let alt_drawn = screen.drawn().unwrap().view().lines().to_vec();
+        assert_eq!(alt_rows.len(), alt_drawn.len());
+        for (actual, expected) in alt_rows.iter().zip(&alt_drawn) {
+            assert_eq!(actual.ending(), expected.ending());
+            assert!(
+                actual
+                    .cells()
+                    .iter()
+                    .all(|cell| cell.style == default_style)
+            );
+            let actual_glyphs: Vec<&Glyph> = actual.cells().iter().map(|c| &c.glyph).collect();
+            let expected_glyphs: Vec<&Glyph> = expected.cells().iter().map(|c| &c.glyph).collect();
+            assert_eq!(actual_glyphs, expected_glyphs);
+        }
+    }
+
+    #[test]
+    fn styled_scrollback_short_circuits_match_viewport_reference() {
+        let mut screen = scrolling(14, 5);
+        let mut reference = scrolling(14, 5);
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let payload = format!(
+            "\r\n\
+             plain-row\r\n\
+             \x1b[48;5;196m\x1b[K\x1b[0m\r\n\
+             \x1b[48;2;10;20;30m\x1b[K\x1b[0m\r\n\
+             \x1b[1;33;44m中\x1b[0m \x1b[48;2;5;6;7m  \x1b[0m\r\n\
+             1234567890123中\r\n\
+             \x1b[38;5;82me\u{0301} 👍🏽 {family}\x1b[0m\r\n\
+             {family} e\u{0301}\r\n\
+             active-0\r\n\
+             active-1\r\n\
+             active-2\r\n\
+             active-3"
+        );
+        assert_eq!(answered(&mut screen, payload.as_bytes()), b"");
+        assert_eq!(answered(&mut reference, payload.as_bytes()), b"");
+        let _ = screen.drawn().unwrap();
+
+        let scrollback = screen.scrollback();
+        assert!(scrollback >= 8, "scrollback has {scrollback} rows");
+        for back in 1..=scrollback {
+            let actual = screen.scrolled_from(back, None).unwrap();
+            let expected = viewport_scrolled_reference(&mut reference, back);
+            assert_eq!(actual.view(), &expected, "mismatch at back={back}");
+        }
     }
 }
