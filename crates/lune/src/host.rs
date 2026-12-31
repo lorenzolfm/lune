@@ -142,7 +142,7 @@ use crate::pull::{self, Found};
 use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{
-    self, LoadedDiff, ReviewAction, ReviewDiffCommand, RibbonCacheKey, RibbonOverlay,
+    self, KittyCanvas, LoadedDiff, ReviewAction, ReviewDiffCommand, RibbonCacheKey, RibbonOverlay,
 };
 use crate::review_findings::{
     FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome, LoadedFindings, PastReview,
@@ -2380,13 +2380,23 @@ impl Ribbons {
         }
     }
 
-    fn cell_px(&mut self, frame_area: Rect, covered: bool) -> Option<(NonZeroU16, NonZeroU16)> {
+    fn canvas(
+        &mut self,
+        frame_area: Rect,
+        covered: bool,
+        look: moonlight::Look,
+    ) -> Option<KittyCanvas> {
         if covered {
             return None;
         }
-        match self {
-            Ribbons::Unsupported => None,
-            Ribbons::Supported(kitty) => Some(kitty.cell_px(frame_area)),
+        match (self, look) {
+            (Ribbons::Unsupported, _) | (_, moonlight::Look::Colourless) => None,
+            (Ribbons::Supported(kitty), moonlight::Look::Moonlight(scheme, contrast)) => {
+                Some(KittyCanvas {
+                    cell_px: kitty.cell_px(frame_area),
+                    palette: moonlight::ribbon_palette(scheme, contrast),
+                })
+            }
         }
     }
 
@@ -19850,7 +19860,8 @@ impl App {
             column: at.x - views.x,
         };
         let hover = self.pointer.filter(uncovered).map(spot);
-        let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
+        let look = self.look();
+        let canvas = self.ribbons.canvas(frame_area, covered, look);
         let home_focus = self.home_focus();
         let reads = self.desktop.reads();
         let shortcuts = self.sidebar.single_key_shortcuts();
@@ -19864,9 +19875,7 @@ impl App {
             .with_right_mut(|right| {
                 let views_clean = views_clean.take().expect("draw uses views_clean once");
                 match right {
-                    Right::Worktree(shown) => {
-                        shown.draw(views_clean, hover, kitty_cell_px, shortcuts)
-                    }
+                    Right::Worktree(shown) => shown.draw(views_clean, hover, canvas, shortcuts),
                     Right::Home(shown) => {
                         let (buffer, views) = views_clean.into_buffer();
                         let home = self.homes.shown_mut(shown);
@@ -19941,7 +19950,7 @@ impl App {
             }
             None => (beside, None),
         };
-        let colourless = self.look() == moonlight::Look::Colourless;
+        let colourless = look == moonlight::Look::Colourless;
         let (drawn, over_cursor, floating_cursor) = match &mut self.over {
             Some(Over::Brief(briefing)) => {
                 let (brief_cadence, cursor) =
@@ -20082,7 +20091,7 @@ impl App {
             }
         }
         .and_then(|placement| placement.clamp_to(frame_area));
-        self.look().recolour(buffer);
+        look.recolour(buffer);
         if let Some(placement) = cursor_placement {
             frame.set_cursor_position(placement.position);
         }
@@ -21467,6 +21476,16 @@ mod tests {
             .position(|window| window == needle)
     }
 
+    fn test_canvas() -> KittyCanvas {
+        KittyCanvas {
+            cell_px: DEFAULT_CELL_PX,
+            palette: moonlight::ribbon_palette(
+                lune_protocol::moonlight::ColorScheme::Dark,
+                lune_protocol::moonlight::Contrast::Standard,
+            ),
+        }
+    }
+
     #[test]
     fn draw_at_coalesces_graphics_cursor_and_title_into_trailing_flush() {
         let viewport = Viewport::Fixed(Rect::new(0, 0, 80, 20));
@@ -21500,7 +21519,7 @@ mod tests {
             },
             scroll: 0,
             revision: NonZeroU64::new(1).unwrap(),
-            cell_px: DEFAULT_CELL_PX,
+            canvas: test_canvas(),
         };
         if let Ribbons::Supported(kitty) = &mut app.ribbons {
             kitty.shown.push((image_id, ribbon_key));
@@ -21631,7 +21650,7 @@ mod tests {
             },
             scroll: 0,
             revision: NonZeroU64::new(1).unwrap(),
-            cell_px: DEFAULT_CELL_PX,
+            canvas: test_canvas(),
         };
         if let Ribbons::Supported(kitty) = &mut app.ribbons {
             kitty.shown.push((image_id, ribbon_key));
@@ -26309,6 +26328,106 @@ mod tests {
             b: 0x29,
         })));
         assert_eq!(painted_buffer(&mut app, 100, 24, now), dark);
+    }
+
+    #[test]
+    fn a_kitty_ribbon_wears_the_look_of_the_frame_it_is_painted_in() {
+        use lune_protocol::moonlight::{ColorScheme, Contrast};
+        use luned::api::{show_request, show_response};
+
+        let (mut app, _inbox, _state) = test_app(200, 30);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let viewed_num = app.viewed().unwrap().number();
+        let laid = luned::Laid::heard(show_response::Laid {
+            worktree: worktree.get(),
+            size: Some(show_request::Size {
+                columns: 160,
+                rows: 26,
+            }),
+            views: vec![show_response::View {
+                id: 10,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 160,
+                    rows: 26,
+                }),
+                found: Some(show_response::view::Found::Review(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(10)),
+            version: None,
+            owns_size: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                viewed_num,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let patch = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    let x = 1;\n+    let x = 2;\n }\n";
+        let diff = lune_protocol::diff::ReadDiff::new(
+            lune_protocol::said::Said::new("main".to_owned()).unwrap(),
+            lune_protocol::said::Said::new("feat".to_owned()).unwrap(),
+            patch.as_bytes().to_vec(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        app.handle_at(
+            Event::DiffLoaded {
+                on: Machine::Local,
+                worktree,
+                revision: NonZeroU64::new(1).unwrap(),
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&diff))),
+            },
+            now,
+        );
+        app.ribbons.enable();
+        let painted_palettes = |app: &mut App| -> Vec<_> {
+            let _ = painted_buffer(app, 200, 30, now);
+            let Ribbons::Supported(kitty) = &app.ribbons else {
+                panic!("kitty ribbons remain supported");
+            };
+            kitty
+                .pending
+                .iter()
+                .map(|overlay| overlay.key.canvas.palette)
+                .collect()
+        };
+
+        app.appearance = moonlight::Appearance::default();
+        assert_eq!(
+            painted_palettes(&mut app),
+            [moonlight::ribbon_palette(
+                ColorScheme::Dark,
+                Contrast::Standard
+            )]
+        );
+        assert!(app.answered(Answer::Background(answers::Rgb {
+            r: 0xff,
+            g: 0xff,
+            b: 0xff,
+        })));
+        assert_eq!(
+            painted_palettes(&mut app),
+            [moonlight::ribbon_palette(
+                ColorScheme::Light,
+                Contrast::Standard
+            )],
+            "the first frame after the look changes wears the new look"
+        );
+        app.appearance = moonlight::Appearance::Colourless;
+        assert_eq!(painted_palettes(&mut app), []);
     }
 
     #[test]
