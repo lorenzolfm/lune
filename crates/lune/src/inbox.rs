@@ -702,105 +702,19 @@ impl InboxEntry {
 
 fn activity_glyph(kind: &EventKind) -> Span<'static> {
     match kind {
-        EventKind::Known(known) => {
-            let icon = match known {
-                Kind::AgentWaiting
-                | Kind::NeedsYou
-                | Kind::AgentEnded
-                | Kind::AgentStoppedWaiting
-                | Kind::NeedsYouDone => icons::INBOX,
-                Kind::OrchestratorNote | Kind::OrchestratorEnded => icons::ORCHESTRATOR,
-                Kind::FlowAborted
-                | Kind::FlowNotStarted
-                | Kind::FlowPaused
-                | Kind::FlowLanded
-                | Kind::FlowDone
-                | Kind::FlowStarted
-                | Kind::StepStarted
-                | Kind::FlowResumed
-                | Kind::FlowRetried
-                | Kind::FlowSwitched
-                | Kind::FlowTakenOver
-                | Kind::StepReported
-                | Kind::AutomationCreated
-                | Kind::AutomationUpdated
-                | Kind::AutomationRemoved
-                | Kind::AutomationRunStarted
-                | Kind::AutomationRunFinished => icons::FLOW,
-                Kind::ChecksFailing
-                | Kind::PrClosed
-                | Kind::ChecksPassing
-                | Kind::PrMerged
-                | Kind::PrOpened
-                | Kind::IssueFiled => icons::PULL_REQUEST,
-                Kind::ReviewPosted | Kind::AckPosted => icons::REVIEW,
-                Kind::RestartResumed | Kind::TalkQueue => icons::WORKTREE,
-            };
-            let style = match indicators::journal_event_status(*known) {
-                Some(status) => match known {
-                    Kind::AgentWaiting | Kind::NeedsYou => status.bold_style(),
-                    _ => status.style(),
-                },
-                None => match known {
-                    Kind::OrchestratorNote
-                    | Kind::OrchestratorEnded
-                    | Kind::ReviewPosted
-                    | Kind::AckPosted => Style::new().fg(moonlight::CYAN),
-                    _ => Style::new().fg(moonlight::BLUE),
-                },
-            };
-            Span::styled(format!("{icon} "), style)
-        }
+        EventKind::Known(known) => indicators::journal_event_token(*known).glyph_span(),
         EventKind::Unknown(_) | EventKind::Unspecified => Span::styled(
             format!("{} ", icons::WORKTREE),
-            indicators::SemanticStatus::Queued.style(),
+            indicators::SemanticStatus::Neutral.style(),
         ),
     }
 }
 
 fn activity_preview_style(kind: &EventKind) -> Style {
     match kind {
-        EventKind::Known(known) => match known {
-            Kind::ChecksFailing
-            | Kind::FlowAborted
-            | Kind::FlowNotStarted
-            | Kind::PrClosed
-            | Kind::AgentWaiting
-            | Kind::FlowPaused
-            | Kind::NeedsYou
-            | Kind::ChecksPassing
-            | Kind::PrMerged
-            | Kind::FlowLanded
-            | Kind::FlowDone => indicators::journal_event_status(*known).map_or_else(
-                || indicators::SemanticStatus::Queued.style(),
-                indicators::SemanticStatus::style,
-            ),
-            Kind::FlowStarted
-            | Kind::StepStarted
-            | Kind::FlowResumed
-            | Kind::FlowRetried
-            | Kind::FlowSwitched
-            | Kind::FlowTakenOver
-            | Kind::StepReported
-            | Kind::PrOpened
-            | Kind::AgentStoppedWaiting
-            | Kind::AgentEnded
-            | Kind::ReviewPosted
-            | Kind::AckPosted
-            | Kind::IssueFiled
-            | Kind::OrchestratorNote
-            | Kind::OrchestratorEnded
-            | Kind::NeedsYouDone
-            | Kind::RestartResumed
-            | Kind::TalkQueue
-            | Kind::AutomationCreated
-            | Kind::AutomationUpdated
-            | Kind::AutomationRemoved
-            | Kind::AutomationRunStarted
-            | Kind::AutomationRunFinished => indicators::SemanticStatus::Queued.style(),
-        },
+        EventKind::Known(known) => indicators::journal_event_token(*known).preview_style(),
         EventKind::Unknown(_) | EventKind::Unspecified => {
-            indicators::SemanticStatus::Queued.style()
+            indicators::SemanticStatus::Neutral.style()
         }
     }
 }
@@ -2688,13 +2602,30 @@ mod tests {
             Some(moonlight::MAUVE)
         );
 
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 1));
-        let line = Line::from(vec![opened, merged, closed, waiting]);
-        buffer.set_line(0, 0, &line, 20);
+        let mut spans = vec![opened, merged, closed, waiting];
+        for kind in Kind::ALL {
+            let event_kind = EventKind::Known(kind);
+            spans.push(activity_glyph(&event_kind));
+            spans.push(Span::styled("x", activity_preview_style(&event_kind)));
+        }
+        let unknown = EventKind::parse("future_event");
+        assert!(matches!(unknown, EventKind::Unknown(_)));
+        for edge in [unknown, EventKind::Unspecified] {
+            let glyph = activity_glyph(&edge);
+            assert_eq!(glyph.style.fg, Some(moonlight::MUTE));
+            assert_eq!(activity_preview_style(&edge).fg, Some(moonlight::MUTE));
+            spans.push(glyph);
+        }
+
+        let width: usize = spans.iter().map(Span::width).sum();
+        let width = u16::try_from(width).unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, width, 1));
+        let line = Line::from(spans);
+        buffer.set_line(0, 0, &line, width);
 
         let mut light = buffer.clone();
         moonlight::Look::Moonlight(ColorScheme::Light, Contrast::Standard).recolour(&mut light);
-        for x in [0, 2, 4, 6] {
+        for x in 0..width {
             let dark_fg = buffer.cell((x, 0)).unwrap().fg;
             let light_fg = light.cell((x, 0)).unwrap().fg;
             assert_ne!(light_fg, dark_fg, "light theme recolours col {x}");
@@ -2702,7 +2633,7 @@ mod tests {
 
         let mut colourless = buffer;
         moonlight::Look::Colourless.recolour(&mut colourless);
-        for x in 0..20 {
+        for x in 0..width {
             let cell = colourless.cell((x, 0)).unwrap();
             assert_eq!(cell.fg, Color::Reset, "colourless resets col {x} fg");
             assert_eq!(cell.bg, Color::Reset, "colourless resets col {x} bg");

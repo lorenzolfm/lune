@@ -2109,10 +2109,8 @@ impl Entry for ReviewEntry {
         };
         let mut pieces = Vec::new();
         if let Some(step) = self.ready_step() {
-            pieces.push(Piece::kept(
-                step.sidebar_badge(),
-                indicators::review_group_token(ReviewGroup::NeedsPass).style(),
-            ));
+            assert_eq!(group, ReviewGroup::NeedsPass);
+            pieces.push(Piece::kept(step.sidebar_badge(), token.style()));
             pieces.push(Piece::shed(found, mute));
         } else if self.is_hidden() {
             pieces.push(Piece::kept("hidden".to_owned(), mute));

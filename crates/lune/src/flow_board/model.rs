@@ -408,10 +408,10 @@ impl Card {
             glyph,
             spins: flow.status.kind() == FlowBadgeKind::Running,
             number,
-            hue: if attention.stands_out() {
-                indicators::SemanticStatus::NeedsYou.hue()
-            } else {
-                flow.status.hue()
+            hue: match attention {
+                Attention::NeedsYou => indicators::SemanticStatus::NeedsYou.hue(),
+                Attention::Stopped => indicators::SemanticStatus::Held.hue(),
+                Attention::Quiet => flow.status.hue(),
             },
             attention,
             holds_up: attention == Attention::NeedsYou && !waits_its_turn,
@@ -453,7 +453,7 @@ impl Card {
             key: CardKey::Order(order.on.clone(), order.issue.clone()),
             on: order.on.clone(),
             title: format!("{} #{number}", order.issue.repository()),
-            glyph: token.glyph,
+            glyph: token.glyph(),
             spins: false,
             number: None,
             hue: token.hue(),
@@ -1032,7 +1032,7 @@ mod tests {
                 state,
             };
             let card = Card::of_order(&order);
-            assert_eq!(card.glyph, expected.glyph);
+            assert_eq!(card.glyph, expected.glyph());
             assert_eq!(card.hue, expected.hue());
             spans.push(Span::styled(
                 format!("{} ", card.glyph),

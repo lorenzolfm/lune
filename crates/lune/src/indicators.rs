@@ -39,25 +39,49 @@ pub enum SemanticStatus {
     NeedsYou,
     Held,
     OpenPullRequest,
+    OpenIssue,
     Completed,
     MergedPullRequest,
+    ClosedIssue,
     ClosedPullRequest,
+    Failed,
     DraftPullRequest,
     Queued,
     Hidden,
+    Neutral,
     Starting,
     ReadyToPost,
 }
 
 impl SemanticStatus {
+    #[cfg(test)]
+    pub const ALL: [Self; 16] = [
+        Self::Waiting,
+        Self::NeedsYou,
+        Self::Held,
+        Self::OpenPullRequest,
+        Self::OpenIssue,
+        Self::Completed,
+        Self::MergedPullRequest,
+        Self::ClosedIssue,
+        Self::ClosedPullRequest,
+        Self::Failed,
+        Self::DraftPullRequest,
+        Self::Queued,
+        Self::Hidden,
+        Self::Neutral,
+        Self::Starting,
+        Self::ReadyToPost,
+    ];
+
     #[must_use]
     pub const fn hue(self) -> Hue {
         match self {
             Self::Waiting | Self::NeedsYou | Self::Held => Hue::Yellow,
-            Self::OpenPullRequest | Self::Completed => Hue::Green,
-            Self::MergedPullRequest => Hue::Mauve,
-            Self::ClosedPullRequest => Hue::Red,
-            Self::DraftPullRequest | Self::Queued | Self::Hidden => Hue::Mute,
+            Self::OpenPullRequest | Self::OpenIssue | Self::Completed => Hue::Green,
+            Self::MergedPullRequest | Self::ClosedIssue => Hue::Mauve,
+            Self::ClosedPullRequest | Self::Failed => Hue::Red,
+            Self::DraftPullRequest | Self::Queued | Self::Hidden | Self::Neutral => Hue::Mute,
             Self::Starting | Self::ReadyToPost => Hue::Accent,
         }
     }
@@ -78,14 +102,52 @@ impl SemanticStatus {
     }
 }
 
+const fn glyph_is_valid(glyph: &str) -> bool {
+    let bytes = glyph.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte <= b' ' || byte == 0x7f {
+            return false;
+        }
+        if index + 2 < bytes.len()
+            && bytes[index] == 0xef
+            && bytes[index + 1] == 0xb8
+            && (bytes[index + 2] == 0x8e || bytes[index + 2] == 0x8f)
+        {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatusToken {
-    pub glyph: &'static str,
-    pub status: SemanticStatus,
-    pub bold: bool,
+    glyph: &'static str,
+    status: SemanticStatus,
+    bold: bool,
 }
 
 impl StatusToken {
+    #[must_use]
+    const fn new(glyph: &'static str, status: SemanticStatus, bold: bool) -> Self {
+        assert!(glyph_is_valid(glyph));
+        Self {
+            glyph,
+            status,
+            bold,
+        }
+    }
+
+    #[must_use]
+    pub const fn glyph(self) -> &'static str {
+        self.glyph
+    }
+
     #[must_use]
     pub const fn hue(self) -> Hue {
         self.status.hue()
@@ -109,82 +171,198 @@ impl StatusToken {
 #[must_use]
 pub const fn overnight_order_token(state: &OvernightOrderState) -> StatusToken {
     match state {
-        OvernightOrderState::Queued => StatusToken {
-            glyph: FLOW_QUEUED_GLYPH,
-            status: SemanticStatus::Queued,
-            bold: false,
-        },
-        OvernightOrderState::Held(_) => StatusToken {
-            glyph: FLOW_PAUSED_GLYPH,
-            status: SemanticStatus::Held,
-            bold: false,
-        },
-        OvernightOrderState::Starting => StatusToken {
-            glyph: IDLE_GLYPH,
-            status: SemanticStatus::Starting,
-            bold: true,
-        },
-        OvernightOrderState::Left(_) => StatusToken {
-            glyph: FLOW_PAUSED_GLYPH,
-            status: SemanticStatus::NeedsYou,
-            bold: true,
-        },
+        OvernightOrderState::Queued => {
+            StatusToken::new(FLOW_QUEUED_GLYPH, SemanticStatus::Queued, false)
+        }
+        OvernightOrderState::Held(_) => {
+            StatusToken::new(FLOW_PAUSED_GLYPH, SemanticStatus::Held, false)
+        }
+        OvernightOrderState::Starting => {
+            StatusToken::new(IDLE_GLYPH, SemanticStatus::Starting, true)
+        }
+        OvernightOrderState::Left(_) => {
+            StatusToken::new(FLOW_PAUSED_GLYPH, SemanticStatus::NeedsYou, true)
+        }
     }
 }
 
 #[must_use]
 pub const fn review_group_token(group: ReviewGroup) -> StatusToken {
     match group {
-        ReviewGroup::NeedsPass => StatusToken {
-            glyph: WAITING_GLYPH,
-            status: SemanticStatus::Waiting,
-            bold: true,
-        },
-        ReviewGroup::Findings => StatusToken {
-            glyph: IDLE_GLYPH,
-            status: SemanticStatus::NeedsYou,
-            bold: true,
-        },
-        ReviewGroup::ReadyToPost => StatusToken {
-            glyph: FLOW_CONFIRM_MERGE_GLYPH,
-            status: SemanticStatus::ReadyToPost,
-            bold: true,
-        },
-        ReviewGroup::Posted | ReviewGroup::Acked => StatusToken {
-            glyph: DONE_GLYPH,
-            status: SemanticStatus::Completed,
+        ReviewGroup::NeedsPass => StatusToken::new(WAITING_GLYPH, SemanticStatus::Waiting, true),
+        ReviewGroup::Findings => StatusToken::new(IDLE_GLYPH, SemanticStatus::NeedsYou, true),
+        ReviewGroup::ReadyToPost => {
+            StatusToken::new(FLOW_CONFIRM_MERGE_GLYPH, SemanticStatus::ReadyToPost, true)
+        }
+        ReviewGroup::Posted | ReviewGroup::Acked => {
+            StatusToken::new(DONE_GLYPH, SemanticStatus::Completed, false)
+        }
+        ReviewGroup::Hidden => StatusToken::new(ENDED_GLYPH, SemanticStatus::Hidden, false),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JournalEventTone {
+    Status(SemanticStatus),
+    Activity,
+    Note,
+}
+
+impl JournalEventTone {
+    #[must_use]
+    pub const fn hue(self) -> Hue {
+        match self {
+            Self::Status(status) => status.hue(),
+            Self::Activity => Hue::Blue,
+            Self::Note => Hue::Cyan,
+        }
+    }
+
+    #[must_use]
+    pub const fn colour(self) -> Color {
+        moonlight::hue(self.hue())
+    }
+
+    #[must_use]
+    pub const fn style(self) -> Style {
+        Style::new().fg(self.colour())
+    }
+
+    #[must_use]
+    pub const fn bold_style(self) -> Style {
+        Style::new().fg(self.colour()).add_modifier(Modifier::BOLD)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JournalEventToken {
+    icon: &'static str,
+    tone: JournalEventTone,
+    bold: bool,
+    preview: SemanticStatus,
+}
+
+impl JournalEventToken {
+    #[must_use]
+    const fn highlighted(icon: &'static str, status: SemanticStatus, bold: bool) -> Self {
+        assert!(glyph_is_valid(icon));
+        Self {
+            icon,
+            tone: JournalEventTone::Status(status),
+            bold,
+            preview: status,
+        }
+    }
+
+    #[must_use]
+    const fn quiet_status(icon: &'static str, status: SemanticStatus) -> Self {
+        assert!(glyph_is_valid(icon));
+        Self {
+            icon,
+            tone: JournalEventTone::Status(status),
             bold: false,
-        },
-        ReviewGroup::Hidden => StatusToken {
-            glyph: ENDED_GLYPH,
-            status: SemanticStatus::Hidden,
+            preview: SemanticStatus::Neutral,
+        }
+    }
+
+    #[must_use]
+    const fn activity(icon: &'static str) -> Self {
+        assert!(glyph_is_valid(icon));
+        Self {
+            icon,
+            tone: JournalEventTone::Activity,
             bold: false,
-        },
+            preview: SemanticStatus::Neutral,
+        }
+    }
+
+    #[must_use]
+    const fn note(icon: &'static str) -> Self {
+        assert!(glyph_is_valid(icon));
+        Self {
+            icon,
+            tone: JournalEventTone::Note,
+            bold: false,
+            preview: SemanticStatus::Neutral,
+        }
+    }
+
+    #[must_use]
+    pub const fn style(self) -> Style {
+        if self.bold {
+            self.tone.bold_style()
+        } else {
+            self.tone.style()
+        }
+    }
+
+    #[must_use]
+    pub const fn preview_style(self) -> Style {
+        self.preview.style()
+    }
+
+    #[must_use]
+    pub fn glyph_span(self) -> Span<'static> {
+        Span::styled(format!("{} ", self.icon), self.style())
     }
 }
 
 #[must_use]
-pub const fn journal_event_status(kind: JournalKind) -> Option<SemanticStatus> {
+pub const fn journal_event_token(kind: JournalKind) -> JournalEventToken {
     match kind {
-        JournalKind::AgentWaiting | JournalKind::NeedsYou | JournalKind::FlowPaused => {
-            Some(SemanticStatus::Waiting)
+        JournalKind::AgentWaiting => {
+            JournalEventToken::highlighted(icons::INBOX, SemanticStatus::Waiting, true)
         }
-        JournalKind::AgentEnded
-        | JournalKind::AgentStoppedWaiting
-        | JournalKind::NeedsYouDone
-        | JournalKind::FlowLanded
-        | JournalKind::FlowDone
-        | JournalKind::ChecksPassing => Some(SemanticStatus::Completed),
-        JournalKind::PrOpened | JournalKind::IssueFiled => Some(SemanticStatus::OpenPullRequest),
-        JournalKind::PrMerged => Some(SemanticStatus::MergedPullRequest),
-        JournalKind::PrClosed
-        | JournalKind::ChecksFailing
-        | JournalKind::FlowAborted
-        | JournalKind::FlowNotStarted => Some(SemanticStatus::ClosedPullRequest),
-        JournalKind::RestartResumed | JournalKind::TalkQueue => Some(SemanticStatus::Queued),
-        JournalKind::OrchestratorNote
-        | JournalKind::OrchestratorEnded
-        | JournalKind::FlowStarted
+        JournalKind::NeedsYou => {
+            JournalEventToken::highlighted(icons::INBOX, SemanticStatus::NeedsYou, true)
+        }
+        JournalKind::FlowPaused => {
+            JournalEventToken::highlighted(icons::FLOW, SemanticStatus::Held, false)
+        }
+        JournalKind::FlowLanded | JournalKind::FlowDone => {
+            JournalEventToken::highlighted(icons::FLOW, SemanticStatus::Completed, false)
+        }
+        JournalKind::ChecksPassing => {
+            JournalEventToken::highlighted(icons::PULL_REQUEST, SemanticStatus::Completed, false)
+        }
+        JournalKind::PrMerged => JournalEventToken::highlighted(
+            icons::PULL_REQUEST,
+            SemanticStatus::MergedPullRequest,
+            false,
+        ),
+        JournalKind::PrClosed => JournalEventToken::highlighted(
+            icons::PULL_REQUEST,
+            SemanticStatus::ClosedPullRequest,
+            false,
+        ),
+        JournalKind::ChecksFailing => {
+            JournalEventToken::highlighted(icons::PULL_REQUEST, SemanticStatus::Failed, false)
+        }
+        JournalKind::FlowAborted | JournalKind::FlowNotStarted => {
+            JournalEventToken::highlighted(icons::FLOW, SemanticStatus::Failed, false)
+        }
+        JournalKind::AgentEnded | JournalKind::AgentStoppedWaiting | JournalKind::NeedsYouDone => {
+            JournalEventToken::quiet_status(icons::INBOX, SemanticStatus::Completed)
+        }
+        JournalKind::PrOpened => {
+            JournalEventToken::quiet_status(icons::PULL_REQUEST, SemanticStatus::OpenPullRequest)
+        }
+        JournalKind::IssueFiled => {
+            JournalEventToken::quiet_status(icons::PULL_REQUEST, SemanticStatus::OpenIssue)
+        }
+        JournalKind::RestartResumed => {
+            JournalEventToken::quiet_status(icons::WORKTREE, SemanticStatus::Neutral)
+        }
+        JournalKind::TalkQueue => {
+            JournalEventToken::quiet_status(icons::WORKTREE, SemanticStatus::Queued)
+        }
+        JournalKind::OrchestratorNote | JournalKind::OrchestratorEnded => {
+            JournalEventToken::note(icons::ORCHESTRATOR)
+        }
+        JournalKind::ReviewPosted | JournalKind::AckPosted => {
+            JournalEventToken::note(icons::REVIEW)
+        }
+        JournalKind::FlowStarted
         | JournalKind::StepStarted
         | JournalKind::FlowResumed
         | JournalKind::FlowRetried
@@ -195,11 +373,53 @@ pub const fn journal_event_status(kind: JournalKind) -> Option<SemanticStatus> {
         | JournalKind::AutomationUpdated
         | JournalKind::AutomationRemoved
         | JournalKind::AutomationRunStarted
-        | JournalKind::AutomationRunFinished
-        | JournalKind::ReviewPosted
-        | JournalKind::AckPosted => None,
+        | JournalKind::AutomationRunFinished => JournalEventToken::activity(icons::FLOW),
     }
 }
+
+const _: () = {
+    let glyphs = [
+        WAITING_GLYPH,
+        DONE_GLYPH,
+        FAILED_GLYPH,
+        IDLE_GLYPH,
+        ENDED_GLYPH,
+        SHELL_GLYPH,
+        SLEEPING_GLYPH,
+        UNREPORTED_GLYPH,
+        FLOW_QUEUED_GLYPH,
+        FLOW_RUNNING_GLYPH,
+        FLOW_PAUSED_GLYPH,
+        FLOW_CONFIRM_MERGE_GLYPH,
+        STEP_COMPLETED_GLYPH,
+        STEP_PENDING_GLYPH,
+    ];
+    let mut index = 0;
+    while index < glyphs.len() {
+        assert!(glyph_is_valid(glyphs[index]));
+        index += 1;
+    }
+
+    let groups = [
+        ReviewGroup::NeedsPass,
+        ReviewGroup::Findings,
+        ReviewGroup::ReadyToPost,
+        ReviewGroup::Posted,
+        ReviewGroup::Acked,
+        ReviewGroup::Hidden,
+    ];
+    let mut group_index = 0;
+    while group_index < groups.len() {
+        let _ = review_group_token(groups[group_index]);
+        group_index += 1;
+    }
+
+    let mut kind_index = 0;
+    while kind_index < JournalKind::ALL.len() {
+        let _ = journal_event_token(JournalKind::ALL[kind_index]);
+        kind_index += 1;
+    }
+};
 
 #[must_use]
 pub fn agent_mark_glyph(mark: &Mark, spinner_frame: SpinnerFrame) -> String {
@@ -318,8 +538,8 @@ impl PullRequestState {
 #[must_use]
 pub fn github_issue_span(number: IssueNumber, state: IssueState) -> Span<'static> {
     let (status, marker) = match state {
-        IssueState::Open => (SemanticStatus::OpenPullRequest, ""),
-        IssueState::Closed => (SemanticStatus::MergedPullRequest, "✓"),
+        IssueState::Open => (SemanticStatus::OpenIssue, ""),
+        IssueState::Closed => (SemanticStatus::ClosedIssue, "✓"),
     };
     Span::styled(format!("{number}{marker}"), status.style())
 }
@@ -711,74 +931,184 @@ mod tests {
     #[test]
     fn semantic_status_tokens_assign_one_hue_per_meaning_and_recolour_cleanly() {
         use lune_protocol::moonlight::{ColorScheme, Contrast};
+        use unicode_width::UnicodeWidthStr;
 
         assert_eq!(SemanticStatus::Waiting.colour(), moonlight::YELLOW);
         assert_eq!(SemanticStatus::NeedsYou.colour(), moonlight::YELLOW);
         assert_eq!(SemanticStatus::Held.colour(), moonlight::YELLOW);
         assert_eq!(SemanticStatus::OpenPullRequest.colour(), moonlight::GREEN);
+        assert_eq!(SemanticStatus::OpenIssue.colour(), moonlight::GREEN);
         assert_eq!(SemanticStatus::Completed.colour(), moonlight::GREEN);
         assert_eq!(SemanticStatus::MergedPullRequest.colour(), moonlight::MAUVE);
+        assert_eq!(SemanticStatus::ClosedIssue.colour(), moonlight::MAUVE);
         assert_eq!(SemanticStatus::ClosedPullRequest.colour(), moonlight::RED);
+        assert_eq!(SemanticStatus::Failed.colour(), moonlight::RED);
         assert_eq!(SemanticStatus::DraftPullRequest.colour(), moonlight::MUTE);
         assert_eq!(SemanticStatus::Queued.colour(), moonlight::MUTE);
         assert_eq!(SemanticStatus::Hidden.colour(), moonlight::MUTE);
+        assert_eq!(SemanticStatus::Neutral.colour(), moonlight::MUTE);
         assert_eq!(SemanticStatus::Starting.colour(), moonlight::ACCENT);
         assert_eq!(SemanticStatus::ReadyToPost.colour(), moonlight::ACCENT);
 
-        let left = overnight_order_token(&OvernightOrderState::Left("stopped".to_owned()));
-        assert_eq!(left.glyph, FLOW_PAUSED_GLYPH);
-        assert_eq!(left.status.colour(), moonlight::YELLOW);
-        assert!(left.bold);
+        for status in SemanticStatus::ALL {
+            assert!(!status.style().add_modifier.contains(Modifier::BOLD));
+            assert!(status.bold_style().add_modifier.contains(Modifier::BOLD));
+            assert_eq!(status.style().fg, Some(status.colour()));
+            assert_eq!(status.bold_style().fg, Some(status.colour()));
+        }
 
-        let starting = overnight_order_token(&OvernightOrderState::Starting);
-        assert_eq!(starting.glyph, IDLE_GLYPH);
-        assert_eq!(starting.status.colour(), moonlight::ACCENT);
-        assert!(starting.bold);
-
-        let queued = overnight_order_token(&OvernightOrderState::Queued);
-        assert_eq!(queued.glyph, FLOW_QUEUED_GLYPH);
-        assert_eq!(queued.status.colour(), moonlight::MUTE);
-        assert!(!queued.bold);
-
-        let held = overnight_order_token(&OvernightOrderState::Held("frozen".to_owned()));
-        assert_eq!(held.glyph, FLOW_PAUSED_GLYPH);
-        assert_eq!(held.status.colour(), moonlight::YELLOW);
-        assert!(!held.bold);
-
-        let needs_pass = review_group_token(ReviewGroup::NeedsPass);
-        assert_eq!(needs_pass.glyph, WAITING_GLYPH);
-        assert_eq!(needs_pass.status.colour(), moonlight::YELLOW);
-        assert!(needs_pass.bold);
-
-        let posted = review_group_token(ReviewGroup::Posted);
-        let acked = review_group_token(ReviewGroup::Acked);
-        assert_eq!(posted.glyph, DONE_GLYPH);
-        assert_eq!(posted.status.colour(), moonlight::GREEN);
-        assert_eq!(acked, posted);
-
-        assert_eq!(
-            journal_event_status(JournalKind::PrOpened),
-            Some(SemanticStatus::OpenPullRequest)
-        );
-        assert_eq!(
-            journal_event_status(JournalKind::PrMerged),
-            Some(SemanticStatus::MergedPullRequest)
-        );
-
-        let spans = vec![
-            left.glyph_span(),
-            starting.glyph_span(),
-            queued.glyph_span(),
-            held.glyph_span(),
-            needs_pass.glyph_span(),
-            acked.glyph_span(),
+        let order_cases = [
+            (
+                OvernightOrderState::Queued,
+                FLOW_QUEUED_GLYPH,
+                SemanticStatus::Queued,
+                false,
+            ),
+            (
+                OvernightOrderState::Held("frozen".to_owned()),
+                FLOW_PAUSED_GLYPH,
+                SemanticStatus::Held,
+                false,
+            ),
+            (
+                OvernightOrderState::Starting,
+                IDLE_GLYPH,
+                SemanticStatus::Starting,
+                true,
+            ),
+            (
+                OvernightOrderState::Left("stopped".to_owned()),
+                FLOW_PAUSED_GLYPH,
+                SemanticStatus::NeedsYou,
+                true,
+            ),
         ];
-        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 20, 1));
-        buffer.set_line(0, 0, &ratatui::text::Line::from(spans), 20);
+        let mut spans = Vec::new();
+        for (state, expected_glyph, expected_status, expected_bold) in order_cases {
+            let token = overnight_order_token(&state);
+            assert_eq!(token.glyph(), expected_glyph);
+            assert_eq!(token.status, expected_status);
+            assert_eq!(token.bold, expected_bold);
+            assert_eq!(token.glyph().width(), 1);
+            assert!(!token.glyph().contains('\u{fe0f}'));
+            assert!(!token.glyph().contains('\u{fe0e}'));
+            spans.push(token.glyph_span());
+        }
+
+        let review_cases = [
+            (
+                ReviewGroup::NeedsPass,
+                WAITING_GLYPH,
+                SemanticStatus::Waiting,
+                true,
+            ),
+            (
+                ReviewGroup::Findings,
+                IDLE_GLYPH,
+                SemanticStatus::NeedsYou,
+                true,
+            ),
+            (
+                ReviewGroup::ReadyToPost,
+                FLOW_CONFIRM_MERGE_GLYPH,
+                SemanticStatus::ReadyToPost,
+                true,
+            ),
+            (
+                ReviewGroup::Posted,
+                DONE_GLYPH,
+                SemanticStatus::Completed,
+                false,
+            ),
+            (
+                ReviewGroup::Acked,
+                DONE_GLYPH,
+                SemanticStatus::Completed,
+                false,
+            ),
+            (
+                ReviewGroup::Hidden,
+                ENDED_GLYPH,
+                SemanticStatus::Hidden,
+                false,
+            ),
+        ];
+        for (group, expected_glyph, expected_status, expected_bold) in review_cases {
+            let token = review_group_token(group);
+            assert_eq!(token.glyph(), expected_glyph);
+            assert_eq!(token.status, expected_status);
+            assert_eq!(token.bold, expected_bold);
+            assert_eq!(token.glyph().width(), 1);
+            assert!(!token.glyph().contains('\u{fe0f}'));
+            assert!(!token.glyph().contains('\u{fe0e}'));
+            spans.push(token.glyph_span());
+        }
+        assert_eq!(
+            review_group_token(ReviewGroup::Acked),
+            review_group_token(ReviewGroup::Posted)
+        );
+
+        assert_eq!(
+            journal_event_token(JournalKind::PrOpened).tone,
+            JournalEventTone::Status(SemanticStatus::OpenPullRequest)
+        );
+        assert_eq!(
+            journal_event_token(JournalKind::IssueFiled).tone,
+            JournalEventTone::Status(SemanticStatus::OpenIssue)
+        );
+        assert_eq!(
+            journal_event_token(JournalKind::PrMerged).tone,
+            JournalEventTone::Status(SemanticStatus::MergedPullRequest)
+        );
+        assert_eq!(
+            journal_event_token(JournalKind::PrClosed).tone,
+            JournalEventTone::Status(SemanticStatus::ClosedPullRequest)
+        );
+        assert_eq!(
+            journal_event_token(JournalKind::ChecksFailing).tone,
+            JournalEventTone::Status(SemanticStatus::Failed)
+        );
+        assert_eq!(
+            journal_event_token(JournalKind::FlowAborted).tone,
+            JournalEventTone::Status(SemanticStatus::Failed)
+        );
+        assert_eq!(
+            journal_event_token(JournalKind::RestartResumed).tone,
+            JournalEventTone::Status(SemanticStatus::Neutral)
+        );
+        assert_eq!(
+            journal_event_token(JournalKind::TalkQueue).tone,
+            JournalEventTone::Status(SemanticStatus::Queued)
+        );
+        assert_eq!(
+            journal_event_token(JournalKind::OrchestratorNote).tone,
+            JournalEventTone::Note
+        );
+        assert_eq!(
+            journal_event_token(JournalKind::FlowStarted).tone,
+            JournalEventTone::Activity
+        );
+
+        for kind in JournalKind::ALL {
+            let token = journal_event_token(kind);
+            assert_eq!(token.icon.width(), icons::WIDTH, "{kind:?}");
+            assert!(!token.icon.contains('\u{fe0f}'), "{kind:?}");
+            assert!(!token.icon.contains('\u{fe0e}'), "{kind:?}");
+            spans.push(token.glyph_span());
+        }
+
+        for status in SemanticStatus::ALL {
+            spans.push(Span::styled("● ", status.style()));
+        }
+
+        let width = u16::try_from(spans.len() * 2).unwrap();
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, 1));
+        buffer.set_line(0, 0, &ratatui::text::Line::from(spans), width);
+        moonlight::assert_buffer_contrast(&buffer, "semantic status and journal tokens");
 
         let mut light = buffer.clone();
         moonlight::Look::Moonlight(ColorScheme::Light, Contrast::Standard).recolour(&mut light);
-        for x in 0..12 {
+        for x in 0..width {
             let dark_fg = buffer.cell((x, 0)).unwrap().fg;
             let light_fg = light.cell((x, 0)).unwrap().fg;
             assert_ne!(light_fg, dark_fg, "light theme recolours col {x}");
@@ -786,7 +1116,7 @@ mod tests {
 
         let mut colourless = buffer;
         moonlight::Look::Colourless.recolour(&mut colourless);
-        for x in 0..12 {
+        for x in 0..width {
             assert_eq!(
                 colourless.cell((x, 0)).unwrap().fg,
                 Color::Reset,
