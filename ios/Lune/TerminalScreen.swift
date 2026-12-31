@@ -38,6 +38,15 @@ struct TerminalScreen: View {
         geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom
     }
 
+    static func shouldScrollToCursorOnResize(
+        typing: Bool,
+        isScrolledBack: Bool,
+        before: CGFloat,
+        after: CGFloat
+    ) -> Bool {
+        typing && !isScrolledBack && after < before
+    }
+
     var body: some View {
         GeometryReader { outer in
             let size = font.points(for: textSize)
@@ -109,10 +118,13 @@ struct TerminalScreen: View {
                 .onScrollGeometryChange(for: CGFloat.self) { geometry in
                     TerminalScreen.visibleHeight(geometry)
                 } action: { before, after in
-                    if typing {
-                        if after < before {
-                            reader.scrollTo(TerminalScreen.cursorAt)
-                        }
+                    if TerminalScreen.shouldScrollToCursorOnResize(
+                        typing: typing,
+                        isScrolledBack: store.isScrolledBack,
+                        before: before,
+                        after: after
+                    ) {
+                        reader.scrollTo(TerminalScreen.cursorAt)
                     }
                 }
                 .onChange(of: input?.keystrokes) {
@@ -125,9 +137,9 @@ struct TerminalScreen: View {
                     viewport = measured
                     reader.scrollTo(TerminalScreen.cursorAt, anchor: .center)
                 }
-            }
-            .overlay(alignment: .top) {
-                TerminalScrolledBackOverlay(store: store, input: input)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    TerminalScrolledBackOverlay(store: store, input: input)
+                }
             }
             .toolbar {
                 if isActive {

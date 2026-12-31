@@ -91,8 +91,10 @@ struct TerminalScrolledBackOverlay: View {
             .padding(.horizontal, 12)
             .padding(.vertical, input == nil ? 6 : 4)
             .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
+            .controlBorder(cornerRadius: 16, selected: false)
             .padding(.horizontal, 8)
             .padding(.top, 8)
+            .padding(.bottom, 4)
         }
     }
 

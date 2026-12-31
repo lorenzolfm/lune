@@ -357,3 +357,52 @@ struct TerminalScreenTests {
         #expect(font.pinched(from: .automatic, by: magnification) == .automatic)
     }
 }
+
+extension TerminalScreenTests {
+    @Test func scrollingBackKeepsViewportSizeUnchanged() async throws {
+        let scene = try #require(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let stage = Stage()
+        let store = sampleStore(
+            rowCount: 20, cursor: TerminalCursor(row: 10, column: 2, shape: .block))
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(
+            rootView: Staged(stage: stage, store: store))
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        try await until { stage.laidOut == 600 && stage.viewport != nil }
+        let liveViewport = try #require(stage.viewport)
+
+        store.apply(
+            GridDelta(
+                scroll: nil, rows: [], cursor: store.cursor, scrolledBack: 5,
+                scrollback: store.scrollback))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(store.isScrolledBack)
+        #expect(stage.viewport == liveViewport)
+
+        store.apply(
+            GridDelta(
+                scroll: nil, rows: [], cursor: store.cursor, scrolledBack: 0,
+                scrollback: store.scrollback))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!store.isScrolledBack)
+        #expect(stage.viewport == liveViewport)
+    }
+
+    @Test func visibleHeightShrinkDoesNotJumpToCursorWhileScrolledBack() {
+        #expect(
+            TerminalScreen.shouldScrollToCursorOnResize(
+                typing: true, isScrolledBack: false, before: 600, after: 540))
+        #expect(
+            !TerminalScreen.shouldScrollToCursorOnResize(
+                typing: true, isScrolledBack: true, before: 600, after: 540))
+        #expect(
+            !TerminalScreen.shouldScrollToCursorOnResize(
+                typing: false, isScrolledBack: false, before: 600, after: 540))
+        #expect(
+            !TerminalScreen.shouldScrollToCursorOnResize(
+                typing: true, isScrolledBack: false, before: 540, after: 600))
+    }
+}
