@@ -1562,6 +1562,211 @@ fn long_machine_hostname_tightens_spacing_so_all_gauges_fit() {
     assert!(!text.contains('…'), "{text}");
 }
 
+fn row_text(buf: &Buffer, y: u16) -> String {
+    assert!(y >= buf.area.top());
+    assert!(y < buf.area.bottom());
+    (buf.area.left()..buf.area.right())
+        .map(|x| buf[(x, y)].symbol())
+        .collect()
+}
+
+fn find_row_with(buf: &Buffer, needle: &str) -> u16 {
+    assert_ne!(needle, "");
+    for y in buf.area.top()..buf.area.bottom() {
+        if row_text(buf, y).contains(needle) {
+            return y;
+        }
+    }
+    panic!("missing row containing {needle:?}");
+}
+
+fn assert_token_fg(buf: &Buffer, y: u16, token: &str, expected: Color) {
+    assert_ne!(token, "");
+    assert!(y >= buf.area.top());
+    assert!(y < buf.area.bottom());
+    let mut row = String::new();
+    let mut cell_at_byte: Vec<(usize, u16)> = Vec::with_capacity(usize::from(buf.area.width));
+    for x in buf.area.left()..buf.area.right() {
+        cell_at_byte.push((row.len(), x));
+        row.push_str(buf[(x, y)].symbol());
+    }
+    let byte_start = row
+        .find(token)
+        .unwrap_or_else(|| panic!("missing token {token:?} in row:\n{row}"));
+    assert_eq!(
+        row.rfind(token),
+        Some(byte_start),
+        "ambiguous token {token:?} appears multiple times in row:\n{row}"
+    );
+    let byte_end = byte_start + token.len();
+    let matched: Vec<u16> = cell_at_byte
+        .iter()
+        .filter_map(|&(byte, x)| (byte >= byte_start && byte < byte_end).then_some(x))
+        .collect();
+    let rebuilt: String = matched.iter().map(|&x| buf[(x, y)].symbol()).collect();
+    assert_eq!(
+        rebuilt, token,
+        "matched cells drifted for {token:?} in row:\n{row}"
+    );
+    for x in matched {
+        assert_eq!(
+            buf[(x, y)].fg,
+            expected,
+            "unexpected fg for {token:?} cell {:?} at ({x},{y}) in row:\n{row}",
+            buf[(x, y)].symbol()
+        );
+    }
+}
+
+#[test]
+fn barless_machine_gauge_labels_follow_meter_pressure_colors() {
+    let cases = [
+        (
+            "normal",
+            Use {
+                cpu: permille(430),
+                memory: permille(610),
+                disk: Some(permille(300)),
+            },
+            ("43%", "61%", "30%"),
+            moonlight::MUTE,
+            moonlight::MUTE,
+            moonlight::MUTE,
+        ),
+        (
+            "warning",
+            Use {
+                cpu: permille(800),
+                memory: permille(850),
+                disk: Some(permille(940)),
+            },
+            ("80%", "85%", "94%"),
+            moonlight::YELLOW,
+            moonlight::YELLOW,
+            moonlight::YELLOW,
+        ),
+        (
+            "critical",
+            Use {
+                cpu: permille(950),
+                memory: permille(970),
+                disk: Some(permille(990)),
+            },
+            ("95%", "97%", "99%"),
+            moonlight::RED,
+            moonlight::RED,
+            moonlight::RED,
+        ),
+        (
+            "mixed-crit-norm-warn",
+            Use {
+                cpu: permille(950),
+                memory: permille(794),
+                disk: Some(permille(800)),
+            },
+            ("95%", "79%", "80%"),
+            moonlight::RED,
+            moonlight::MUTE,
+            moonlight::YELLOW,
+        ),
+        (
+            "mixed-norm-warn-crit",
+            Use {
+                cpu: permille(430),
+                memory: permille(944),
+                disk: Some(permille(950)),
+            },
+            ("43%", "94%", "95%"),
+            moonlight::MUTE,
+            moonlight::YELLOW,
+            moonlight::RED,
+        ),
+    ];
+
+    let layouts = [
+        ("full", 120u16, 40u16, true, true),
+        ("meters", 90u16, 26u16, true, false),
+        ("numbers", 68u16, 26u16, false, false),
+        ("compact", 48u16, 26u16, false, false),
+    ];
+
+    for (tier, used, (cpu_pct, mem_pct, disk_pct), cpu_colour, mem_colour, disk_colour) in cases {
+        let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+        board.machines[0].1.used = Some(used);
+        board.machines[0].1.samples = vec![used, used];
+        let mut pane = DashboardPane::default();
+        pane.show(Arc::new(board));
+
+        for (layout_name, width, height, has_bars, has_spark) in layouts {
+            let buf = screen_buffer(&mut pane, width, height, true);
+            moonlight::assert_buffer_contrast(&buf, &format!("{tier}-{layout_name}"));
+            let y = find_row_with(&buf, "● box");
+            let row = row_text(&buf, y);
+
+            assert_eq!(row.contains('▕'), has_bars, "{tier} {layout_name}:\n{row}");
+            assert_eq!(
+                row.contains("3m"),
+                has_spark,
+                "{tier} {layout_name}:\n{row}"
+            );
+
+            let expected_cpu_label = if has_bars {
+                moonlight::MUTE
+            } else {
+                cpu_colour
+            };
+            let expected_mem_label = if has_bars {
+                moonlight::MUTE
+            } else {
+                mem_colour
+            };
+
+            assert_token_fg(&buf, y, "cpu", expected_cpu_label);
+            assert_token_fg(&buf, y, "mem", expected_mem_label);
+            assert_token_fg(&buf, y, "disk", disk_colour);
+            assert_token_fg(&buf, y, cpu_pct, moonlight::TEXT);
+            assert_token_fg(&buf, y, mem_pct, moonlight::TEXT);
+            assert_token_fg(&buf, y, disk_pct, moonlight::TEXT);
+        }
+    }
+
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    board.machines[0].1.used = Some(Use {
+        cpu: permille(960),
+        memory: permille(820),
+        disk: None,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    for _ in 0..5 {
+        assert_eq!(
+            pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+            DashboardAction::Redraw
+        );
+    }
+    assert_eq!(pane.focused_section(), Section::Machines);
+
+    for (width, height) in [(68u16, 26u16), (48u16, 26u16)] {
+        let buf = screen_buffer(&mut pane, width, height, true);
+        moonlight::assert_buffer_contrast(&buf, "no-disk-focused");
+        let y = find_row_with(&buf, "● box");
+        let row = row_text(&buf, y);
+        assert!(
+            row.contains('▸'),
+            "focused machine row should be active:\n{row}"
+        );
+        assert!(
+            (buf.area.left()..buf.area.right()).any(|x| buf[(x, y)].bg == moonlight::SURFACE),
+            "focused machine row should paint on SURFACE:\n{row}"
+        );
+        assert!(!row.contains("disk"), "{row}");
+        assert_token_fg(&buf, y, "cpu", moonlight::RED);
+        assert_token_fg(&buf, y, "mem", moonlight::YELLOW);
+        assert_token_fg(&buf, y, "96%", moonlight::TEXT);
+        assert_token_fg(&buf, y, "82%", moonlight::TEXT);
+    }
+}
+
 #[test]
 fn dashboard_renders_github_budget_in_usage_section() {
     let mut board = board_single(Vec::new(), Vec::new(), Vec::new());

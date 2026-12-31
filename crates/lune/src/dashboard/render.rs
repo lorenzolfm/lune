@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use std::time::SystemTime;
 
 use lune_domain::agent::{FlowHarness, Harness};
+use lune_protocol::telemetry::UsedPermille;
 use luned::api::{AutomationRunStatus, AutomationSessionMode};
 use luned::keys::SingleKeyShortcuts;
 use luned::log;
@@ -23,8 +24,8 @@ use super::model::{
     Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
-    Seg, format_age, meter, mute, pace_of, quota_meter, rule, spark_3m, spend_bar, step_tracker,
-    text,
+    Seg, format_age, meter, meter_colour, mute, pace_of, quota_meter, rule, spark_3m, spend_bar,
+    step_tracker, text,
 };
 use super::{AutomationOverlay, OverlayState, Section};
 
@@ -2750,63 +2751,77 @@ fn format_machine_row(item: &MachineItem<'_>, name_w: usize, layout: MachineLayo
     RenderedRow::jumpable(segs, item.jump.clone())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GaugeDisplay {
+    Meter,
+    PaddedNumber,
+    CompactNumber,
+}
+
+fn append_machine_gauge(
+    segs: &mut Vec<Seg>,
+    label: &str,
+    used: UsedPermille,
+    display: GaugeDisplay,
+) {
+    assert_ne!(label, "");
+    let pct = statusbar::format_percent(used, false);
+    assert!(pct.width() <= 4);
+    let start = segs.len();
+    match display {
+        GaugeDisplay::Meter => {
+            segs.push(Seg::new(format!("   {label} "), mute()));
+            segs.extend(meter(used, MACHINE_METER_CELLS));
+            segs.push(Seg::new(format!(" {}", pad_left(&pct, 4)), text()));
+        }
+        GaugeDisplay::PaddedNumber => {
+            segs.push(Seg::new(
+                format!("   {label} "),
+                Style::new().fg(meter_colour(used)),
+            ));
+            segs.push(Seg::new(pad_left(&pct, 4), text()));
+        }
+        GaugeDisplay::CompactNumber => {
+            segs.push(Seg::new(
+                format!(" {label} "),
+                Style::new().fg(meter_colour(used)),
+            ));
+            segs.push(Seg::new(pct, text()));
+        }
+    }
+    assert!(segs.len() > start);
+}
+
 fn append_machine_gauges(
     segs: &mut Vec<Seg>,
     item: &MachineItem<'_>,
     used: luned::hardware::Use,
     layout: MachineLayout,
 ) {
-    let cpu_pct = statusbar::format_percent(used.cpu, false);
-    let mem_pct = statusbar::format_percent(used.memory, false);
-    match layout {
+    let (cpu_memory_display, disk_display) = match layout {
         MachineLayout::Full | MachineLayout::Meters => {
-            segs.push(Seg::new("   cpu ", mute()));
-            segs.extend(meter(used.cpu, MACHINE_METER_CELLS));
-            segs.push(Seg::new(format!(" {}", pad_left(&cpu_pct, 4)), text()));
-            if layout == MachineLayout::Full && item.gauges.samples.len() >= 2 {
-                let cpu_samples: Vec<_> = item
-                    .gauges
-                    .samples
-                    .iter()
-                    .map(|sample| sample.cpu)
-                    .collect();
-                let line = spark_3m(&cpu_samples, MACHINE_SPARK_CELLS);
-                segs.push(Seg::new(
-                    format!("  {} 3m", pad_left(&line, MACHINE_SPARK_CELLS)),
-                    mute(),
-                ));
-            }
-            segs.push(Seg::new("   mem ", mute()));
-            segs.extend(meter(used.memory, MACHINE_METER_CELLS));
-            segs.push(Seg::new(format!(" {}", pad_left(&mem_pct, 4)), text()));
-            if let Some(disk) = used.disk {
-                let disk_pct = statusbar::format_percent(disk, false);
-                segs.push(Seg::new("   disk ", mute()));
-                segs.push(Seg::new(pad_left(&disk_pct, 4), text()));
-            }
+            (GaugeDisplay::Meter, GaugeDisplay::PaddedNumber)
         }
-        MachineLayout::Numbers => {
-            segs.push(Seg::new("   cpu ", mute()));
-            segs.push(Seg::new(pad_left(&cpu_pct, 4), text()));
-            segs.push(Seg::new("   mem ", mute()));
-            segs.push(Seg::new(pad_left(&mem_pct, 4), text()));
-            if let Some(disk) = used.disk {
-                let disk_pct = statusbar::format_percent(disk, false);
-                segs.push(Seg::new("   disk ", mute()));
-                segs.push(Seg::new(pad_left(&disk_pct, 4), text()));
-            }
-        }
-        MachineLayout::Compact => {
-            segs.push(Seg::new(" cpu ", mute()));
-            segs.push(Seg::new(cpu_pct, text()));
-            segs.push(Seg::new(" mem ", mute()));
-            segs.push(Seg::new(mem_pct, text()));
-            if let Some(disk) = used.disk {
-                let disk_pct = statusbar::format_percent(disk, false);
-                segs.push(Seg::new(" disk ", mute()));
-                segs.push(Seg::new(disk_pct, text()));
-            }
-        }
+        MachineLayout::Numbers => (GaugeDisplay::PaddedNumber, GaugeDisplay::PaddedNumber),
+        MachineLayout::Compact => (GaugeDisplay::CompactNumber, GaugeDisplay::CompactNumber),
+    };
+    append_machine_gauge(segs, "cpu", used.cpu, cpu_memory_display);
+    if layout == MachineLayout::Full && item.gauges.samples.len() >= 2 {
+        let cpu_samples: Vec<_> = item
+            .gauges
+            .samples
+            .iter()
+            .map(|sample| sample.cpu)
+            .collect();
+        let line = spark_3m(&cpu_samples, MACHINE_SPARK_CELLS);
+        segs.push(Seg::new(
+            format!("  {} 3m", pad_left(&line, MACHINE_SPARK_CELLS)),
+            mute(),
+        ));
+    }
+    append_machine_gauge(segs, "mem", used.memory, cpu_memory_display);
+    if let Some(disk) = used.disk {
+        append_machine_gauge(segs, "disk", disk, disk_display);
     }
 }
 
