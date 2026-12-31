@@ -1,3 +1,4 @@
+import AVFAudio
 import Dispatch
 import Foundation
 import SwiftUI
@@ -44,6 +45,13 @@ struct VoiceDictationSensoryCueTests {
         #expect(DictationSensoryCue.Kind.listening.sensoryFeedback == .impact(weight: .light))
         #expect(DictationSensoryCue.Kind.stopped.sensoryFeedback == .impact(weight: .light))
         #expect(DictationSensoryCue.Kind.error.sensoryFeedback == .error)
+    }
+
+    @Test func recordingSessionLetsHapticsPlay() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setAllowHapticsAndSystemSoundsDuringRecording(false)
+        try AudioCapture.configure(session)
+        #expect(session.allowHapticsAndSystemSoundsDuringRecording)
     }
 
     @Test func startingDoesNotEmitCueUntilListeningAndIdleStopIsSilent() async {
