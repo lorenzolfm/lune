@@ -59,6 +59,95 @@ struct InboxMachineFilter: Equatable {
     }
 }
 
+struct InboxActiveFilterBannerPresentation: Equatable {
+    let machine: String
+    let hiddenAttentionCount: Int
+
+    init(machine: String, hiddenAttentionCount: Int) {
+        precondition(!machine.isEmpty, "active filter machine must not be empty")
+        precondition(hiddenAttentionCount >= 0, "hidden attention count must be non-negative")
+        self.machine = machine
+        self.hiddenAttentionCount = hiddenAttentionCount
+    }
+
+    var hiddenSummary: String? {
+        guard hiddenAttentionCount > 0 else { return nil }
+        return "\(hiddenAttentionCount) waiting on other machines"
+    }
+
+    var statusAccessibilityLabel: String {
+        if let hiddenSummary {
+            return "Filtered to \(machine), \(hiddenSummary)"
+        }
+        return "Filtered to \(machine)"
+    }
+}
+
+struct InboxWaitingEmptyState: Equatable {
+    let title: String
+    let systemImage: String
+    let description: String
+
+    init(only: String?, hasAwayMachines: Bool) {
+        if let only {
+            precondition(!only.isEmpty, "filtered machine must not be empty")
+        }
+        if hasAwayMachines {
+            title = "Waiting status incomplete"
+            systemImage = "wifi.exclamationmark"
+            if let only {
+                description = "Waiting agents on \(only) will appear here when it reconnects."
+            } else {
+                description = "Waiting agents will appear here when machines reconnect."
+            }
+        } else {
+            title = "No agents waiting"
+            systemImage = "tray"
+            if let only {
+                description = "No agents on \(only) are waiting for a reply."
+            } else {
+                description = "Agents that need a reply will appear here."
+            }
+        }
+    }
+}
+
+struct InboxActiveFilterBanner: View {
+    let presentation: InboxActiveFilterBannerPresentation
+    let clearFilter: () -> Void
+
+    var body: some View {
+        AdaptiveRowHeader(alignment: .center) {
+            VStack(alignment: .leading, spacing: Palette.Spacing.detailStack) {
+                AdaptiveStack(alignment: .center, spacing: Palette.Spacing.inline) {
+                    Label("Filtered to", systemImage: "line.3.horizontal.decrease.circle.fill")
+                        .font(Palette.Typography.metadata)
+                        .foregroundStyle(Palette.accent)
+                    MachineChip(name: presentation.machine)
+                }
+                if let hiddenSummary = presentation.hiddenSummary {
+                    Text(hiddenSummary)
+                        .font(Palette.Typography.rowSubtitle)
+                        .foregroundStyle(Palette.text)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(presentation.statusAccessibilityLabel)
+        } trailing: {
+            Button(action: clearFilter) {
+                Text("Show all")
+                    .font(Palette.Typography.rowSubtitle.weight(.medium))
+                    .foregroundStyle(Palette.accent)
+                    .touchTarget()
+            }
+            .buttonStyle(.borderless)
+            .accessibilityHint("Clears the machine filter")
+        }
+    }
+}
+
 struct InboxView: View {
     let slice: InboxSlice
     @Environment(PushRouter.self) private var pushRouter
@@ -240,7 +329,19 @@ private struct InboxList: View {
         let warnings = warningDismissals.visible(in: slice.launchWarnings, machineFilter: only)
         let needs = partition.needs
         let waiting = partition.waiting
+        let activeFilter = only.map { machine in
+            InboxActiveFilterBannerPresentation(
+                machine: machine,
+                hiddenAttentionCount: slice.layout.hiddenAttentionCount(only: machine))
+        }
         MoonList {
+            if let activeFilter {
+                Section {
+                    InboxActiveFilterBanner(
+                        presentation: activeFilter,
+                        clearFilter: clearFilter)
+                }
+            }
             OfflineMachinesSection(
                 machines: away,
                 staleFooter: MachineReachability.inboxStaleFooter(
@@ -264,20 +365,13 @@ private struct InboxList: View {
             }
             Section {
                 if waiting.isEmpty {
+                    let emptyState = InboxWaitingEmptyState(
+                        only: only,
+                        hasAwayMachines: !away.isEmpty)
                     ContentUnavailableView {
-                        if away.isEmpty {
-                            Label("No agents waiting", systemImage: "tray")
-                        } else {
-                            Label("Waiting status incomplete", systemImage: "wifi.exclamationmark")
-                        }
+                        Label(emptyState.title, systemImage: emptyState.systemImage)
                     } description: {
-                        if !away.isEmpty {
-                            Text("Waiting agents will appear here when machines reconnect.")
-                        } else if let only {
-                            Text("No agents on \(only) are waiting for a reply.")
-                        } else {
-                            Text("Agents that need a reply will appear here.")
-                        }
+                        Text(emptyState.description)
                     } actions: {
                         if only != nil {
                             TouchTargetButton("Show every machine", action: clearFilter)

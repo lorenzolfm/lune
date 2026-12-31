@@ -36,6 +36,10 @@ nonisolated struct InboxPartition: Sendable {
     let hasStaleNeeds: Bool
     let hasStaleAgents: Bool
 
+    var attentionCount: Int {
+        needs.count + waiting.count
+    }
+
     static let empty = InboxPartition(
         away: [],
         needs: [],
@@ -148,6 +152,14 @@ nonisolated struct InboxLayout: Sendable {
     func partition(only machine: String?) -> InboxPartition {
         guard let machine else { return all }
         return byMachine[machine] ?? .empty
+    }
+
+    func hiddenAttentionCount(only machine: String?) -> Int {
+        guard let machine else { return 0 }
+        let total = all.attentionCount
+        let visible = partition(only: machine).attentionCount
+        assert(visible <= total)
+        return max(0, total - visible)
     }
 
     private static func machinePartitions(
