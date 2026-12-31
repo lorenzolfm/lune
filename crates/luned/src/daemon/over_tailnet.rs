@@ -602,6 +602,13 @@ impl Daemon for OverTailnet {
         Err(unserved("ListAutomationRuns").into())
     }
 
+    async fn show_automation_run(
+        &self,
+        _: Request<api::ShowAutomationRunRequest>,
+    ) -> Result<Response<api::ShowAutomationRunResponse>, Status> {
+        Err(unserved("ShowAutomationRun").into())
+    }
+
     async fn list_work(
         &self,
         request: Request<ListWorkRequest>,
@@ -1387,6 +1394,7 @@ mod tests {
             event: Some(from_viewer::Event::Typed(mux::Typed {
                 terminal: None,
                 event: Some(event),
+                seq: None,
             })),
         };
         let pasted = typed::Event::Paste(mux::Paste {
@@ -1735,6 +1743,13 @@ mod tests {
                         "ListSavedReviews",
                         device
                             .list_saved_reviews(api::ListSavedReviewsRequest::default())
+                            .await
+                            .map(drop),
+                    ),
+                    (
+                        "ShowAutomationRun",
+                        device
+                            .show_automation_run(api::ShowAutomationRunRequest::default())
                             .await
                             .map(drop),
                     ),
@@ -2374,6 +2389,12 @@ mod tests {
                 &self,
                 _: Request<api::ListAutomationRunsRequest>,
             ) -> Result<Response<api::ListAutomationRunsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn show_automation_run(
+                &self,
+                _: Request<api::ShowAutomationRunRequest>,
+            ) -> Result<Response<api::ShowAutomationRunResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_work(

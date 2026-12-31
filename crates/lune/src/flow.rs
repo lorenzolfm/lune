@@ -892,10 +892,10 @@ impl Folders {
             .flat_map(Project::worktrees)
             .map(|worktree| {
                 let folder = Folder {
-                    name: worktree.name.as_str().to_owned(),
-                    dir: worktree.folder.as_str().to_owned(),
+                    name: worktree.name().as_str().to_owned(),
+                    dir: worktree.folder().as_str().to_owned(),
                 };
-                (worktree.id, folder)
+                (worktree.id(), folder)
             })
             .collect();
         Folders(folders)
@@ -992,7 +992,7 @@ fn projects_of(projects: &[Project]) -> BTreeMap<WorktreeId, String> {
             project
                 .worktrees()
                 .iter()
-                .map(|worktree| (worktree.id, project.name.to_string()))
+                .map(|worktree| (worktree.id(), project.name().to_string()))
         })
         .collect()
 }
@@ -1361,11 +1361,11 @@ fn worktree_of(
     let mut best: Option<(usize, WorktreeId)> = None;
     for project in projects {
         for worktree in project.worktrees() {
-            let held = Path::new(worktree.folder.as_str());
+            let held = Path::new(worktree.folder().as_str());
             if real.starts_with(held) {
-                let depth = worktree.folder.as_str().len();
+                let depth = worktree.folder().as_str().len();
                 if best.is_none_or(|(deepest, _)| depth > deepest) {
-                    best = Some((depth, worktree.id));
+                    best = Some((depth, worktree.id()));
                 }
             }
         }

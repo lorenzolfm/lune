@@ -453,8 +453,13 @@ impl Mux {
         )
     }
 
-    pub fn typed(&self, client: ClientId, terminal: TerminalKey) -> Result<TerminalSender, Status> {
-        self.model.read().typed(client, terminal)
+    pub fn typed(
+        &self,
+        client: ClientId,
+        terminal: TerminalKey,
+        seq: Option<std::num::NonZeroU64>,
+    ) -> Result<TerminalSender, Status> {
+        self.model.read().typed(client, terminal, seq)
     }
 
     pub fn unview(&self, client: ClientId) {
@@ -557,7 +562,8 @@ mod model {
     use super::{CLIENTS_MAX, Ending, FinalMeta, Listed, TERMINALS_MAX};
     use crate::api;
     use crate::asked::{
-        AbsoluteCwd, Colours, Ends, Greeting, SHOWN_MAX, ShownKeys, Size, Tag, TerminalKey,
+        AbsoluteCwd, ClientSessionId, Colours, Ends, Greeting, SHOWN_MAX, ShownKeys, Size, Tag,
+        TerminalKey,
     };
     use crate::id::{Arrival, ClientId, TerminalId};
     use crate::looker::Foreground;
@@ -925,6 +931,7 @@ mod model {
         out: ViewerOut,
         colours: Colours,
         scroll_frames: bool,
+        client_session_id: Option<ClientSessionId>,
         shows: ViewerShows,
         _gone: oneshot::Sender<()>,
     }
@@ -1548,11 +1555,12 @@ mod model {
             &self,
             client: ClientId,
             terminal: TerminalKey,
+            seq: Option<std::num::NonZeroU64>,
         ) -> Result<TerminalSender, Status> {
             let Model::Holds(holding) = self else {
                 return Err(no_client(client));
             };
-            holding.typed(client, terminal)
+            holding.typed(client, terminal, seq)
         }
     }
 
@@ -1782,11 +1790,13 @@ mod model {
                 colours,
                 runs_in,
                 scroll_frames,
+                client_session_id,
             } = greeting;
             let viewing = Viewing {
                 out,
                 colours,
                 scroll_frames,
+                client_session_id,
                 shows: ViewerShows::new(runs_in),
                 _gone: gone,
             };
@@ -1842,7 +1852,12 @@ mod model {
             }
         }
 
-        fn typed(&self, client: ClientId, terminal: TerminalKey) -> Result<TerminalSender, Status> {
+        fn typed(
+            &self,
+            client: ClientId,
+            terminal: TerminalKey,
+            seq: Option<std::num::NonZeroU64>,
+        ) -> Result<TerminalSender, Status> {
             let viewing = self
                 .viewers
                 .viewing
@@ -1851,6 +1866,11 @@ mod model {
             if !viewing.shows.contains(&terminal) {
                 let not_shown = format!("terminal {} is not shown", terminal.id);
                 return Err(Status::failed_precondition(not_shown));
+            }
+            if seq.is_some() && viewing.client_session_id.is_none() {
+                return Err(Status::failed_precondition(
+                    "sequenced input requires hello.client_session_id",
+                ));
             }
             let terminal = self
                 .terminals
@@ -1914,6 +1934,7 @@ mod model {
                                     colours: viewing.colours,
                                     came,
                                     scroll_frames: viewing.scroll_frames,
+                                    client_session_id: viewing.client_session_id.clone(),
                                 }
                             })
                             .collect()
@@ -2576,6 +2597,7 @@ pub(crate) mod tests {
                     colours: Colours::default(),
                     runs_in: None,
                     scroll_frames: false,
+                    client_session_id: None,
                 },
                 out,
                 gone,
@@ -2711,6 +2733,7 @@ pub(crate) mod tests {
                     colours: Colours::default(),
                     runs_in: None,
                     scroll_frames: false,
+                    client_session_id: None,
                 },
                 out,
                 gone,
@@ -2887,6 +2910,7 @@ pub(crate) mod tests {
             colours: Colours::default(),
             runs_in: None,
             scroll_frames: false,
+            client_session_id: None,
         };
         let client = mux.view(greeting, out, gone).unwrap();
         let shown = ShownKeys::try_from_set(BTreeSet::from([first])).unwrap();

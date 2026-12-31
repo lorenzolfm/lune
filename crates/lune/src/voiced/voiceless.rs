@@ -31,6 +31,15 @@ pub enum Ends {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpeechTiming(pub(super) ());
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpeechLanguage {
+    #[default]
+    En,
+    Es,
+    It,
+    Pt,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpeechFile(());
 
@@ -47,11 +56,39 @@ impl SpeechFile {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TinyAsrFiles(());
+
+impl TinyAsrFiles {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "matches lune_voice::TinyAsrFiles::new"
+    )]
+    pub fn new(asr: PathBuf, vad: PathBuf) -> Result<Self, String> {
+        if asr.as_os_str().is_empty() || vad.as_os_str().is_empty() {
+            return Err("the speech model path is empty".to_owned());
+        }
+        if asr == vad {
+            return Err("speech model files must be distinct".to_owned());
+        }
+        Ok(Self(()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeechModel {
+    Parakeet(SpeechFile),
+    TinyAsr {
+        files: TinyAsrFiles,
+        language: SpeechLanguage,
+    },
+}
+
 pub struct Ears {
     voiced: Voiced,
 }
 
-pub fn ears(voiced: Voiced, _: SpeechFile, _: Echo) -> Ears {
+pub fn ears(voiced: Voiced, _: SpeechModel, _: Echo) -> Ears {
     Ears { voiced }
 }
 

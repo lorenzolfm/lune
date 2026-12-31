@@ -60,6 +60,27 @@ impl<T> FieldPatch<T> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunId(String);
+
+impl RunId {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("automation run_id is blank".to_owned());
+        }
+        let id = Self(trimmed.to_owned());
+        assert_ne!(id.0, "");
+        assert_eq!(id.0.trim(), id.0);
+        Ok(id)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AutomationError {
     Invalid(String),
@@ -133,6 +154,10 @@ pub enum Command {
         target: Option<String>,
         limit: u32,
         answer: oneshot::Sender<Result<api::ListAutomationRunsResponse, AutomationError>>,
+    },
+    ShowRun {
+        run_id: RunId,
+        answer: oneshot::Sender<Result<api::ShowAutomationRunResponse, AutomationError>>,
     },
     RunFinished {
         outcome: Box<RunOutcome>,
@@ -269,6 +294,9 @@ impl Actor {
                 answer,
             } => {
                 let _ = answer.send(self.list_runs(target.as_deref(), limit));
+            }
+            Command::ShowRun { run_id, answer } => {
+                let _ = answer.send(Ok(self.show_run(&run_id)));
             }
             Command::RunFinished { outcome } => {
                 self.finish_run(*outcome);
@@ -659,6 +687,40 @@ impl Actor {
                 .map(|(job, run)| run.to_api(&job.timezone))
                 .collect(),
         })
+    }
+
+    fn show_run(&self, run_id: &RunId) -> api::ShowAutomationRunResponse {
+        assert!(self.in_flight.len() <= JOBS_MAX);
+        assert!(self.store.all_runs().len() <= JOBS_MAX);
+        let target = run_id.as_str();
+        for (job_id, run) in &self.in_flight {
+            assert_eq!(run.job_id, *job_id);
+            if run.id == target {
+                let job = self
+                    .store
+                    .jobs()
+                    .get(job_id)
+                    .expect("in-flight run belongs to an existing automation");
+                let found = run.to_api(&job.timezone);
+                assert_eq!(found.id, target);
+                return api::ShowAutomationRunResponse { run: Some(found) };
+            }
+        }
+        for (job_id, runs) in self.store.all_runs() {
+            assert!(runs.len() <= RUNS_PER_JOB_MAX);
+            if let Some(run) = runs.iter().find(|run| run.id == target) {
+                assert_eq!(run.job_id, *job_id);
+                let job = self
+                    .store
+                    .jobs()
+                    .get(job_id)
+                    .expect("stored run belongs to an existing automation");
+                let found = run.to_api(&job.timezone);
+                assert_eq!(found.id, target);
+                return api::ShowAutomationRunResponse { run: Some(found) };
+            }
+        }
+        api::ShowAutomationRunResponse { run: None }
     }
 
     fn runs_of<'a>(
@@ -1856,5 +1918,122 @@ mod tests {
             Some(utc_time(2026, 3, 11, 9, 0, 0))
         );
         assert_eq!(daily_stored.last_run_status, RunStatus::SkippedPrecheck);
+    }
+
+    #[test]
+    fn show_run_finds_in_flight_newest_older_beyond_200_and_missing_and_rejects_blank() {
+        let ny = "EST5EDT,M3.2.0,M11.1.0";
+        let berlin = "CET-1CEST,M3.5.0,M10.5.0/3";
+        let tokyo = "JST-9";
+        let (mut actor, _core_rx) = test_actor();
+        let dir = tempfile::tempdir().unwrap();
+        let created_at = utc_time(2026, 3, 10, 8, 0, 0);
+        let specs = [("job-ny", ny), ("job-berlin", berlin), ("job-tokyo", tokyo)];
+        let mut jobs = Vec::new();
+        for (name, timezone) in specs {
+            let created = actor
+                .create(
+                    CreateSpec {
+                        name: name.to_owned(),
+                        project: found(dir.path()),
+                        prompt: "check".to_owned(),
+                        schedule: Schedule::Preset {
+                            preset: Preset::Daily,
+                            at_time: Some(TimeOfDay::new(9, 0).unwrap()),
+                        },
+                        timezone: timezone.to_owned(),
+                        precheck: None,
+                        precheck_timeout_secs: None,
+                        session_mode: SessionMode::Fresh,
+                        missed_run_grace_minutes: None,
+                        paused: true,
+                        quiet: false,
+                        harness: None,
+                        launch_options: LaunchOptions::default(),
+                        extra_agent_args: Vec::new(),
+                    },
+                    created_at,
+                )
+                .unwrap()
+                .job
+                .unwrap();
+            jobs.push((created.id, name.to_owned(), timezone.to_owned()));
+        }
+
+        let mut base_millis = time_to_millis(created_at);
+        let mut oldest_id = String::new();
+        let mut newest_id = String::new();
+        for (job_idx, (job_id, job_name, _)) in jobs.iter().enumerate() {
+            for run_idx in 0..100_u64 {
+                base_millis += 1_000;
+                let id = format!("run-j{job_idx}-{run_idx}");
+                if job_idx == 0 && run_idx == 0 {
+                    oldest_id.clone_from(&id);
+                }
+                if job_idx == 2 && run_idx == 99 {
+                    newest_id.clone_from(&id);
+                }
+                actor.store.push_run(StoredRun {
+                    id,
+                    job_id: job_id.clone(),
+                    job_name: job_name.clone(),
+                    trigger: RunTrigger::Scheduled,
+                    status: RunStatus::Succeeded,
+                    started_at_millis: base_millis,
+                    finished_at_millis: Some(base_millis + 500),
+                    summary: Some(format!("summary {job_idx}-{run_idx}")),
+                    error: None,
+                    precheck_exit_code: None,
+                });
+            }
+        }
+
+        let in_flight_id = "run-in-flight-0".to_owned();
+        let ny_job = actor.store.jobs().get(&jobs[0].0).unwrap().clone();
+        actor.in_flight.insert(
+            ny_job.id.clone(),
+            running(
+                &ny_job,
+                RunTrigger::Manual,
+                in_flight_id.clone(),
+                created_at,
+            ),
+        );
+
+        let global = actor.list_runs(None, u32::MAX).unwrap().runs;
+        assert_eq!(global.len(), RUNS_PER_JOB_MAX);
+        assert!(!global.iter().any(|run| run.id == oldest_id));
+
+        let found_in_flight = actor
+            .show_run(&RunId::parse(&format!("  {in_flight_id}  ")).unwrap())
+            .run
+            .unwrap();
+        assert_eq!(found_in_flight.id, in_flight_id);
+        assert_eq!(
+            found_in_flight.status,
+            i32::from(api::AutomationRunStatus::Running)
+        );
+        assert_eq!(found_in_flight.timezone.as_deref(), Some(ny));
+
+        let found_newest = actor
+            .show_run(&RunId::parse(&newest_id).unwrap())
+            .run
+            .unwrap();
+        assert_eq!(found_newest.id, newest_id);
+        assert_eq!(found_newest.timezone.as_deref(), Some(tokyo));
+
+        let found_oldest = actor
+            .show_run(&RunId::parse(&oldest_id).unwrap())
+            .run
+            .unwrap();
+        assert_eq!(found_oldest.id, oldest_id);
+        assert_eq!(found_oldest.timezone.as_deref(), Some(ny));
+        assert_eq!(found_oldest.summary.as_deref(), Some("summary 0-0"));
+
+        let missing = actor.show_run(&RunId::parse("run-does-not-exist").unwrap());
+        assert_eq!(missing.run, None);
+
+        assert!(RunId::parse("").is_err());
+        assert!(RunId::parse("   ").is_err());
     }
 }

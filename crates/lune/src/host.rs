@@ -4217,6 +4217,7 @@ pub struct App {
     motion: Motion,
     dictation_mode: luned::accessibility::DictationMode,
     speech_timing: luned::accessibility::SpeechTiming,
+    dictation: luned::dictation::DictationConfig,
     aloud: Option<Aloud>,
     echo: voiced::Echo,
     copies: Copies,
@@ -4337,6 +4338,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             colours: answers.colours,
             theme: luned::theme::load(),
             accessibility: luned::accessibility::load(),
+            dictation: luned::dictation::load(),
             keys: luned::keys::load(),
             notifications,
             releases: answers.kitty,
@@ -4596,6 +4598,7 @@ struct Arriving {
     colours: Colours,
     theme: luned::theme::Setting,
     accessibility: luned::accessibility::Setting,
+    dictation: luned::dictation::Setting,
     keys: luned::keys::Setting,
     notifications: luned::notifications::LoadedNotificationsConfig,
     releases: bool,
@@ -7749,6 +7752,7 @@ impl App {
             motion: Motion::Full,
             dictation_mode: luned::accessibility::DictationMode::Auto,
             speech_timing: luned::accessibility::SpeechTiming::DEFAULT,
+            dictation: luned::dictation::DictationConfig::default(),
             aloud: voiced::VOICE
                 .ok()
                 .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
@@ -7815,6 +7819,7 @@ impl App {
             colours,
             theme,
             accessibility,
+            dictation,
             keys,
             notifications,
             releases,
@@ -7874,6 +7879,7 @@ impl App {
             app.sidebar.notify(Level::Warn, why.to_owned());
         }
         app.apply_accessibility(&accessibility);
+        app.apply_dictation(&dictation);
         app.sidebar.set_single_key_shortcuts(keys.mode());
         if let Some(why) = keys.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
@@ -9020,9 +9026,11 @@ impl App {
             Event::Answered(answer) => self.answered(answer),
             Event::Shown(number, heard) => {
                 let laid = matches!(heard, luned::Heard::Laid { .. });
+                let mut pending_notices = Vec::new();
                 let heeded = self.pane.with_viewed_mut(|right| {
                     (right.number() == number).then(|| {
                         let heeded = right.heard(heard);
+                        pending_notices = right.take_notices();
                         if laid
                             && right.has_review()
                             && let Some(state) = self
@@ -9038,6 +9046,10 @@ impl App {
                     Some(heeded) => self.heeded(heeded, now.system),
                     None => false,
                 };
+                for notice in pending_notices {
+                    self.sidebar.notify(Level::Warn, notice);
+                    dirty = true;
+                }
                 self.read_unread_files();
                 let _ = self.sync_flash_tiles(self.layout().views);
                 dirty |= self.maybe_fetch_diff(false);
@@ -10916,7 +10928,7 @@ impl App {
         let within = worktree
             .and_then(|worktree| self.projected.holding(on, worktree))
             .map_or(Within::Machine, |(project, worktree)| {
-                Within::Worktree(project.id, worktree.id)
+                Within::Worktree(project.id(), worktree.id())
             });
         self.alerts.silenced(on, within).is_none()
     }
@@ -10985,17 +10997,26 @@ impl App {
             picker.ticked(now);
         }
         let mut dirty = self.ask_picker();
+        let mut pending_notices = Vec::new();
         let outcome = self
             .pane
             .with_right_mut(|right| match right {
-                Right::Worktree(right) => match right.ticked() {
-                    Ok(()) => TickOutcome::None,
-                    Err(why) => TickOutcome::Lost(lost_layout(&why)),
-                },
+                Right::Worktree(right) => {
+                    let outcome = match right.ticked() {
+                        Ok(()) => TickOutcome::None,
+                        Err(why) => TickOutcome::Lost(lost_layout(&why)),
+                    };
+                    pending_notices = right.take_notices();
+                    outcome
+                }
                 Right::Home(_) => TickOutcome::AskWork,
                 Right::Making(_) => TickOutcome::None,
             })
             .unwrap_or(TickOutcome::None);
+        for notice in pending_notices {
+            self.sidebar.notify(Level::Warn, notice);
+            dirty = true;
+        }
         match outcome {
             TickOutcome::Lost(why) => {
                 self.sidebar.notify(Level::Error, why);
@@ -12873,7 +12894,7 @@ impl App {
                     let worktree_pr = self
                         .projected
                         .holding(&on, wt_id)
-                        .and_then(|(_, wt)| self.sidebar.pull_request_for(&on, &wt.folder))
+                        .and_then(|(_, wt)| self.sidebar.pull_request_for(&on, wt.folder()))
                         .and_then(|page| GitHubPullPage::from_pull_page(page).ok());
                     (on, wt_id, worktree_pr)
                 });
@@ -12991,7 +13012,7 @@ impl App {
         };
         let held = self.projected.holding(shown.machine(), shown.worktree());
         let beside = held.and_then(|(_, worktree)| {
-            let mut views = worktree.views.iter();
+            let mut views = worktree.views().iter();
             views.find(|view| !is_board(view)).map(rows::View::id)
         });
         match beside {
@@ -13129,8 +13150,8 @@ impl App {
                     .projects(&on)
                     .iter()
                     .flat_map(rows::Project::worktrees)
-                    .find(|it| !it.views.is_empty())
-                    .map(|it| it.id);
+                    .find(|it| !it.views().is_empty())
+                    .map(rows::Worktree::id);
                 if let Some(worktree) = open {
                     self.go_worktree(&on, worktree, None, now);
                 } else {
@@ -13149,16 +13170,27 @@ impl App {
         if self.pane.right().is_none() {
             return self.welcome.paste(text);
         }
-        self.pane
+        let mut pending_notices = Vec::new();
+        let pasted = self
+            .pane
             .with_right_mut(|right| match right {
-                Right::Worktree(right) => right.paste(text),
+                Right::Worktree(right) => {
+                    let pasted = right.paste(text);
+                    pending_notices = right.take_notices();
+                    pasted
+                }
                 Right::Home(shown) => {
                     self.homes.shown_mut(shown).paste(text);
                     true
                 }
                 Right::Making(_) => false,
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let notified = !pending_notices.is_empty();
+        for notice in pending_notices {
+            self.sidebar.notify(Level::Warn, notice);
+        }
+        pasted || notified
     }
 
     #[must_use]
@@ -13270,7 +13302,7 @@ impl App {
         let home = self.homes.shown_mut(shown);
         match self.projected.project(&shown.on, shown.project) {
             Some(project) => {
-                let changed = home.named(project.name.as_str(), &project.dir);
+                let changed = home.named(project.name().as_str(), project.dir());
                 Some(Homed::Named { changed })
             }
             None if gone(&self.projected, home) => Some(Homed::Gone {
@@ -13444,7 +13476,7 @@ impl App {
         if let Some(turn) = dropped.turning_ask_turn() {
             self.effects.cancel_ask(turn);
             let project = self.projected.project(dropped.machine(), dropped.project());
-            let name = project.map_or("a project", |project| project.name.as_str());
+            let name = project.map_or("a project", |project| project.name().as_str());
             let most = home::KEPT_MAX;
             self.sidebar.notify(
                 Level::Warn,
@@ -13696,6 +13728,21 @@ impl App {
         self.dictation_mode = config.dictation_mode;
         self.speech_timing = config.speech_timing;
         self.sidebar.set_toast_timing(config.toast_timing);
+        if let Some(why) = setting.warning() {
+            self.sidebar.notify(Level::Warn, why.to_owned());
+        }
+    }
+
+    fn apply_dictation(&mut self, setting: &luned::dictation::Setting) {
+        assert!(
+            self.speech.is_none(),
+            "dictation config is applied before speech starts"
+        );
+        assert!(
+            self.fetching.is_none(),
+            "dictation config is applied before any speech model fetch starts"
+        );
+        self.dictation = setting.config();
         if let Some(why) = setting.warning() {
             self.sidebar.notify(Level::Warn, why.to_owned());
         }
@@ -15225,7 +15272,7 @@ impl App {
         worktree: WorktreeId,
     ) -> Option<GitStatus> {
         let (_, worktree_row) = self.projected.holding(on, worktree)?;
-        let directory = worktree_row.folder.as_str();
+        let directory = worktree_row.folder().as_str();
         let statuses = match on {
             Machine::Local => host.git_statuses.as_slice(),
             Machine::Remote(destination) => {
@@ -15292,9 +15339,10 @@ impl App {
         self.clear_window_moves();
         self.diff_panel = None;
         let (label, folder) = match self.projected.holding(&on, worktree) {
-            Some((_, worktree_row)) => {
-                (worktree_row.name.clone(), Some(worktree_row.folder.clone()))
-            }
+            Some((_, worktree_row)) => (
+                worktree_row.name().clone(),
+                Some(worktree_row.folder().clone()),
+            ),
             None => (
                 Said::new(format!("worktree {}", worktree.get()))
                     .expect("fallback worktree label is non-empty"),
@@ -15549,8 +15597,8 @@ impl App {
             self.close_diff_panel(wall);
             return true;
         };
-        let name = worktree_row.name.clone();
-        let folder = worktree_row.folder.clone();
+        let name = worktree_row.name().clone();
+        let folder = worktree_row.folder().clone();
         let open = self
             .diff_panel
             .as_mut()
@@ -15623,7 +15671,7 @@ impl App {
     fn worktree_dir(&self, on: &Machine, worktree: WorktreeId) -> Option<Dir> {
         self.projected
             .holding(on, worktree)
-            .map(|(_, row)| row.folder.clone())
+            .map(|(_, row)| row.folder().clone())
     }
 
     fn ask_source_control(
@@ -16048,7 +16096,7 @@ impl App {
         let resolved_pr = self
             .projected
             .holding(&current_machine, current_worktree)
-            .and_then(|(_, wt)| self.sidebar.pull_request_for(&current_machine, &wt.folder))
+            .and_then(|(_, wt)| self.sidebar.pull_request_for(&current_machine, wt.folder()))
             .and_then(|pr| lune_protocol::github::GitHubPullPage::from_pull_page(pr).ok());
 
         let remote_unreached = match &current_machine {
@@ -16327,8 +16375,8 @@ impl App {
             let projects = self.projected.projects(&machine).iter();
             let mut worktrees = projects.flat_map(rows::Project::worktrees);
             worktrees.find_map(|worktree| {
-                let board = worktree.views.iter().find(|view| is_board(view))?;
-                Some((machine.clone(), worktree.id, board.id()))
+                let board = worktree.views().iter().find(|view| is_board(view))?;
+                Some((machine.clone(), worktree.id(), board.id()))
             })
         })
     }
@@ -16371,13 +16419,13 @@ impl App {
         let mut projects = self.projected.projects(on).iter();
         let beside = projects.find_map(|project| {
             let held = project.worktrees();
-            held.iter().any(|it| it.id == worktree).then_some(held)
+            held.iter().any(|it| it.id() == worktree).then_some(held)
         })?;
-        let ships = |it: &&rows::Worktree| it.flow.is_some();
-        beside.iter().find(|it| it.id == worktree && ships(it))?;
+        let ships = |it: &&rows::Worktree| it.flow().is_some();
+        beside.iter().find(|it| it.id() == worktree && ships(it))?;
         let stays = beside.iter().filter(|it| !ships(it));
-        let stays = stays.min_by_key(|it| it.views.is_empty())?;
-        Some(stays.id)
+        let stays = stays.min_by_key(|it| it.views().is_empty())?;
+        Some(stays.id())
     }
 
     fn held_worktree(
@@ -16393,8 +16441,8 @@ impl App {
                 .projects(machine)
                 .iter()
                 .flat_map(rows::Project::worktrees)
-                .find(|it| !it.views.is_empty())
-                .map(|it| (machine.clone(), it.id))
+                .find(|it| !it.views().is_empty())
+                .map(|it| (machine.clone(), it.id()))
         };
         worktree
             .map(|worktree| (on.clone(), worktree))
@@ -16534,7 +16582,7 @@ impl App {
         let current_pr = self.viewed().and_then(|right| {
             let machine = right.machine();
             let (_, wt) = self.projected.holding(machine, right.worktree())?;
-            let pr = self.sidebar.pull_request_for(machine, &wt.folder)?;
+            let pr = self.sidebar.pull_request_for(machine, wt.folder())?;
             GitHubPullPage::from_pull_page(pr).ok()
         });
         let picker = PastReviewsPicker::loading(token, current_pr);
@@ -16559,9 +16607,9 @@ impl App {
                 .iter()
                 .flat_map(lune_domain::rows::Project::worktrees)
                 .find_map(|wt| {
-                    let pr = self.sidebar.pull_request_for(&machine, &wt.folder)?;
+                    let pr = self.sidebar.pull_request_for(&machine, wt.folder())?;
                     let page = GitHubPullPage::from_pull_page(pr).ok()?;
-                    (page == saved.pr).then_some((machine.clone(), wt.id))
+                    (page == saved.pr).then_some((machine.clone(), wt.id()))
                 })
         });
         if let Some((on, worktree)) = matching_worktree {
@@ -16598,7 +16646,7 @@ impl App {
             let worktree_pr = self
                 .projected
                 .holding(&on, wt_id)
-                .and_then(|(_, wt)| self.sidebar.pull_request_for(&on, &wt.folder))
+                .and_then(|(_, wt)| self.sidebar.pull_request_for(&on, wt.folder()))
                 .and_then(|page| GitHubPullPage::from_pull_page(page).ok());
             (on, wt_id, worktree_pr)
         }) else {
@@ -16675,10 +16723,10 @@ impl App {
             let wt_id = right.worktree();
             let (_, wt) = self.projected.holding(&on, wt_id)?;
             let page = pr.or_else(|| {
-                let page = self.sidebar.pull_request_for(&on, &wt.folder)?;
+                let page = self.sidebar.pull_request_for(&on, wt.folder())?;
                 GitHubPullPage::from_pull_page(page).ok()
             })?;
-            Some((on, page, wt.folder.clone()))
+            Some((on, page, wt.folder().clone()))
         });
         let Some((on, page, dir)) = target else {
             self.sidebar.notify(
@@ -16697,8 +16745,8 @@ impl App {
             let (_, wt) = self.projected.holding(&on, wt_id)?;
             let page = pr
                 .map(GitHubPullPage::into_pull_page)
-                .or_else(|| self.sidebar.pull_request_for(&on, &wt.folder))?;
-            Some((on, page, wt.folder.clone()))
+                .or_else(|| self.sidebar.pull_request_for(&on, wt.folder()))?;
+            Some((on, page, wt.folder().clone()))
         });
         let Some((on, page, dir)) = target else {
             self.sidebar.notify(
@@ -16773,13 +16821,13 @@ impl App {
         let on = source.machine();
         let matching_pr_repo = self.projected.projects(&on).iter().find_map(|project| {
             project.worktrees().iter().find_map(|wt| {
-                let wt_pr = self.sidebar.pull_request_for(&on, &wt.folder)?;
+                let wt_pr = self.sidebar.pull_request_for(&on, wt.folder())?;
                 let gh_pr = GitHubPullPage::from_pull_page(wt_pr).ok()?;
                 (gh_pr == *pr).then(|| issue::Repository {
                     on: on.clone(),
-                    dir: wt.folder.clone(),
-                    home: project.dir.as_str().to_owned(),
-                    name: project.name.to_string(),
+                    dir: wt.folder().clone(),
+                    home: project.dir().as_str().to_owned(),
+                    name: project.name().to_string(),
                 })
             })
         });
@@ -16793,9 +16841,9 @@ impl App {
             let (project, wt) = self.projected.holding(&on, right.worktree())?;
             Some(issue::Repository {
                 on: on.clone(),
-                dir: wt.folder.clone(),
-                home: project.dir.as_str().to_owned(),
-                name: project.name.to_string(),
+                dir: wt.folder().clone(),
+                home: project.dir().as_str().to_owned(),
+                name: project.name().to_string(),
             })
         });
         if let Some(repo) = viewed_on_machine {
@@ -16804,9 +16852,9 @@ impl App {
         let any_on_machine = self.projected.projects(&on).iter().find_map(|project| {
             project.worktrees().first().map(|wt| issue::Repository {
                 on: on.clone(),
-                dir: wt.folder.clone(),
-                home: project.dir.as_str().to_owned(),
-                name: project.name.to_string(),
+                dir: wt.folder().clone(),
+                home: project.dir().as_str().to_owned(),
+                name: project.name().to_string(),
             })
         });
         if let Some(repo) = any_on_machine {
@@ -16840,7 +16888,7 @@ impl App {
             self.viewed().and_then(|right| {
                 let on = right.machine();
                 let (_, wt) = self.projected.holding(on, right.worktree())?;
-                let page = self.sidebar.pull_request_for(on, &wt.folder)?;
+                let page = self.sidebar.pull_request_for(on, wt.folder())?;
                 GitHubPullPage::from_pull_page(page).ok()
             })
         });
@@ -16979,7 +17027,7 @@ impl App {
             );
             return;
         };
-        let dir = worktree.folder.clone();
+        let dir = worktree.folder().clone();
         let number = self.next_ask();
         let initial = send_now.then_some(EXPLAIN_PROMPT);
         let mut ask = Ask::reviewed(number, &on, &dir, excerpt, initial);
@@ -17526,17 +17574,19 @@ impl App {
             "no waiting floating menu remains open once dictation starts"
         );
         let number = self.next_dictation();
+        let model = self.dictation.model();
         let dictation = match voiced::VOICE {
             Err(voiced::NoVoice) => Dictation::wrong(number, voiced::NoVoice::TEXT),
-            Ok(voiced) if speech::fetched() => {
+            Ok(voiced) if speech::fetched(model) => {
                 let skills = self.nameable(number, &under);
                 if let Skills::Failed(why) = &skills {
                     self.sidebar.notify(Level::Error, why.clone());
                 }
                 let echo = &self.echo;
+                let config = self.dictation;
                 let speech = self
                     .speech
-                    .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
+                    .get_or_insert_with(|| Speech::start(voiced, config, echo.clone()));
                 let listening = speech.listen(
                     number,
                     voiced::Ends::Asked,
@@ -17548,9 +17598,9 @@ impl App {
             Ok(voiced) => {
                 if let Some(fetch) = &mut self.fetching {
                     fetch.wanted_for = FetchFor::Dictation;
-                    Dictation::fetching(number, fetch.got)
+                    Dictation::fetching(number, fetch.got, model)
                 } else {
-                    Dictation::confirm(voiced, number)
+                    Dictation::confirm(voiced, number, model)
                 }
             }
         };
@@ -17570,7 +17620,8 @@ impl App {
             self.fetching.is_none(),
             "a box asks to download only while no fetch goes on"
         );
-        let next = match speech::fetch(voiced, number, &self.events) {
+        let model = self.dictation.model();
+        let next = match speech::fetch(model, voiced, number, &self.events) {
             Ok(asking) => {
                 self.fetching = Some(Fetch {
                     number,
@@ -17578,7 +17629,7 @@ impl App {
                     got: 0,
                     wanted_for,
                 });
-                Dictation::fetching(number, 0)
+                Dictation::fetching(number, 0, model)
             }
             Err(busy) => {
                 if wanted_for == FetchFor::HandsFree {
@@ -18329,12 +18380,13 @@ impl App {
         let Reader::This(voiced) = self.desktop.reader() else {
             return None;
         };
-        if !speech::fetched() {
+        let model = self.dictation.model();
+        if !speech::fetched(model) {
             if self.fetching.is_none() {
                 if self.over.is_none() {
                     let number = self.next_dictation();
                     let over = Some(Over::Dictation(
-                        Dictation::confirm(voiced, number),
+                        Dictation::confirm(voiced, number, model),
                         Where::HandsFree,
                     ));
                     self.give(self.pane.side(), over, now);
@@ -18351,9 +18403,10 @@ impl App {
         }
         let number = self.next_dictation();
         let echo = &self.echo;
+        let config = self.dictation;
         let speech = self
             .speech
-            .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
+            .get_or_insert_with(|| Speech::start(voiced, config, echo.clone()));
         let ends = if mic == Mic::Over {
             voiced::Ends::Over
         } else {
@@ -18385,11 +18438,11 @@ impl App {
         let projects = self.projected.projects(&Machine::Local);
         *viewed.machine() == Machine::Local
             && projects.iter().any(|project| {
-                project.dir == *at
+                project.dir() == at
                     && project
                         .worktrees()
                         .iter()
-                        .any(|worktree| worktree.id == viewed.worktree())
+                        .any(|worktree| worktree.id() == viewed.worktree())
             })
     }
 
@@ -18684,9 +18737,12 @@ impl App {
                 .is_some_and(|right| right.machine() == machine && right.worktree() == worktree)
         };
         match place {
-            Place::Session(_) => self.go_home(machine, project.id, now),
+            Place::Session(_) => self.go_home(machine, project.id(), now),
             Place::Worktree(place) => {
-                let held = project.worktrees().iter().any(|it| it.id == place.worktree);
+                let held = project
+                    .worktrees()
+                    .iter()
+                    .any(|it| it.id() == place.worktree);
                 if !held {
                     return Err(format!("{session} holds no such worktree"));
                 }
@@ -18704,7 +18760,7 @@ impl App {
                 let held = project
                     .worktrees()
                     .iter()
-                    .any(|it| it.id == place.worktree.worktree);
+                    .any(|it| it.id() == place.worktree.worktree);
                 if !held {
                     return Err(format!("{session} holds no such worktree"));
                 }
@@ -18714,7 +18770,7 @@ impl App {
                 let held = project
                     .worktrees()
                     .iter()
-                    .find(|it| it.id == place.worktree.worktree)
+                    .find(|it| it.id() == place.worktree.worktree)
                     .is_some_and(|it| {
                         matches!(
                             it.view(place.view),
@@ -18797,9 +18853,9 @@ impl App {
         let held = |machine: &Machine| {
             let projects = self.projected.projects(machine).iter();
             let worktrees = projects.flat_map(rows::Project::worktrees);
-            let open = worktrees.filter(|it| !it.views.is_empty());
-            let others = open.filter(|it| machine != on || Some(it.id) != left);
-            projects::last_used(others.map(|it| (it.id, it.used)))
+            let open = worktrees.filter(|it| !it.views().is_empty());
+            let others = open.filter(|it| machine != on || Some(it.id()) != left);
+            projects::last_used(others.map(|it| (it.id(), it.used())))
         };
         let other = held(on).map(|id| (on.clone(), id));
         let other = other.or_else(|| held(&Machine::Local).map(|id| (Machine::Local, id)));
@@ -18872,7 +18928,7 @@ impl App {
         self.sidebar.sit(
             Seat {
                 on,
-                project: project.id,
+                project: project.id(),
                 at,
             },
             now,
@@ -20722,6 +20778,7 @@ mod tests {
             accessibility: luned::accessibility::Setting::Read(
                 luned::accessibility::AccessibilityConfig::default(),
             ),
+            dictation: luned::dictation::Setting::Read(luned::dictation::DictationConfig::default()),
             keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
             notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,
@@ -24936,7 +24993,11 @@ mod tests {
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::fetching(NonZeroU64::MIN, 0),
+                Dictation::fetching(
+                    NonZeroU64::MIN,
+                    0,
+                    luned::dictation::DictationModel::Parakeet,
+                ),
                 Where::Session(None),
             )),
             now.system,
@@ -28253,7 +28314,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             .holding(&on, worktree)
             .unwrap()
             .1
-            .folder
+            .folder()
             .clone();
         let _ = app.take_effects();
 
@@ -33060,7 +33121,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::fetching(NonZeroU64::MIN, 0),
+                Dictation::fetching(
+                    NonZeroU64::MIN,
+                    0,
+                    luned::dictation::DictationModel::Parakeet,
+                ),
                 Where::Session(None),
             )),
             now.system,
@@ -33072,7 +33137,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::fetching(NonZeroU64::MIN, 0),
+                Dictation::fetching(
+                    NonZeroU64::MIN,
+                    0,
+                    luned::dictation::DictationModel::Parakeet,
+                ),
                 Where::Session(None),
             )),
             now.system,
@@ -33104,7 +33173,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::fetching(NonZeroU64::MIN, 0),
+                Dictation::fetching(
+                    NonZeroU64::MIN,
+                    0,
+                    luned::dictation::DictationModel::Parakeet,
+                ),
                 Where::HandsFree,
             )),
             now.system,
@@ -33159,7 +33232,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.fetching = Some(parked_fetch(&app.events, FetchFor::HandsFree));
             app.give(
                 SplitSide::Session(ViewMode::Insert),
-                Some(Over::Dictation(Dictation::fetching(PARKED, 0), under)),
+                Some(Over::Dictation(
+                    Dictation::fetching(PARKED, 0, luned::dictation::DictationModel::Parakeet),
+                    under,
+                )),
                 now.system,
             );
             app.handle_at(fetch_ended(Ok(())), now);
@@ -33178,7 +33254,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::fetching(PARKED, 0),
+                Dictation::fetching(PARKED, 0, luned::dictation::DictationModel::Parakeet),
                 Where::Session(None),
             )),
             now.system,
@@ -33203,7 +33279,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(
             SplitSide::Session(ViewMode::Insert),
             Some(Over::Dictation(
-                Dictation::confirm(voiced::VOICE.expect("the voice is built"), NonZeroU64::MIN),
+                Dictation::confirm(
+                    voiced::VOICE.expect("the voice is built"),
+                    NonZeroU64::MIN,
+                    luned::dictation::DictationModel::Parakeet,
+                ),
                 Where::HandsFree,
             )),
             now.system,
@@ -33217,7 +33297,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     #[cfg(feature = "voice")]
     #[test]
     fn dictate_opens_confirm_without_starting_fetch_when_model_is_absent() {
-        if speech::fetched() {
+        if speech::fetched(luned::dictation::DictationModel::Parakeet) {
             return;
         }
         let (mut app, _inbox, _state) = test_app(80, 20);
@@ -33248,7 +33328,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
     #[cfg(feature = "voice")]
     #[test]
     fn open_ear_prompts_for_confirmation_or_notifies_when_overlay_blocks() {
-        if speech::fetched() {
+        if speech::fetched(luned::dictation::DictationModel::Parakeet) {
             return;
         }
         let (mut app, _inbox, state) = test_app(120, 30);
@@ -33306,7 +33386,13 @@ diff --git a/src/two.rs b/src/two.rs\n\
             return;
         };
         let (events, heard) = events();
-        let _asking = speech::fetch(voiced, PARKED, &events).unwrap();
+        let _asking = speech::fetch(
+            luned::dictation::DictationModel::Parakeet,
+            voiced,
+            PARKED,
+            &events,
+        )
+        .unwrap();
         let Event::Fetched { number, fetched } = heard.wait("speech fetch pre-check") else {
             panic!("expected Fetched event");
         };
@@ -40492,6 +40578,36 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
+    fn dictation_setting_applies_model_and_warns_on_invalid_config() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        assert_eq!(app.dictation, luned::dictation::DictationConfig::Parakeet);
+
+        let valid = luned::dictation::parse_config_toml(
+            "[dictation]\nmodel = \"tinyasr\"\nlanguage = \"pt\"\n",
+        );
+        app.apply_dictation(&valid);
+        assert_eq!(
+            app.dictation,
+            luned::dictation::DictationConfig::TinyAsr {
+                language: luned::dictation::DictationLanguage::Pt,
+            }
+        );
+        assert!(app.sidebar.notices().newest().is_none());
+
+        let invalid = luned::dictation::parse_config_toml(
+            "[dictation]\nmodel = \"parakeet\"\nlanguage = \"pt\"\n",
+        );
+        app.apply_dictation(&invalid);
+        assert_eq!(app.dictation, luned::dictation::DictationConfig::Parakeet);
+        let notice = app
+            .sidebar
+            .notices()
+            .newest()
+            .expect("invalid config warns");
+        assert!(notice.contains("parakeet"), "{notice}");
+    }
+
+    #[test]
     fn runtime_toggles_control_reduced_motion_and_toast_pausing() {
         let (mut terminal, written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
@@ -42396,6 +42512,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             accessibility: luned::accessibility::Setting::Read(
                 luned::accessibility::AccessibilityConfig::default(),
             ),
+            dictation: luned::dictation::Setting::Read(luned::dictation::DictationConfig::default()),
             keys: luned::keys::parse_config_toml("[keys]\nsingle_key_shortcuts = \"bogus\"\n"),
             notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,
@@ -42456,6 +42573,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             accessibility: luned::accessibility::Setting::Read(
                 luned::accessibility::AccessibilityConfig::default(),
             ),
+            dictation: luned::dictation::Setting::Read(luned::dictation::DictationConfig::default()),
             keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
             notifications: luned::notifications::LoadedNotificationsConfig::default(),
             releases: false,

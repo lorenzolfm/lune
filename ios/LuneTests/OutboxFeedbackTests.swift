@@ -281,3 +281,44 @@ struct OutboxFeedbackTests {
         }
     }
 }
+
+extension OutboxFeedbackTests {
+    @Test func failedToTypingTransitionsEmitNoAnnouncementOrSensoryFeedback() async throws {
+        var delivered: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { delivered.append($0) })
+        let stage = OutboxFeedbackStage()
+        let expectedFailure = try #require(
+            Outgoing.failed(words: "hello", why: reason(OutboxSendFailureError())).spoken)
+
+        try await withProbe(stage: stage, bus: bus) {
+            try await waitUntil { stage.composerMounted }
+
+            let first = try await runGatedSend(on: stage.outbox, words: "hello", succeeds: false)
+            #expect(first == .failed)
+            try await waitUntil { delivered == [Spoken("Sending", .low), expectedFailure] }
+
+            stage.outbox.dismissFailure()
+            #expect(OutboxFeedback(outgoing: stage.outbox.outgoing, isActive: true) == .none)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(delivered == [Spoken("Sending", .low), expectedFailure])
+
+            let second = try await runGatedSend(on: stage.outbox, words: "hello", succeeds: false)
+            #expect(second == .failed)
+            try await waitUntil { delivered.count == 4 }
+
+            stage.outbox.typed = ""
+            #expect(OutboxFeedback(outgoing: stage.outbox.outgoing, isActive: true) == .none)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(delivered.count == 4)
+
+            let third = try await runGatedSend(on: stage.outbox, words: "hello", succeeds: false)
+            #expect(third == .failed)
+            try await waitUntil { delivered.count == 6 }
+
+            #expect(stage.outbox.replaceDraft("fresh"))
+            #expect(OutboxFeedback(outgoing: stage.outbox.outgoing, isActive: true) == .none)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(delivered.count == 6)
+        }
+    }
+}

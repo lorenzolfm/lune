@@ -4,7 +4,9 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use lune_diff::{ExcerptBody, SelectionExcerpt};
 use lune_domain::projects::Dir;
 use luned::Destination;
@@ -26,7 +28,7 @@ use crate::cursor::{Caret, Field};
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
-use crate::menu::{self, Context, Focus, Hint, ProjectTarget};
+use crate::menu::{self, Context, DiscardGuard, DiscardOutcome, Focus, Hint, ProjectTarget};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, SpinnerFrame};
@@ -1049,7 +1051,7 @@ pub struct Ask {
     talk: Talk,
     typed: Typed,
     readable: Readable,
-    confirm_discard: bool,
+    discard: DiscardGuard,
     scroll: usize,
     layout: Option<Box<LayoutCache>>,
     drawn: DrawnAsk,
@@ -1079,7 +1081,7 @@ impl Ask {
             talk: Talk::default(),
             typed: Typed::default(),
             readable: Readable::Nothing,
-            confirm_discard: false,
+            discard: DiscardGuard::new(),
             scroll: 0,
             layout: None,
             drawn: DrawnAsk::Unshown,
@@ -1112,7 +1114,7 @@ impl Ask {
             talk: Talk::default(),
             typed: Typed::default(),
             readable: Readable::Nothing,
-            confirm_discard: false,
+            discard: DiscardGuard::new(),
             scroll: 0,
             layout: None,
             drawn: DrawnAsk::Unshown,
@@ -1178,7 +1180,7 @@ impl Ask {
             talk: Talk::default(),
             typed: Typed::new(initial),
             readable: Readable::Nothing,
-            confirm_discard: false,
+            discard: DiscardGuard::new(),
             scroll: 0,
             layout: None,
             drawn: DrawnAsk::Unshown,
@@ -1232,11 +1234,11 @@ impl Ask {
     }
 
     pub fn clear_confirm_discard(&mut self) -> bool {
-        std::mem::take(&mut self.confirm_discard)
+        self.discard.disarm()
     }
 
     pub fn read_aloud(&mut self) -> ReadAloud {
-        self.confirm_discard = false;
+        self.discard.disarm();
         if let Some(turn) = &mut self.turn {
             if turn.read_once_written {
                 return ReadAloud::AskedBefore;
@@ -1418,26 +1420,27 @@ impl Ask {
     pub fn key(&mut self, key: &PressedKey) -> Keyed {
         let bare = key.modifiers().is_empty();
         let control = key.modifiers() == KeyModifiers::CONTROL;
+        let kind = key.event().kind;
+        assert_ne!(
+            kind,
+            KeyEventKind::Release,
+            "PressedKey never carries key release events"
+        );
         if key.is_press() && key.code() == KeyCode::Char('c') && control {
             self.clear_selection();
-            self.confirm_discard = false;
+            self.discard.disarm();
             return Keyed::Dismiss;
         }
         if key.code() == KeyCode::Esc && bare {
-            if !key.is_press() {
-                return Keyed::Nothing;
+            if key.is_press() {
+                self.clear_selection();
             }
-            self.clear_selection();
-            if self.typed.as_str().is_empty() || self.confirm_discard {
-                self.confirm_discard = false;
-                return Keyed::Dismiss;
-            }
-            self.confirm_discard = true;
-            return Keyed::Nothing;
+            return match self.discard.on_esc(kind, !self.typed.as_str().is_empty()) {
+                DiscardOutcome::Close => Keyed::Dismiss,
+                DiscardOutcome::Ignore | DiscardOutcome::Armed => Keyed::Nothing,
+            };
         }
-        if key.is_press() {
-            self.confirm_discard = false;
-        }
+        self.discard.on_non_esc(kind);
         if bare {
             match key.code() {
                 KeyCode::Up => {
@@ -1475,12 +1478,10 @@ impl Ask {
             && key.code() == KeyCode::Char('c')
             && key.modifiers() == KeyModifiers::CONTROL
         {
-            self.confirm_discard = false;
+            self.discard.disarm();
             return DockedKeyed::Interrupt;
         }
-        if key.is_press() {
-            self.confirm_discard = false;
-        }
+        self.discard.on_non_esc(key.event().kind);
         let bare = key.modifiers().is_empty();
         let shift = key.modifiers() == KeyModifiers::SHIFT;
         match key.code() {
@@ -1512,7 +1513,7 @@ impl Ask {
 
     pub fn paste(&mut self, text: &str) {
         self.clear_selection();
-        self.confirm_discard = false;
+        self.discard.disarm();
         if !self.turning() {
             self.reset_scroll();
             self.typed.edit(|field| field.insert_str(&plain(text)));
@@ -1521,7 +1522,7 @@ impl Ask {
 
     pub fn dictated(&mut self, text: &str) {
         self.clear_selection();
-        self.confirm_discard = false;
+        self.discard.disarm();
         if self.turning() {
             return;
         }
@@ -1538,6 +1539,7 @@ impl Ask {
         if self.turning() {
             return None;
         }
+        self.discard.disarm();
         let words = self.typed.take().trim().to_owned();
         if words.is_empty() {
             return None;
@@ -1920,8 +1922,8 @@ impl Ask {
         let mut footer = vec![Line::default()];
         let mut keys = if self.turning() {
             vec![(Hint::Esc, "Close")]
-        } else if self.confirm_discard {
-            vec![(Hint::Esc, "Press again to discard")]
+        } else if self.discard.is_armed() {
+            vec![DiscardGuard::hint()]
         } else if let Some(why) = &unsupported {
             footer.extend(menu::says_lines(menu::Says::Wrong(why), inner));
             vec![(Hint::Tab, "Switch"), (Hint::Esc, "Close")]
@@ -1953,7 +1955,7 @@ impl Ask {
         );
         let has_reply = self.has_reply();
         let offers_read_aloud = self.offers_read_aloud();
-        let confirm_discard = self.confirm_discard;
+        let discard_armed = self.discard.is_armed();
         let layout = self.layout.get_or_insert_default();
         let body = layout.prepare_body(
             &self.talk,
@@ -1965,13 +1967,13 @@ impl Ask {
             wall,
         );
         let kept_spinner = body.kept_spinner && inner > 0;
-        if body.scrollable() && !confirm_discard {
+        if body.scrollable() && !discard_armed {
             keys.insert(keys.len() - 1, (Hint::Moves, "Scroll"));
         }
-        if has_reply && !confirm_discard {
+        if has_reply && !discard_armed {
             keys.insert(keys.len() - 1, (Hint::Alt('y'), "Copy"));
         }
-        if reads && offers_read_aloud && !confirm_discard {
+        if reads && offers_read_aloud && !discard_armed {
             keys.insert(keys.len() - 1, (Hint::Alt(READ_KEY), "Read aloud"));
         }
         let (keys_line, spots) = menu::keyed(inner, &keys);

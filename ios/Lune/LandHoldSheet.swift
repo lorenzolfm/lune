@@ -8,6 +8,47 @@ enum LandHoldKind: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum LandAfterResolution: Equatable {
+    case empty
+    case valid(LandAfterTarget)
+    case invalid(String)
+
+    var target: LandAfterTarget? {
+        if case .valid(let target) = self { target } else { nil }
+    }
+
+    var error: String? {
+        if case .invalid(let message) = self { message } else { nil }
+    }
+}
+
+enum LandHoldSheetReach: Equatable {
+    case reached
+    case away(AwayMachine)
+    case missing(String)
+
+    init(machine: String, reach: MachineReach?) {
+        precondition(!machine.isEmpty, "machine name must not be empty")
+        if let reach {
+            precondition(reach.name == machine, "machine reach must match target seat")
+            if let away = reach.away {
+                self = .away(away)
+            } else {
+                assert(reach.isReached, "a non-away machine reach must be reached")
+                self = .reached
+            }
+        } else {
+            let reason = MachineReachability.blockedReason(machine: machine, reached: nil)
+            assert(reason != nil, "missing machine must produce a blocked reason")
+            self = .missing(reason ?? "The phone no longer shows \(machine).")
+        }
+    }
+
+    var isReached: Bool {
+        if case .reached = self { true } else { false }
+    }
+}
+
 enum LandAfterChoice: Equatable {
     case typed(String)
     case flow(worktree: UInt64)
@@ -22,12 +63,36 @@ enum LandAfterChoice: Equatable {
         }
     }
 
-    func target(among flows: [FlowEntry]) -> LandAfterTarget? {
+    func resolved(among flows: [FlowEntry]) -> LandAfterResolution {
         switch self {
-        case .typed(let text): landAfterTyped(typed: text)
+        case .typed(let text):
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .empty
+            }
+            if let target = landAfterTyped(typed: text) {
+                return .valid(target)
+            }
+            return .invalid("Enter a pull request like #42 or a GitHub pull request URL.")
         case .flow(let worktree):
-            flows.contains { $0.worktree == worktree } ? .worktree(id: worktree) : nil
+            if flows.contains(where: { $0.worktree == worktree }) {
+                return .valid(.worktree(id: worktree))
+            }
+            return .empty
         }
+    }
+
+    func target(among flows: [FlowEntry]) -> LandAfterTarget? {
+        resolved(among: flows).target
+    }
+
+    var validationError: String? {
+        resolved(among: []).error
+    }
+
+    static func footerText(hasActiveFlows: Bool) -> String {
+        hasActiveFlows
+            ? "Enter #N or a GitHub pull request URL, or pick an active flow below."
+            : "Enter #N or a GitHub pull request URL."
     }
 }
 
@@ -110,20 +175,46 @@ struct LandHoldSheet<Options: View>: View {
         _kind = State(initialValue: initialKind)
     }
 
+    private var targetReach: MachineReach? {
+        luned.machineReaches.first { $0.name == seat.machine }
+    }
+
+    private var sheetReach: LandHoldSheetReach {
+        let reach = LandHoldSheetReach(machine: seat.machine, reach: targetReach)
+        assert(
+            reach.isReached == luned.isMachineReached(seat.machine),
+            "sheet reachability must match indexed machine reachability")
+        return reach
+    }
+
     private var activeFlows: [FlowEntry] {
         (luned.model?.flows ?? []).landingBefore(seat)
     }
 
-    private var hold: LandHold? {
+    private func hold(for afterResolution: LandAfterResolution) -> LandHold? {
         switch kind {
         case .manual: .manual(reason: reason)
-        case .landAfter: after.target(among: activeFlows).map { .landAfter(target: $0) }
+        case .landAfter: afterResolution.target.map { .landAfter(target: $0) }
         }
     }
 
     var body: some View {
+        let reach = sheetReach
+        let flows = activeFlows
+        let afterResolution = after.resolved(among: flows)
+        let submission = reach.isReached ? hold(for: afterResolution) : nil
         NavigationStack {
             MoonList {
+                switch reach {
+                case .reached:
+                    EmptyView()
+                case .away(let away):
+                    OfflineMachinesSection(away: [away])
+                case .missing(let blocked):
+                    Section {
+                        ErrorNotice(blocked)
+                    }
+                }
                 Section {
                     Picker("Hold type", selection: $kind) {
                         ForEach(LandHoldKind.allCases) { option in
@@ -140,7 +231,7 @@ struct LandHoldSheet<Options: View>: View {
 
                 switch kind {
                 case .manual: manualSection
-                case .landAfter: landAfterSections
+                case .landAfter: landAfterSections(flows: flows, error: afterResolution.error)
                 }
             }
             .scrollDismissesKeyboard(.immediately)
@@ -151,11 +242,14 @@ struct LandHoldSheet<Options: View>: View {
                     Button("Cancel", action: onCancel)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    let hold = hold
                     Button(submitLabel) {
-                        if let hold { onSubmit(hold) }
+                        let liveResolution = after.resolved(among: activeFlows)
+                        guard let liveHold = hold(for: liveResolution),
+                            luned.isMachineReached(seat.machine)
+                        else { return }
+                        onSubmit(liveHold)
                     }
-                    .disabled(hold == nil)
+                    .disabled(submission == nil)
                 }
             }
         }
@@ -168,7 +262,7 @@ struct LandHoldSheet<Options: View>: View {
     }
 
     @ViewBuilder
-    private var landAfterSections: some View {
+    private func landAfterSections(flows: [FlowEntry], error: String?) -> some View {
         Section {
             PromptedTextField("Pull request", text: $after.typedText, prompt: "PR #N or URL")
                 .textInputAutocapitalization(.never)
@@ -176,10 +270,17 @@ struct LandHoldSheet<Options: View>: View {
         } header: {
             Text("Pull request")
         } footer: {
-            Text("Enter #N or a GitHub pull request URL, or pick an active flow below.")
+            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                if let error {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(Palette.red)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Error: \(error)")
+                }
+                Text(LandAfterChoice.footerText(hasActiveFlows: !flows.isEmpty))
+            }
         }
 
-        let flows = activeFlows
         if !flows.isEmpty {
             Section("Active flows") {
                 LandAfterFlowOptions(flows: flows, after: $after)

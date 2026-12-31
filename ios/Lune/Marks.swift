@@ -28,6 +28,7 @@ struct StatusPill: View {
 
     let text: String
     let hue: MoonlightHue
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(_ text: String, hue: MoonlightHue) {
         precondition(!text.isEmpty, "status pill text must not be empty")
@@ -38,6 +39,10 @@ struct StatusPill: View {
     var body: some View {
         let tint = Palette.hue(hue)
         let foreground = hue == .mute ? Palette.text : tint
+        let shape =
+            dynamicTypeSize.isAccessibilitySize
+            ? AnyShape(RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius))
+            : AnyShape(Capsule())
         Text(text)
             .font(Palette.Typography.badge)
             .monospacedDigit()
@@ -45,7 +50,8 @@ struct StatusPill: View {
             .padding(.horizontal, Palette.Spacing.chipHorizontal)
             .padding(.vertical, Palette.Spacing.chipVertical)
             .foregroundStyle(foreground)
-            .background(tint.opacity(0.16), in: Capsule())
+            .background(tint.opacity(0.16), in: shape)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -54,26 +60,30 @@ struct FlowBadge: View {
     @ScaledMetric(relativeTo: .caption) private var iconSize: CGFloat = 14
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.detailStack) {
-            if let harness = flow.harness {
-                Image("harness-\(harness.program)")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: iconSize, height: iconSize)
-                    .foregroundStyle(Palette.text)
-                    .accessibilityLabel(harness.title)
-            }
-            if let next = flow.harnessNext {
-                Text("→")
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
-                    .accessibilityLabel("switching to")
-                Image("harness-\(next.program)")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: iconSize, height: iconSize)
-                    .foregroundStyle(Palette.text)
-                    .accessibilityLabel(next.title)
+        AdaptiveStack(alignment: .center, spacing: Palette.Spacing.detailStack) {
+            if flow.harness != nil || flow.harnessNext != nil {
+                HStack(alignment: .center, spacing: Palette.Spacing.detailStack) {
+                    if let harness = flow.harness {
+                        Image("harness-\(harness.program)")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: iconSize, height: iconSize)
+                            .foregroundStyle(Palette.text)
+                            .accessibilityLabel(harness.title)
+                    }
+                    if let next = flow.harnessNext {
+                        Text("→")
+                            .font(.caption)
+                            .foregroundStyle(Palette.mute)
+                            .accessibilityLabel("switching to")
+                        Image("harness-\(next.program)")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: iconSize, height: iconSize)
+                            .foregroundStyle(Palette.text)
+                            .accessibilityLabel(next.title)
+                    }
+                }
             }
             StatusPill(flow.badge, hue: flowHue(state: flow.state))
         }

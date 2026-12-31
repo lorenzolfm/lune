@@ -350,9 +350,11 @@ async fn commands_dir(daemon: &Shared, scope: &TargetScope<'_>) -> Result<Option
         }
         (None, Some(to)) => {
             let snapshot = term_cli::snapshot_for(daemon, scope.on).await?;
-            let resolved = term_cli::resolve_terminal(&snapshot.projects, to)?;
-            Ok(worktree_by_id(&snapshot.projects, resolved.worktree)
-                .map(|worktree| worktree.folder.as_str().to_owned()))
+            let resolved = term_cli::resolve_terminal(snapshot.projects.projects(), to)?;
+            Ok(
+                worktree_by_id(snapshot.projects.projects(), resolved.worktree)
+                    .map(|worktree| worktree.folder().as_str().to_owned()),
+            )
         }
         (None, None) if scope.on.is_some() => Ok(None),
         (None, None) => {
@@ -366,7 +368,7 @@ fn worktree_by_id(projects: &[Project], id: WorktreeId) -> Option<&Worktree> {
     projects
         .iter()
         .flat_map(Project::worktrees)
-        .find(|worktree| worktree.id == id)
+        .find(|worktree| worktree.id() == id)
 }
 
 #[must_use]
@@ -522,7 +524,7 @@ fn plan_open_in(
         place,
         QuickCommandPlace::SplitRight | QuickCommandPlace::SplitDown
     ) && beside.is_none()
-        && worktree_by_id(projects, worktree).is_some_and(|it| it.views.is_empty())
+        && worktree_by_id(projects, worktree).is_some_and(|it| it.views().is_empty())
     {
         return Err("the worktree has no view to split".to_owned());
     }
@@ -690,9 +692,7 @@ fn format_list_rows(commands: &[QuickCommand]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use clap::Parser as _;
-    use lune_domain::projects::{Dir, Name, ProjectId, ProjectName, Seen, ViewId};
-    use lune_domain::rows::{Found, Holds, Terminal, Told, View, Worktree};
-    use lune_protocol::said::Said;
+    use lune_domain::projects::{Dir, Name};
     use luned::api;
     use luned::quick_commands::{
         CheckoutFile, ConfigDigest, PromptCommand, PromptText, QuickCommandId, QuickCommandSource,
@@ -769,26 +769,28 @@ mod tests {
         project_id: u64,
         worktree_id: u64,
         dir: &str,
-        views: Vec<View>,
+        terminals: Vec<api::Terminal>,
     ) -> Project {
-        let dir = Dir::parse(dir).unwrap();
-        let worktree = Worktree {
-            id: WorktreeId::of(worktree_id).unwrap(),
-            name: Said::new("main".to_owned()).unwrap(),
-            folder: dir.clone(),
-            tab: 0,
-            views,
-            used: None,
-            seen: Seen::Missing,
-            arranged: None,
-            flow: None,
+        let project = api::Project {
+            id: project_id,
+            name: "demo".to_owned(),
+            dir: dir.to_owned(),
+            holds: Some(api::project::Holds::Folder(api::Worktree {
+                id: worktree_id,
+                name: "main".to_owned(),
+                folder: dir.to_owned(),
+                terminals,
+                seen: Some(api::worktree::Seen::Missing(())),
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
         };
-        Project {
-            id: ProjectId::of(project_id).unwrap(),
-            name: ProjectName::parse("demo").unwrap(),
-            dir,
-            holds: Holds::Folder(worktree),
-        }
+        lune_domain::rows::listed(&[project])
+            .unwrap()
+            .projects()
+            .first()
+            .unwrap()
+            .clone()
     }
 
     fn project_with_terminal(
@@ -797,22 +799,21 @@ mod tests {
         dir: &str,
         key: TerminalKey,
     ) -> Project {
-        let parsed = Dir::parse(dir).unwrap();
-        let view = View::Terminal(Box::new(Terminal {
-            ship_log: false,
-            id: ViewId::of(20).unwrap(),
-            name: None,
-            cwd: parsed,
-            found: Found::Running {
-                key,
-                command: Some(Said::new("fish".to_owned()).unwrap()),
+        let terminal = api::Terminal {
+            id: 20,
+            folder: dir.to_owned(),
+            state: Some(api::terminal::State::Running(api::terminal::Running {
+                key: Some(api::TerminalKey {
+                    id: key.id.get(),
+                    made_at: Some(key.made.into()),
+                }),
+                command: Some("fish".to_owned()),
                 titled: None,
-                told: Told::Unhooked,
-            },
-            orchestrator: None,
-            ask: None,
-        }));
-        project_with_views(project_id, worktree_id, dir, vec![view])
+                shell: None,
+            })),
+            ..api::Terminal::default()
+        };
+        project_with_views(project_id, worktree_id, dir, vec![terminal])
     }
 
     #[test]

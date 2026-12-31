@@ -8,6 +8,7 @@
   cross,
   clippyRun,
   daemonPackages,
+  releaseClippyPackages,
   devPackages,
   nextest,
   testTools,
@@ -38,6 +39,7 @@ let
       cross
       clippyRun
       daemonPackages
+      releaseClippyPackages
       devPackages
       nextest
       testKit

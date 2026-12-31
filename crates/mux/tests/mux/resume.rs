@@ -507,6 +507,7 @@ fn shell_hosted_resume_runs_hostile_argv_verbatim_bypasses_builtins_and_returns_
                         event: Some(api::typed::Event::Paste(api::Paste {
                             text: format!("echo {marker} > '{}'", ping.display()),
                         })),
+                        seq: None,
                     }))
                     .await;
                 viewer.press_enter(key).await;

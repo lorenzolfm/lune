@@ -451,6 +451,13 @@ pub async fn serve(
     )?;
     publish_needs(&core);
     let _sweeping = AbortOnDrop::new(tokio::spawn(sweep_keeps(claim.folder().to_owned())));
+    let _cleanup = projects_kept.then(|| {
+        AbortOnDrop::new(tokio::spawn(sweep_cleanup(
+            core.clone(),
+            flows.clone(),
+            prunes::config::config_path(),
+        )))
+    });
     log::say(&format!("listening on {}", claim.socket().display()));
     if let Some(why) = unkept {
         log::say(&format!("what goes wrong is kept in no log: {why}"));
@@ -619,6 +626,282 @@ async fn sweep_keeps(folder: PathBuf) -> Infallible {
             log::say(&format!("sweeping kept files failed: {error}"));
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CleanupCycleSummary {
+    pruned: usize,
+    stripped_entries: usize,
+    reclaimed_bytes: u64,
+    skipped: usize,
+    rate_limited: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CleanupPollOutcome {
+    next_poll: Duration,
+    summary: Option<CleanupCycleSummary>,
+}
+
+async fn sweep_cleanup(
+    core: SyncSender<Command>,
+    flows: SyncSender<flows::Command>,
+    config_path: Option<PathBuf>,
+) -> Infallible {
+    let mut cache = prunes::config::CleanupConfigCache::new(config_path);
+    let mut last_run: Option<tokio::time::Instant> = None;
+    loop {
+        let now_instant = tokio::time::Instant::now();
+        let outcome = sweep_cleanup_poll(
+            &mut cache,
+            &mut last_run,
+            now_instant,
+            &core,
+            &flows,
+            SystemTime::now(),
+        )
+        .await;
+        assert!(!outcome.next_poll.is_zero());
+        assert!(outcome.next_poll <= prunes::config::CleanupInterval::POLL_MIN);
+        tokio::time::sleep(outcome.next_poll).await;
+    }
+}
+
+async fn sweep_cleanup_poll(
+    cache: &mut prunes::config::CleanupConfigCache,
+    last_run: &mut Option<tokio::time::Instant>,
+    now_instant: tokio::time::Instant,
+    core: &SyncSender<Command>,
+    flows: &SyncSender<flows::Command>,
+    now: SystemTime,
+) -> CleanupPollOutcome {
+    let poll_max = prunes::config::CleanupInterval::POLL_MIN;
+    let refreshed = cache.refresh();
+    for warning in &refreshed.warnings {
+        log::say(&format!("config.toml: {warning}"));
+    }
+    let Some(settings) = refreshed.cleanup.enabled() else {
+        *last_run = None;
+        return CleanupPollOutcome {
+            next_poll: poll_max,
+            summary: None,
+        };
+    };
+    let prune_config = refreshed.prune.clone();
+    let period = settings.period.duration();
+    assert!(period >= poll_max);
+    if let Some(previous) = *last_run {
+        let elapsed = now_instant.saturating_duration_since(previous);
+        if elapsed < period {
+            let remaining = period.saturating_sub(elapsed);
+            let next_poll = remaining.min(poll_max).max(Duration::from_secs(1));
+            return CleanupPollOutcome {
+                next_poll,
+                summary: None,
+            };
+        }
+    }
+    let summary = run_cleanup_cycle(core, flows, prune_config, settings, now).await;
+    *last_run = Some(tokio::time::Instant::now().max(now_instant));
+    CleanupPollOutcome {
+        next_poll: period.min(poll_max),
+        summary,
+    }
+}
+
+async fn active_flow_cleanups(flows: &SyncSender<flows::Command>) -> Option<flows::ActiveCleanups> {
+    let (answer, answered) = oneshot::channel();
+    if flows
+        .send(flows::Command::ActiveCleanups { answer })
+        .is_err()
+    {
+        log::say("cleanup: flows actor unavailable; skipping cleanup cycle");
+        return None;
+    }
+    match timeout(flows::ASK_PATIENCE, answered).await {
+        Ok(Ok(active)) => Some(active),
+        Ok(Err(_)) => {
+            log::say("cleanup: flows actor dropped ActiveCleanups reply; skipping cleanup cycle");
+            None
+        }
+        Err(_) => {
+            log::say("cleanup: timed out waiting for flows ActiveCleanups; skipping cleanup cycle");
+            None
+        }
+    }
+}
+
+struct TrackedRepo {
+    dir: Dir,
+    common: git::OsDir,
+}
+
+fn discover_tracked_repos(core: &SyncSender<Command>) -> Option<Vec<TrackedRepo>> {
+    let Some(local) = core::ask(core, Command::HostLocal) else {
+        log::say("cleanup: core did not answer HostLocal; skipping cleanup cycle");
+        return None;
+    };
+    let local = local.into_local();
+    let held = match holders(&local.projects) {
+        Ok(held) => held,
+        Err(error) => {
+            log::say(&format!(
+                "cleanup: could not inspect tracked projects: {error}"
+            ));
+            return None;
+        }
+    };
+    let mut seen_common = BTreeSet::new();
+    let mut repos = Vec::new();
+    for dir in held
+        .clones
+        .into_iter()
+        .chain(held.plain.into_iter().map(|plain| plain.dir))
+    {
+        let Ok(common) = git::common_dir(&dir) else {
+            continue;
+        };
+        if seen_common.insert(common.clone()) {
+            repos.push(TrackedRepo { dir, common });
+        }
+    }
+    assert_eq!(repos.len(), seen_common.len());
+    Some(repos)
+}
+
+async fn run_cleanup_cycle(
+    core: &SyncSender<Command>,
+    flows: &SyncSender<flows::Command>,
+    prune_config: crate::prune_config::PruneConfig,
+    settings: prunes::config::CleanupSettings,
+    now: SystemTime,
+) -> Option<CleanupCycleSummary> {
+    let core_for_repos = core.clone();
+    let discovered = task::spawn_blocking(move || {
+        crate::panics::contained(|| discover_tracked_repos(&core_for_repos))
+    });
+    let repos = match discovered.await {
+        Ok(Ok(Some(repos))) => repos,
+        Ok(Ok(None)) => return None,
+        Ok(Err(_)) => {
+            log::say("cleanup repo discovery panicked");
+            return None;
+        }
+        Err(error) => {
+            if !error.is_cancelled() {
+                log::say(&format!("cleanup repo discovery failed: {error}"));
+            }
+            return None;
+        }
+    };
+    let mut summary = CleanupCycleSummary::default();
+    for repo in repos {
+        let active = active_flow_cleanups(flows).await?;
+        if active.common_dirs.contains(&repo.common) {
+            continue;
+        }
+        let core_for_repo = core.clone();
+        let prune_for_repo = prune_config.clone();
+        let skip_merged_for_rate_limit = summary.rate_limited;
+        let swept = task::spawn_blocking(move || {
+            crate::panics::contained(|| {
+                sweep_repo_blocking(
+                    &core_for_repo,
+                    &repo.dir,
+                    &prune_for_repo,
+                    settings,
+                    skip_merged_for_rate_limit,
+                    now,
+                )
+            })
+        });
+        match swept.await {
+            Ok(Ok(repo_summary)) => {
+                summary.pruned = summary.pruned.saturating_add(repo_summary.pruned);
+                summary.stripped_entries = summary
+                    .stripped_entries
+                    .saturating_add(repo_summary.stripped_entries);
+                summary.reclaimed_bytes = summary
+                    .reclaimed_bytes
+                    .saturating_add(repo_summary.reclaimed_bytes);
+                summary.skipped = summary.skipped.saturating_add(repo_summary.skipped);
+                summary.rate_limited |= repo_summary.rate_limited;
+            }
+            Ok(Err(_)) => {
+                log::say("cleanup sweep panicked");
+            }
+            Err(error) => {
+                if !error.is_cancelled() {
+                    log::say(&format!("cleanup sweep failed: {error}"));
+                }
+            }
+        }
+    }
+    if summary.pruned > 0 || summary.stripped_entries > 0 {
+        log::say(&format!(
+            "cleanup: pruned {} worktree(s), stripped {} cache(s), reclaimed {} bytes, skipped {} \
+             worktree(s)",
+            summary.pruned, summary.stripped_entries, summary.reclaimed_bytes, summary.skipped
+        ));
+    }
+    Some(summary)
+}
+
+fn sweep_repo_blocking(
+    core: &SyncSender<Command>,
+    dir: &Dir,
+    prune_config: &crate::prune_config::PruneConfig,
+    settings: prunes::config::CleanupSettings,
+    skip_merged_for_rate_limit: bool,
+    now: SystemTime,
+) -> CleanupCycleSummary {
+    let mut summary = CleanupCycleSummary::default();
+    let occupied = || {
+        let local = core::ask(core, Command::HostLocal)
+            .ok_or("luned's core did not say")?
+            .into_local();
+        Occupied::of(&local, Lunes::running()?)
+    };
+    if settings.prunes_merged() && !skip_merged_for_rate_limit {
+        match prunes::sweep_merged(dir, occupied, prune_config) {
+            Ok(report) => {
+                summary.pruned = summary.pruned.saturating_add(report.pruned);
+                summary.reclaimed_bytes = summary
+                    .reclaimed_bytes
+                    .saturating_add(report.reclaimed_bytes);
+                summary.skipped = summary.skipped.saturating_add(report.skipped);
+                if report.rate_limited {
+                    summary.rate_limited = true;
+                    log::say(
+                        "cleanup: GitHub rate limit reached; deferring merged-worktree \
+                         pruning for this cycle",
+                    );
+                }
+            }
+            Err(why) => {
+                log::say(&format!(
+                    "cleanup: merged-worktree sweep failed for {dir}: {why}"
+                ));
+            }
+        }
+    }
+    if let Some(idle_days) = settings.strip_caches_idle_days() {
+        match prunes::strip_idle_caches(dir, idle_days.duration(), now, occupied, prune_config) {
+            Ok(report) => {
+                summary.stripped_entries = summary
+                    .stripped_entries
+                    .saturating_add(report.stripped_entries);
+                summary.reclaimed_bytes = summary
+                    .reclaimed_bytes
+                    .saturating_add(report.reclaimed_bytes);
+                summary.skipped = summary.skipped.saturating_add(report.skipped_worktrees);
+            }
+            Err(why) => {
+                log::say(&format!("cleanup: cache strip failed for {dir}: {why}"));
+            }
+        }
+    }
+    summary
 }
 
 #[derive(Default)]
@@ -3625,6 +3908,24 @@ impl Daemon for Host {
             answer,
         })
         .await
+    }
+
+    async fn show_automation_run(
+        &self,
+        request: Request<api::ShowAutomationRunRequest>,
+    ) -> Result<Response<api::ShowAutomationRunResponse>, Status> {
+        let api::ShowAutomationRunRequest { on, run_id } = request.into_inner();
+        let run_id = crate::automations::RunId::parse(&run_id).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .show_automation_run(api::ShowAutomationRunRequest {
+                    on: None,
+                    run_id: run_id.as_str().to_owned(),
+                })
+                .await;
+        }
+        self.ask_automations(move |answer| crate::automations::Command::ShowRun { run_id, answer })
+            .await
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -7189,6 +7490,54 @@ mod tests {
     }
 
     #[test]
+    fn show_automation_run_forwards_command_to_automations_actor() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let host = host_with(mpsc::sync_channel(1).0, tx);
+        let expected_run = api::AutomationRun {
+            id: "run-old-42".to_owned(),
+            job_id: "job-1".to_owned(),
+            job_name: "daily".to_owned(),
+            timezone: Some("America/New_York".to_owned()),
+            ..api::AutomationRun::default()
+        };
+        let reply_run = expected_run.clone();
+        let responder = std::thread::spawn(move || match rx.recv().unwrap() {
+            crate::automations::Command::ShowRun { run_id, answer } => {
+                assert_eq!(run_id.as_str(), "run-old-42");
+                let _ = answer.send(Ok(api::ShowAutomationRunResponse {
+                    run: Some(reply_run),
+                }));
+            }
+            _ => panic!("expected ShowRun command"),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let blank = runtime
+            .block_on(super::Daemon::show_automation_run(
+                &host,
+                Request::new(api::ShowAutomationRunRequest {
+                    on: None,
+                    run_id: "   ".to_owned(),
+                }),
+            ))
+            .unwrap_err();
+        assert_eq!(blank.code(), Code::InvalidArgument);
+        let response = runtime
+            .block_on(super::Daemon::show_automation_run(
+                &host,
+                Request::new(api::ShowAutomationRunRequest {
+                    on: None,
+                    run_id: "  run-old-42  ".to_owned(),
+                }),
+            ))
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.run, Some(expected_run));
+        responder.join().unwrap();
+    }
+
+    #[test]
     fn parse_flow_harness_maps_valid_custom_and_unknown_values() {
         assert_eq!(
             super::parse_flow_harness(api::Harness::Unspecified.into()).unwrap(),
@@ -7744,5 +8093,210 @@ mod tests {
                 stream_err.message()
             );
         });
+    }
+
+    #[test]
+    fn cleanup_poll_runs_on_startup_and_periodic_ticks_reloads_config_and_skips_active_cleanups() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
+        use std::sync::Mutex;
+        use std::time::{Duration, SystemTime};
+
+        use lune_domain::projects::Dir;
+
+        use super::{Command, LocalSnapshot, sweep_cleanup_poll};
+        use crate::{api, flows, git, prunes};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch_path = scratch.path().canonicalize().unwrap();
+        let repo = scratch_path.join("repo");
+        let wt = scratch_path.join("wt-idle");
+        let config_path = scratch_path.join("config.toml");
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = git::scratch(cwd, args);
+            assert!(output.is_ok(), "git {args:?}: {output:?}");
+        };
+        run_git(
+            &scratch_path,
+            &["init", "-q", "-b", "main", repo.to_str().unwrap()],
+        );
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        run_git(&repo, &["add", ".gitignore"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/idle",
+                wt.to_str().unwrap(),
+            ],
+        );
+        fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+        fs::write(wt.join("node_modules/pkg/index.js"), "1\n").unwrap();
+
+        let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
+        let repo_common = git::common_dir(&repo_dir).unwrap();
+
+        let (core_tx, core_rx) = mpsc::sync_channel::<Command>(8);
+        let core_repo = repo.to_str().unwrap().to_owned();
+        let core_thread = std::thread::spawn(move || {
+            while let Ok(command) = core_rx.recv() {
+                if let Command::HostLocal(answer) = command {
+                    let project = api::Project {
+                        id: 1,
+                        name: "repo".to_owned(),
+                        dir: core_repo.clone(),
+                        holds: Some(api::project::Holds::Clone(api::project::Clone::default())),
+                        ..api::Project::default()
+                    };
+                    let projects = api::projects::Held::Kept(api::projects::Kept {
+                        projects: vec![project],
+                        ..api::projects::Kept::default()
+                    });
+                    let _ = answer.send(LocalSnapshot::for_test_projects(projects));
+                }
+            }
+        });
+
+        let active_state = Arc::new(Mutex::new(flows::ActiveCleanups::default()));
+        let active_for_flows = Arc::clone(&active_state);
+        let (flows_tx, flows_rx) = mpsc::sync_channel::<flows::Command>(8);
+        let flows_thread = std::thread::spawn(move || {
+            while let Ok(command) = flows_rx.recv() {
+                if let flows::Command::ActiveCleanups { answer } = command {
+                    let snapshot = active_for_flows.lock().unwrap().clone();
+                    let _ = answer.send(snapshot);
+                }
+            }
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let future_now = SystemTime::now() + Duration::from_hours(8 * 24);
+        let poll_min = prunes::config::CleanupInterval::POLL_MIN;
+
+        runtime.block_on(async {
+            let mut cache = prunes::config::CleanupConfigCache::new(Some(config_path.clone()));
+            let mut last_run = None;
+            let t0 = tokio::time::Instant::now();
+
+            let outcome = sweep_cleanup_poll(
+                &mut cache,
+                &mut last_run,
+                t0,
+                &core_tx,
+                &flows_tx,
+                future_now,
+            )
+            .await;
+            assert_eq!(outcome.next_poll, poll_min);
+            assert_eq!(outcome.summary, None);
+            assert!(last_run.is_none());
+            assert!(wt.join("node_modules").exists());
+
+            fs::write(
+                &config_path,
+                "[cleanup]\nenabled = true\ninterval_secs = 120\nidle_days = 7\n\
+                 prune_merged = false\nstrip_caches = true\n",
+            )
+            .unwrap();
+            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+            active_state
+                .lock()
+                .unwrap()
+                .common_dirs
+                .insert(repo_common.clone());
+
+            let t1 = t0 + Duration::from_secs(60);
+            let outcome = sweep_cleanup_poll(
+                &mut cache,
+                &mut last_run,
+                t1,
+                &core_tx,
+                &flows_tx,
+                future_now,
+            )
+            .await;
+            assert_eq!(outcome.next_poll, poll_min);
+            assert_eq!(outcome.summary.unwrap().stripped_entries, 0);
+            assert!(last_run.is_some());
+            assert!(wt.join("node_modules").exists());
+
+            active_state.lock().unwrap().common_dirs.clear();
+            let t2 = last_run.unwrap() + Duration::from_secs(60);
+            let outcome = sweep_cleanup_poll(
+                &mut cache,
+                &mut last_run,
+                t2,
+                &core_tx,
+                &flows_tx,
+                future_now,
+            )
+            .await;
+            assert_eq!(outcome.next_poll, Duration::from_secs(60));
+            assert_eq!(outcome.summary, None);
+            assert!(wt.join("node_modules").exists());
+
+            let t3 = last_run.unwrap() + Duration::from_secs(120);
+            let outcome = sweep_cleanup_poll(
+                &mut cache,
+                &mut last_run,
+                t3,
+                &core_tx,
+                &flows_tx,
+                future_now,
+            )
+            .await;
+            assert_eq!(outcome.next_poll, poll_min);
+            assert_eq!(outcome.summary.unwrap().stripped_entries, 1);
+            assert!(!wt.join("node_modules").exists());
+
+            fs::create_dir_all(wt.join("node_modules/pkg2")).unwrap();
+            fs::write(wt.join("node_modules/pkg2/index.js"), "2\n").unwrap();
+            let t4 = last_run.unwrap() + Duration::from_secs(120);
+            let outcome = sweep_cleanup_poll(
+                &mut cache,
+                &mut last_run,
+                t4,
+                &core_tx,
+                &flows_tx,
+                future_now,
+            )
+            .await;
+            assert_eq!(outcome.summary.unwrap().stripped_entries, 1);
+            assert!(!wt.join("node_modules").exists());
+
+            fs::write(&config_path, "[cleanup]\nenabled = false\n").unwrap();
+            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::create_dir_all(wt.join("node_modules/pkg3")).unwrap();
+            fs::write(wt.join("node_modules/pkg3/index.js"), "3\n").unwrap();
+            let t5 = last_run.unwrap() + Duration::from_secs(120);
+            let outcome = sweep_cleanup_poll(
+                &mut cache,
+                &mut last_run,
+                t5,
+                &core_tx,
+                &flows_tx,
+                future_now,
+            )
+            .await;
+            assert_eq!(outcome.next_poll, poll_min);
+            assert_eq!(outcome.summary, None);
+            assert!(last_run.is_none());
+            assert!(wt.join("node_modules").exists());
+        });
+
+        drop(core_tx);
+        drop(flows_tx);
+        core_thread.join().unwrap();
+        flows_thread.join().unwrap();
     }
 }

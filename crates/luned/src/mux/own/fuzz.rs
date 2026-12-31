@@ -711,7 +711,7 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
                     assert!(text.as_str().len() <= wire_len);
                 }
                 ViewerEvent::Refused(reason) => assert!(reason.len() <= wire_len),
-                ViewerEvent::Closed(_) => {}
+                ViewerEvent::Closed(_) | ViewerEvent::InputAck { .. } => {}
             }
         }
     }
@@ -734,7 +734,7 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
                     assert!(text.as_str().len() <= wire_len);
                 }
                 ViewerEvent::Refused(reason) => assert!(reason.len() <= wire_len),
-                ViewerEvent::Closed(_) => {}
+                ViewerEvent::Closed(_) | ViewerEvent::InputAck { .. } => {}
             }
         }
     }

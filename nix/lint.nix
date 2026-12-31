@@ -62,7 +62,10 @@ let
     };
 
     comments = {
-      src = sourceOf [ (filesIn root (file: comments.reads file.name)) ];
+      src = fileset.toSource {
+        inherit root;
+        fileset = fileset.difference (filesIn root (file: comments.reads file.name)) ../vendor/tinyasr;
+      };
       tools = [
         comments
         pkgs.findutils
@@ -113,6 +116,8 @@ let
       src = sourceOf [
         ../Cargo.toml
         manifests
+        ../vendor/tinyasr/Cargo.toml
+        ../vendor/tinyasr/src/lib.rs
         (typed "rs" (root + "/crates"))
       ];
       tools = [

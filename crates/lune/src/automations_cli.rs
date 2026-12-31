@@ -9,13 +9,17 @@ use luned::api::{
     AutomationJob, AutomationRun, AutomationRunStatus, AutomationSchedule, AutomationSessionMode,
     CreateAutomationRequest, ListAutomationRunsRequest, ListAutomationsRequest, On,
     RemoveAutomationRequest, RunAutomationNowRequest, ShowAutomationRequest,
-    ShowAutomationResponse, UpdateAutomationRequest,
+    ShowAutomationResponse, ShowAutomationRunRequest, ShowAutomationRunResponse,
+    UpdateAutomationRequest,
 };
+use luned::automations::RunId;
 use luned::automations::schedule::{
     CronExpr, PositiveUnixSecs, Preset, Schedule, parse_rfc3339_timestamp,
 };
-use luned::{Destination, log, tz};
+use luned::automations::store::JOBS_MAX;
+use luned::{Destination, Unasked, log, tz};
 use serde::Serialize;
+use tonic::Code;
 
 use crate::agreed;
 use crate::daemon;
@@ -748,6 +752,13 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             }
         }
         Action::RunShow { run_id, json, on } => {
+            let run_id = match RunId::parse(&run_id) {
+                Ok(run_id) => run_id,
+                Err(why) => {
+                    eprintln!("lune: automations run-show: {why}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let tasks = luned::tasks::shared();
             let daemon = match tasks.block_on(daemon::running(folder)) {
                 Ok(daemon) => daemon,
@@ -766,7 +777,10 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Ok(None) => {
-                    eprintln!("lune: automations run-show: run `{run_id}` not found");
+                    eprintln!(
+                        "lune: automations run-show: run `{}` not found",
+                        run_id.as_str()
+                    );
                     ExitCode::FAILURE
                 }
                 Err(why) => {
@@ -1054,43 +1068,120 @@ fn progress_of(run_id: &str, shown: ShowAutomationResponse) -> RunProgress {
     }
 }
 
+trait RunLookup {
+    fn show_automation_run(
+        &self,
+        request: ShowAutomationRunRequest,
+    ) -> Result<ShowAutomationRunResponse, Unasked>;
+
+    fn list_automation_runs(
+        &self,
+        request: ListAutomationRunsRequest,
+    ) -> Result<luned::api::ListAutomationRunsResponse, Unasked>;
+
+    fn list_automations(
+        &self,
+        request: ListAutomationsRequest,
+    ) -> Result<luned::api::ListAutomationsResponse, Unasked>;
+}
+
+struct SharedRunLookup<'a> {
+    tasks: &'a tokio::runtime::Handle,
+    daemon: &'a luned::Shared,
+}
+
+impl RunLookup for SharedRunLookup<'_> {
+    fn show_automation_run(
+        &self,
+        request: ShowAutomationRunRequest,
+    ) -> Result<ShowAutomationRunResponse, Unasked> {
+        self.tasks.block_on(luned::Shared::show_automation_run(
+            self.daemon,
+            daemon::ASKING,
+            request,
+        ))
+    }
+
+    fn list_automation_runs(
+        &self,
+        request: ListAutomationRunsRequest,
+    ) -> Result<luned::api::ListAutomationRunsResponse, Unasked> {
+        self.tasks.block_on(luned::Shared::list_automation_runs(
+            self.daemon,
+            daemon::ASKING,
+            request,
+        ))
+    }
+
+    fn list_automations(
+        &self,
+        request: ListAutomationsRequest,
+    ) -> Result<luned::api::ListAutomationsResponse, Unasked> {
+        self.tasks.block_on(luned::Shared::list_automations(
+            self.daemon,
+            daemon::ASKING,
+            request,
+        ))
+    }
+}
+
 fn find_run_by_id(
     tasks: &tokio::runtime::Handle,
     daemon: &luned::Shared,
-    run_id: &str,
+    run_id: &RunId,
     on: Option<&Destination>,
 ) -> Result<Option<AutomationRun>, String> {
+    let lookup = SharedRunLookup { tasks, daemon };
+    find_run_by_id_with(&lookup, run_id, on)
+}
+
+fn find_run_by_id_with<D: RunLookup>(
+    daemon: &D,
+    run_id: &RunId,
+    on: Option<&Destination>,
+) -> Result<Option<AutomationRun>, String> {
+    let target = run_id.as_str();
+    assert_ne!(target, "");
+    let on_target = on_of(on.cloned());
+    let direct = ShowAutomationRunRequest {
+        on: on_target.clone(),
+        run_id: target.to_owned(),
+    };
+    match daemon.show_automation_run(direct) {
+        Ok(response) => return Ok(response.run),
+        Err(Unasked::Asked(status)) if status.code() == Code::Unimplemented => {}
+        Err(unasked) => return Err(unasked.said(None)),
+    }
     let request = ListAutomationRunsRequest {
-        on: on_of(on.cloned()),
+        on: on_target.clone(),
         target: None,
         limit: EVERY_KEPT_RUN,
     };
-    let response = tasks
-        .block_on(daemon.list_automation_runs(daemon::ASKING, request))
+    let response = daemon
+        .list_automation_runs(request)
         .map_err(|unasked| unasked.said(None))?;
-    if let Some(found) = response.runs.into_iter().find(|run| run.id == run_id) {
+    if let Some(found) = response.runs.into_iter().find(|run| run.id == target) {
+        assert_eq!(found.id, target);
         return Ok(Some(found));
     }
-    let jobs = tasks
-        .block_on(daemon.list_automations(
-            daemon::ASKING,
-            ListAutomationsRequest {
-                on: on_of(on.cloned()),
-            },
-        ))
+    let jobs = daemon
+        .list_automations(ListAutomationsRequest {
+            on: on_target.clone(),
+        })
         .map_err(|unasked| unasked.said(None))?
         .jobs;
-    for job in jobs {
+    for job in jobs.into_iter().take(JOBS_MAX) {
         let request = ListAutomationRunsRequest {
-            on: on_of(on.cloned()),
+            on: on_target.clone(),
             target: Some(job.id),
             limit: EVERY_KEPT_RUN,
         };
-        let runs = tasks
-            .block_on(daemon.list_automation_runs(daemon::ASKING, request))
+        let runs = daemon
+            .list_automation_runs(request)
             .map_err(|unasked| unasked.said(None))?
             .runs;
-        if let Some(found) = runs.into_iter().find(|run| run.id == run_id) {
+        if let Some(found) = runs.into_iter().find(|run| run.id == target) {
+            assert_eq!(found.id, target);
             return Ok(Some(found));
         }
     }
@@ -1804,5 +1895,246 @@ mod tests {
         let remote_dest: Destination = "build-box".parse().unwrap();
         let remote = format_run_started(&running, Some(&remote_dest));
         assert!(remote.contains("lune automations run-show run-async-7 --on build-box"));
+    }
+
+    struct MockRunLookup {
+        jobs: Vec<AutomationJob>,
+        runs_by_job: std::collections::BTreeMap<String, Vec<AutomationRun>>,
+        show_behavior: MockShowBehavior,
+        show_calls: std::cell::Cell<usize>,
+        list_runs_calls: std::cell::Cell<usize>,
+        list_jobs_calls: std::cell::Cell<usize>,
+        transferred_runs: std::cell::Cell<usize>,
+        last_on: std::cell::RefCell<Option<String>>,
+    }
+
+    enum MockShowBehavior {
+        Direct,
+        Unimplemented,
+        Error(Code, &'static str),
+    }
+
+    impl MockRunLookup {
+        fn with_jobs_and_runs(
+            job_count: usize,
+            runs_per_job: usize,
+            show_behavior: MockShowBehavior,
+        ) -> Self {
+            let mut jobs = Vec::with_capacity(job_count);
+            let mut runs_by_job = std::collections::BTreeMap::new();
+            let mut seconds = 1_770_000_000_i64;
+            for job_idx in 0..job_count {
+                let job_id = format!("job-{job_idx:03}");
+                let job_name = format!("auto-{job_idx:03}");
+                let timezone = if job_idx % 2 == 0 {
+                    "America/New_York"
+                } else {
+                    "Europe/Berlin"
+                };
+                jobs.push(AutomationJob {
+                    id: job_id.clone(),
+                    name: job_name.clone(),
+                    timezone: timezone.to_owned(),
+                    ..AutomationJob::default()
+                });
+                let mut runs = Vec::with_capacity(runs_per_job);
+                for run_idx in 0..runs_per_job {
+                    seconds += 1;
+                    runs.push(AutomationRun {
+                        id: format!("run-{job_idx:03}-{run_idx:03}"),
+                        job_id: job_id.clone(),
+                        job_name: job_name.clone(),
+                        trigger: "scheduled".to_owned(),
+                        status: AutomationRunStatus::Succeeded as i32,
+                        started_at: Some(prost_types::Timestamp { seconds, nanos: 0 }),
+                        timezone: Some(timezone.to_owned()),
+                        ..AutomationRun::default()
+                    });
+                }
+                runs.reverse();
+                runs_by_job.insert(job_id, runs);
+            }
+            Self {
+                jobs,
+                runs_by_job,
+                show_behavior,
+                show_calls: std::cell::Cell::new(0),
+                list_runs_calls: std::cell::Cell::new(0),
+                list_jobs_calls: std::cell::Cell::new(0),
+                transferred_runs: std::cell::Cell::new(0),
+                last_on: std::cell::RefCell::new(None),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.show_calls.set(0);
+            self.list_runs_calls.set(0);
+            self.list_jobs_calls.set(0);
+            self.transferred_runs.set(0);
+        }
+
+        fn total_rpcs(&self) -> usize {
+            self.show_calls.get() + self.list_runs_calls.get() + self.list_jobs_calls.get()
+        }
+    }
+
+    impl RunLookup for MockRunLookup {
+        fn show_automation_run(
+            &self,
+            request: ShowAutomationRunRequest,
+        ) -> Result<ShowAutomationRunResponse, Unasked> {
+            self.show_calls.set(self.show_calls.get() + 1);
+            *self.last_on.borrow_mut() = request.on.map(|on| on.destination);
+            match self.show_behavior {
+                MockShowBehavior::Direct => {
+                    let run = self
+                        .runs_by_job
+                        .values()
+                        .flatten()
+                        .find(|run| run.id == request.run_id)
+                        .cloned();
+                    if run.is_some() {
+                        self.transferred_runs.set(self.transferred_runs.get() + 1);
+                    }
+                    Ok(ShowAutomationRunResponse { run })
+                }
+                MockShowBehavior::Unimplemented => Err(Unasked::Asked(
+                    tonic::Status::unimplemented("ShowAutomationRun is not implemented"),
+                )),
+                MockShowBehavior::Error(code, message) => {
+                    Err(Unasked::Asked(tonic::Status::new(code, message)))
+                }
+            }
+        }
+
+        fn list_automation_runs(
+            &self,
+            request: ListAutomationRunsRequest,
+        ) -> Result<luned::api::ListAutomationRunsResponse, Unasked> {
+            self.list_runs_calls.set(self.list_runs_calls.get() + 1);
+            let cap = usize::try_from(request.limit).unwrap_or(200).min(200);
+            let runs = if let Some(target) = request.target {
+                self.runs_by_job
+                    .get(&target)
+                    .map(|runs| runs.iter().take(cap).cloned().collect())
+                    .unwrap_or_default()
+            } else {
+                let mut all: Vec<AutomationRun> =
+                    self.runs_by_job.values().flatten().cloned().collect();
+                all.sort_by_key(|run| {
+                    std::cmp::Reverse(run.started_at.as_ref().map_or(0, |ts| ts.seconds))
+                });
+                all.truncate(cap);
+                all
+            };
+            self.transferred_runs
+                .set(self.transferred_runs.get() + runs.len());
+            Ok(luned::api::ListAutomationRunsResponse { runs })
+        }
+
+        fn list_automations(
+            &self,
+            _request: ListAutomationsRequest,
+        ) -> Result<luned::api::ListAutomationsResponse, Unasked> {
+            self.list_jobs_calls.set(self.list_jobs_calls.get() + 1);
+            Ok(luned::api::ListAutomationsResponse {
+                jobs: self.jobs.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn find_run_by_id_uses_single_show_automation_run_rpc_for_older_and_missing_runs() {
+        let daemon = MockRunLookup::with_jobs_and_runs(3, 100, MockShowBehavior::Direct);
+        let remote: Destination = "build-box".parse().unwrap();
+
+        let older_id = RunId::parse("  run-000-000  ").unwrap();
+        let older = find_run_by_id_with(&daemon, &older_id, Some(&remote))
+            .unwrap()
+            .unwrap();
+        assert_eq!(older.id, "run-000-000");
+        assert_eq!(older.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(daemon.last_on.borrow().as_deref(), Some("build-box"));
+        assert_eq!(daemon.show_calls.get(), 1);
+        assert_eq!(daemon.list_runs_calls.get(), 0);
+        assert_eq!(daemon.list_jobs_calls.get(), 0);
+        assert_eq!(daemon.total_rpcs(), 1);
+
+        let missing_id = RunId::parse("run-missing-999").unwrap();
+        let missing = find_run_by_id_with(&daemon, &missing_id, None).unwrap();
+        assert_eq!(missing, None);
+        assert_eq!(daemon.show_calls.get(), 2);
+        assert_eq!(daemon.list_runs_calls.get(), 0);
+        assert_eq!(daemon.list_jobs_calls.get(), 0);
+    }
+
+    #[test]
+    fn find_run_by_id_falls_back_to_legacy_scan_on_unimplemented() {
+        let daemon = MockRunLookup::with_jobs_and_runs(3, 100, MockShowBehavior::Unimplemented);
+
+        let older_id = RunId::parse("  run-000-000  ").unwrap();
+        let older = find_run_by_id_with(&daemon, &older_id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(older.id, "run-000-000");
+        assert_eq!(older.timezone.as_deref(), Some("America/New_York"));
+        assert_eq!(daemon.show_calls.get(), 1);
+        assert_eq!(daemon.list_jobs_calls.get(), 1);
+        assert_eq!(daemon.list_runs_calls.get(), 2);
+    }
+
+    #[test]
+    fn find_run_by_id_does_not_fall_back_on_non_unimplemented_errors() {
+        let daemon = MockRunLookup::with_jobs_and_runs(
+            3,
+            100,
+            MockShowBehavior::Error(Code::FailedPrecondition, "automations actor stopped"),
+        );
+
+        let run_id = RunId::parse("run-000-000").unwrap();
+        let err = find_run_by_id_with(&daemon, &run_id, None).unwrap_err();
+        assert!(err.contains("automations actor stopped"), "{err}");
+        assert_eq!(daemon.show_calls.get(), 1);
+        assert_eq!(daemon.list_runs_calls.get(), 0);
+        assert_eq!(daemon.list_jobs_calls.get(), 0);
+    }
+
+    #[test]
+    fn find_run_by_id_full_capacity_256_jobs_by_200_runs_direct_vs_legacy() {
+        let direct = MockRunLookup::with_jobs_and_runs(256, 200, MockShowBehavior::Direct);
+        let legacy = MockRunLookup::with_jobs_and_runs(256, 200, MockShowBehavior::Unimplemented);
+
+        let older_id = RunId::parse("run-254-000").unwrap();
+        let missing_id = RunId::parse("run-missing-never").unwrap();
+
+        let found_direct = find_run_by_id_with(&direct, &older_id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_direct.id, older_id.as_str());
+        assert_eq!(direct.total_rpcs(), 1);
+        assert_eq!(direct.transferred_runs.get(), 1);
+
+        direct.reset_counts();
+        let missing_direct = find_run_by_id_with(&direct, &missing_id, None).unwrap();
+        assert_eq!(missing_direct, None);
+        assert_eq!(direct.total_rpcs(), 1);
+        assert_eq!(direct.transferred_runs.get(), 0);
+
+        let found_legacy = find_run_by_id_with(&legacy, &older_id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_legacy.id, older_id.as_str());
+        let legacy_older_scan_rpcs = legacy.list_runs_calls.get() + legacy.list_jobs_calls.get();
+        let legacy_older_runs = legacy.transferred_runs.get();
+        assert_eq!(legacy_older_scan_rpcs, 257);
+        assert_eq!(legacy_older_runs, 51_200);
+
+        legacy.reset_counts();
+        let missing_legacy = find_run_by_id_with(&legacy, &missing_id, None).unwrap();
+        assert_eq!(missing_legacy, None);
+        let legacy_missing_scan_rpcs = legacy.list_runs_calls.get() + legacy.list_jobs_calls.get();
+        let legacy_missing_runs = legacy.transferred_runs.get();
+        assert_eq!(legacy_missing_scan_rpcs, 258);
+        assert_eq!(legacy_missing_runs, 51_400);
     }
 }

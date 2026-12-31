@@ -313,9 +313,9 @@ fn asks_on(
         Some(luned::api::projects::Held::Kept(kept)) => rows::listed(&kept.projects)
             .unwrap_or_else(|why| {
                 log::say(&format!("tray cannot locate orchestrators: {why}"));
-                Vec::new()
+                rows::Listed::default()
             }),
-        Some(luned::api::projects::Held::Unkept(_)) | None => Vec::new(),
+        Some(luned::api::projects::Held::Unkept(_)) | None => rows::Listed::default(),
     };
     lune_protocol::needs::open(needs)
         .map(|(id, need)| {
@@ -336,15 +336,14 @@ fn asks_on(
                     }
                 })
                 .collect();
-            let orchestrator = crate::projected::orchestrator(&projects, &need.project).map(
-                |(project, worktree, view)| NeedView {
-                    project: project.id,
-                    worktree: worktree.id,
+            let orchestrator = crate::projected::orchestrator(projects.projects(), &need.project)
+                .map(|(project, worktree, view)| NeedView {
+                    project: project.id(),
+                    worktree: worktree.id(),
                     view,
                     folder: matches!(on, Machine::Local)
-                        .then(|| PathBuf::from(worktree.folder.as_str())),
-                },
-            );
+                        .then(|| PathBuf::from(worktree.folder().as_str())),
+                });
             Ask {
                 on: on.clone(),
                 id,
@@ -2975,7 +2974,7 @@ mod tests {
         let local_project = luned::api::Project {
             id: 2,
             name: "lune".to_owned(),
-            dir: "/w/lune".to_owned(),
+            dir: "/w/lune/main".to_owned(),
             holds: Some(luned::api::project::Holds::Folder(luned::api::Worktree {
                 id: 20,
                 name: "main".to_owned(),

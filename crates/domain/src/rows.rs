@@ -19,8 +19,10 @@ use crate::projects::{
     ViewId,
 };
 use crate::projects::{
-    CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
+    CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, PROJECTS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
 };
+
+const _: () = assert!(WORKTREES_MAX <= u32::MAX as usize);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
@@ -312,15 +314,16 @@ impl FlowRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
-    pub id: WorktreeId,
-    pub name: Said,
-    pub folder: Dir,
-    pub tab: u32,
-    pub views: Vec<View>,
-    pub used: Option<Used>,
-    pub seen: Seen,
-    pub arranged: Option<Grouped>,
-    pub flow: Option<Box<FlowRow>>,
+    id: WorktreeId,
+    name: Said,
+    renamed: bool,
+    folder: Dir,
+    tab: u32,
+    views: Vec<View>,
+    used: Option<Used>,
+    seen: Seen,
+    arranged: Option<Grouped>,
+    flow: Option<Box<FlowRow>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -509,13 +512,13 @@ impl OrchestratorTerminal {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminal {
-    pub id: ViewId,
-    pub name: Option<Said>,
-    pub cwd: Dir,
-    pub found: Found,
-    pub orchestrator: Option<OrchestratorTerminal>,
-    pub ask: Option<AskView>,
-    pub ship_log: bool,
+    id: ViewId,
+    name: Option<Said>,
+    cwd: Dir,
+    found: Found,
+    orchestrator: Option<OrchestratorTerminal>,
+    ask: Option<AskView>,
+    ship_log: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -554,20 +557,112 @@ pub enum Unopened {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Project {
-    pub id: ProjectId,
-    pub name: ProjectName,
-    pub dir: Dir,
-    pub holds: Holds,
+    id: ProjectId,
+    name: ProjectName,
+    dir: Dir,
+    missing: bool,
+    holds: Holds,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listed(Vec<Project>);
+
+impl Listed {
+    #[must_use]
+    pub fn projects(&self) -> &[Project] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Project> {
+        self.0.iter()
+    }
+
+    #[must_use]
+    pub fn view_of(&self, terminal: TerminalKey) -> Option<(WorktreeId, ViewId)> {
+        self.0.iter().find_map(|project| project.view_of(terminal))
+    }
+
+    #[must_use]
+    pub fn terminal_key(&self, view: ViewId) -> Option<TerminalKey> {
+        self.0.iter().find_map(|project| project.terminal_key(view))
+    }
+}
+
+impl std::ops::Deref for Listed {
+    type Target = [Project];
+
+    fn deref(&self) -> &[Project] {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Listed {
+    type Item = &'a Project;
+    type IntoIter = std::slice::Iter<'a, Project>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
 }
 
 impl Terminal {
+    #[must_use]
+    pub const fn id(&self) -> ViewId {
+        self.id
+    }
+
+    #[must_use]
+    pub fn name(&self) -> Option<&Said> {
+        self.name.as_ref()
+    }
+
+    #[must_use]
+    pub fn cwd(&self) -> &Dir {
+        &self.cwd
+    }
+
+    #[must_use]
+    pub fn found(&self) -> &Found {
+        &self.found
+    }
+
+    #[must_use]
+    pub const fn orchestrator(&self) -> Option<OrchestratorTerminal> {
+        self.orchestrator
+    }
+
+    #[must_use]
+    pub fn ask(&self) -> Option<&AskView> {
+        self.ask.as_ref()
+    }
+
+    #[must_use]
+    pub const fn ship_log(&self) -> bool {
+        matches!(self.ship_log, Some(true))
+    }
+
+    #[must_use]
+    pub const fn ship_log_said(&self) -> Option<bool> {
+        self.ship_log
+    }
+
     #[must_use]
     pub fn shows_ship_title(&self) -> bool {
         let renamed = self
             .name
             .as_ref()
             .is_some_and(|name| name.as_str() != SHIP_LOG_NAME);
-        self.ship_log && !renamed
+        self.ship_log() && !renamed
     }
 
     #[must_use]
@@ -582,6 +677,56 @@ impl Terminal {
 }
 
 impl Worktree {
+    #[must_use]
+    pub const fn id(&self) -> WorktreeId {
+        self.id
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &Said {
+        &self.name
+    }
+
+    #[must_use]
+    pub const fn renamed(&self) -> bool {
+        self.renamed
+    }
+
+    #[must_use]
+    pub fn folder(&self) -> &Dir {
+        &self.folder
+    }
+
+    #[must_use]
+    pub const fn tab(&self) -> u32 {
+        self.tab
+    }
+
+    #[must_use]
+    pub fn views(&self) -> &[View] {
+        &self.views
+    }
+
+    #[must_use]
+    pub const fn used(&self) -> Option<Used> {
+        self.used
+    }
+
+    #[must_use]
+    pub const fn seen(&self) -> Seen {
+        self.seen
+    }
+
+    #[must_use]
+    pub fn arranged(&self) -> Option<&Grouped> {
+        self.arranged.as_ref()
+    }
+
+    #[must_use]
+    pub fn flow(&self) -> Option<&FlowRow> {
+        self.flow.as_deref()
+    }
+
     pub fn terminals(&self) -> impl Iterator<Item = &Terminal> {
         self.views.iter().filter_map(View::terminal)
     }
@@ -598,6 +743,31 @@ impl Worktree {
 }
 
 impl Project {
+    #[must_use]
+    pub const fn id(&self) -> ProjectId {
+        self.id
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &ProjectName {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &Dir {
+        &self.dir
+    }
+
+    #[must_use]
+    pub const fn missing(&self) -> bool {
+        self.missing
+    }
+
+    #[must_use]
+    pub fn holds(&self) -> &Holds {
+        &self.holds
+    }
+
     #[must_use]
     pub fn worktrees(&self) -> &[Worktree] {
         match &self.holds {
@@ -648,7 +818,13 @@ impl Project {
     }
 }
 
-pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
+pub fn listed(kept: &[api::Project]) -> Result<Listed, String> {
+    if kept.len() > PROJECTS_MAX {
+        return Err(format!(
+            "they hold {} projects, over the {PROJECTS_MAX} kept",
+            kept.len()
+        ));
+    }
     let mut worktree_count: usize = 0;
     let mut view_count: usize = 0;
     for held in kept {
@@ -686,6 +862,10 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
         .map(project)
         .collect::<Result<Vec<Project>, String>>()?;
     let worktrees: Vec<&Worktree> = projects.iter().flat_map(Project::worktrees).collect();
+    assert!(
+        projects.len() <= PROJECTS_MAX,
+        "parsed projects stay within the kept bound"
+    );
     assert_eq!(
         worktrees.len(),
         worktree_count,
@@ -754,7 +934,7 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
         }
     }
     assert!(keyed.len() <= views, "each view holds at most one terminal");
-    Ok(projects)
+    Ok(Listed(projects))
 }
 
 fn command_of(command: Option<&String>) -> Result<Option<Said>, String> {
@@ -862,15 +1042,28 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
             "terminal {id}: ship's log cannot also carry ask view metadata"
         ));
     }
-    Ok(Terminal {
+    if orchestrator.is_some() && terminal.ship_log == Some(true) {
+        return Err(format!(
+            "terminal {id}: orchestrator terminal cannot also be a ship's log"
+        ));
+    }
+    let parsed = Terminal {
         id,
         name: terminal.name.clone().and_then(Said::new),
         cwd,
         found,
         orchestrator,
         ask,
-        ship_log: terminal.ship_log == Some(true),
-    })
+        ship_log: terminal.ship_log,
+    };
+    if parsed.ask.is_some() {
+        assert!(parsed.orchestrator.is_none());
+        assert!(!parsed.ship_log());
+    }
+    if parsed.orchestrator.is_some() {
+        assert!(!parsed.ship_log());
+    }
+    Ok(parsed)
 }
 
 fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, String> {
@@ -974,6 +1167,16 @@ fn worktree(worktree: &api::Worktree, tab: u32, of: &str) -> Result<Worktree, St
         .ok_or_else(|| format!("worktree {id} of project {of} has an empty name"))?;
     let named = name.as_str();
     let views = parse_views(worktree, named)?;
+    let ship_logs = views
+        .iter()
+        .filter_map(View::terminal)
+        .filter(|terminal| terminal.ship_log())
+        .count();
+    if ship_logs > 1 {
+        return Err(format!("worktree {named} holds more than one ship's log"));
+    }
+    assert!(views.len() <= LAYOUT_VIEWS_MAX);
+    assert!(ship_logs <= 1);
     let folder = Dir::parse(&worktree.folder);
     let folder = folder.map_err(|why| format!("worktree {named}'s folder: {why}"))?;
     let used = worktree.used_at.map(Used::of_api).transpose();
@@ -984,13 +1187,20 @@ fn worktree(worktree: &api::Worktree, tab: u32, of: &str) -> Result<Worktree, St
     let flow = worktree
         .flow
         .as_ref()
-        .map(FlowRow::of_api)
+        .map(|said| {
+            let owner = WorktreeId::of(said.worktree).ok_or("flow has no worktree")?;
+            if owner != id {
+                return Err(format!("flow belongs to worktree {owner}, expected {id}"));
+            }
+            FlowRow::of_api(said)
+        })
         .transpose()
         .map_err(|why| format!("worktree {named}'s flow: {why}"))?
         .map(Box::new);
     Ok(Worktree {
         id,
         name,
+        renamed: worktree.renamed,
         folder,
         tab,
         views,
@@ -1050,21 +1260,49 @@ fn unopened(clone: &api::project::Clone, dir: &Dir, open: &[Worktree]) -> Result
     Ok(Unopened::Listed(unopened))
 }
 
+fn own_worktree(own: &api::Worktree, dir: &Dir, named: &str) -> Result<Worktree, String> {
+    let parsed = worktree(own, 0, named)?;
+    if parsed.folder != *dir {
+        return Err(format!(
+            "worktree {} of project {named} is at {}, not at the project's folder {dir}",
+            parsed.name, parsed.folder
+        ));
+    }
+    assert_eq!(parsed.folder, *dir);
+    assert_eq!(parsed.tab, 0);
+    Ok(parsed)
+}
+
 fn project(project: &api::Project) -> Result<Project, String> {
     let named = &project.name;
     let id = ProjectId::of(project.id).ok_or_else(|| format!("project {named} has id 0"))?;
     let dir = Dir::parse(&project.dir).map_err(|why| format!("project {named}'s folder: {why}"))?;
     let holds = match project.holds.as_ref() {
-        Some(api::project::Holds::Folder(own)) => Holds::Folder(worktree(own, 0, named)?),
-        Some(api::project::Holds::Scratch(own)) => Holds::Scratch(worktree(own, 0, named)?),
-        Some(api::project::Holds::Visit(own)) => Holds::Visit(worktree(own, 0, named)?),
+        Some(api::project::Holds::Folder(own)) => Holds::Folder(own_worktree(own, &dir, named)?),
+        Some(api::project::Holds::Scratch(own)) => Holds::Scratch(own_worktree(own, &dir, named)?),
+        Some(api::project::Holds::Visit(own)) => Holds::Visit(own_worktree(own, &dir, named)?),
         Some(api::project::Holds::Clone(clone)) => {
+            assert!(clone.worktrees.len() <= WORKTREES_MAX);
             let rows = clone
                 .worktrees
                 .iter()
                 .zip(0..)
                 .map(|(it, tab)| worktree(it, tab, named));
             let worktrees = rows.collect::<Result<Vec<_>, String>>()?;
+            let mut open_folders = BTreeSet::new();
+            for row in &worktrees {
+                if !open_folders.insert(&row.folder) {
+                    return Err(format!(
+                        "project {named} holds two worktrees at {}",
+                        row.folder
+                    ));
+                }
+            }
+            assert_eq!(
+                open_folders.len(),
+                worktrees.len(),
+                "every open worktree in a clone has a distinct folder"
+            );
             let unopened = unopened(clone, &dir, &worktrees);
             let unopened = unopened.map_err(|why| format!("project {named}'s clone: {why}"))?;
             Holds::Clone {
@@ -1079,6 +1317,7 @@ fn project(project: &api::Project) -> Result<Project, String> {
         id,
         name,
         dir,
+        missing: project.missing,
         holds,
     })
 }
@@ -1181,7 +1420,7 @@ mod tests {
     }
 
     fn read(kept: &api::Project) -> Result<Project, String> {
-        let [project] = listed(std::slice::from_ref(kept))?.try_into().unwrap();
+        let [project] = listed(std::slice::from_ref(kept))?.0.try_into().unwrap();
         Ok(project)
     }
 
@@ -1521,7 +1760,8 @@ mod tests {
     #[test]
     fn a_project_holds_its_folder_or_its_clone_s_worktrees_and_says_which() {
         let mut folder = kept();
-        let own = rows(&mut folder).remove(0);
+        let mut own = rows(&mut folder).remove(0);
+        own.folder = folder.dir.clone();
         folder.holds = Some(api::project::Holds::Folder(own));
         let project = read(&folder).unwrap();
         let Holds::Folder(own) = &project.holds else {
@@ -2655,6 +2895,188 @@ mod tests {
             parse_terminal(&roled_ask, "lune")
                 .unwrap_err()
                 .contains("ship's log cannot also carry ask view metadata")
+        );
+    }
+
+    #[test]
+    fn listed_preserves_missing_and_renamed_and_exposes_cross_project_lookups() {
+        let mut first = kept();
+        first.missing = true;
+        rows(&mut first)[0].renamed = true;
+
+        let mut second = api::Project {
+            id: 8,
+            name: "other".to_owned(),
+            dir: "/other".to_owned(),
+            missing: false,
+            holds: Some(api::project::Holds::Folder(api::Worktree {
+                folder: "/other".to_owned(),
+                terminals: vec![running_terminal(31, key(9), None)],
+                ..row(19, "other")
+            })),
+        };
+        second.missing = false;
+
+        let all = listed(&[first, second]).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(!all.is_empty());
+        assert_eq!(all.projects().len(), 2);
+        assert!(all.projects()[0].missing());
+        assert!(!all.projects()[1].missing());
+        assert!(all.projects()[0].worktrees()[0].renamed());
+        assert!(!all.projects()[0].worktrees()[1].renamed());
+        assert_eq!(
+            all.view_of(keyed(4)),
+            Some((worktree(11), ViewId::of(21).unwrap()))
+        );
+        assert_eq!(
+            all.view_of(keyed(9)),
+            Some((worktree(19), ViewId::of(31).unwrap()))
+        );
+        assert_eq!(all.terminal_key(ViewId::of(21).unwrap()), Some(keyed(4)));
+        assert_eq!(all.terminal_key(ViewId::of(31).unwrap()), Some(keyed(9)));
+        assert_eq!(all.terminal_key(ViewId::of(22).unwrap()), None);
+    }
+
+    #[test]
+    fn folder_scratch_and_visit_worktrees_must_match_their_project_dir() {
+        let kinds: [fn(api::Worktree) -> api::project::Holds; 3] = [
+            api::project::Holds::Folder,
+            api::project::Holds::Scratch,
+            api::project::Holds::Visit,
+        ];
+        for make_holds in kinds {
+            let mut project = kept();
+            let mut own = rows(&mut project).remove(0);
+            own.folder = "/w".to_owned();
+            project.holds = Some(make_holds(own.clone()));
+            assert!(read(&project).is_ok());
+
+            own.folder = "/w/elsewhere".to_owned();
+            project.holds = Some(make_holds(own));
+            let err = read(&project).unwrap_err();
+            assert!(
+                err.contains("not at the project's folder /w"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn clone_allows_external_git_worktree_folders_and_rejects_duplicate_open_folders() {
+        let mut git_clone = kept();
+        rows(&mut git_clone)[0].folder = "/w".to_owned();
+        rows(&mut git_clone)[1].folder = "/data/lune/worktrees/app-1/feat".to_owned();
+        let parsed = read(&git_clone).unwrap();
+        assert_eq!(parsed.worktrees()[0].folder().as_str(), "/w");
+        assert_eq!(
+            parsed.worktrees()[1].folder().as_str(),
+            "/data/lune/worktrees/app-1/feat"
+        );
+
+        let mut dup_folder = kept();
+        rows(&mut dup_folder)[1].folder = rows(&mut dup_folder)[0].folder.clone();
+        let err = read(&dup_folder).unwrap_err();
+        assert_eq!(
+            err,
+            "project bitwarden backup holds two worktrees at /w/main"
+        );
+    }
+
+    #[test]
+    fn listed_enforces_projects_max_bound() {
+        let empty_clone = |index: usize| api::Project {
+            id: u64::try_from(index + 1).unwrap(),
+            name: format!("p{index}"),
+            dir: format!("/w/p{index}"),
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: Vec::new(),
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let at_limit: Vec<api::Project> = (0..PROJECTS_MAX).map(empty_clone).collect();
+        assert_eq!(listed(&at_limit).unwrap().len(), PROJECTS_MAX);
+
+        let over_limit: Vec<api::Project> = (0..=PROJECTS_MAX).map(empty_clone).collect();
+        let err = listed(&over_limit).unwrap_err();
+        assert!(
+            err.contains(&format!("over the {PROJECTS_MAX} kept")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn ship_log_rejects_orchestrator_and_duplicate_ship_logs_and_preserves_tristate() {
+        let mut tristate = kept();
+        let first = &mut rows(&mut tristate)[0];
+        first.terminals[0].ship_log = Some(true);
+        first.terminals[1].ship_log = Some(false);
+        rows(&mut tristate)[1].terminals[0].ship_log = None;
+        let parsed = read(&tristate).unwrap();
+        let first_terms: Vec<&Terminal> = parsed.worktrees()[0].terminals().collect();
+        assert!(first_terms[0].ship_log());
+        assert_eq!(first_terms[0].ship_log_said(), Some(true));
+        assert!(!first_terms[1].ship_log());
+        assert_eq!(first_terms[1].ship_log_said(), Some(false));
+        let second_term = parsed.worktrees()[1].terminals().next().unwrap();
+        assert!(!second_term.ship_log());
+        assert_eq!(second_term.ship_log_said(), None);
+
+        let mut orch_log = kept();
+        let term = &mut rows(&mut orch_log)[0].terminals[0];
+        term.role = Some(api::TerminalRole::ProjectOrchestrator.into());
+        term.ship_log = Some(true);
+        let err = read(&orch_log).unwrap_err();
+        assert!(
+            err.contains("orchestrator terminal cannot also be a ship's log"),
+            "unexpected error: {err}"
+        );
+
+        let mut two_logs = kept();
+        let first = &mut rows(&mut two_logs)[0];
+        first.terminals[0].ship_log = Some(true);
+        first.terminals[1].ship_log = Some(true);
+        let err = read(&two_logs).unwrap_err();
+        assert!(
+            err.contains("holds more than one ship's log"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn worktree_rejects_flow_with_zero_or_mismatched_worktree_id() {
+        let flow = |worktree_id: u64| api::FlowSummary {
+            worktree: worktree_id,
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            harness: api::Harness::ClaudeCode.into(),
+            step_number: 1,
+            step_total: 2,
+            stage_label: "implement".to_owned(),
+            badge: "running".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            ..api::FlowSummary::default()
+        };
+
+        let mut valid = kept();
+        rows(&mut valid)[0].flow = Some(flow(11));
+        assert!(read(&valid).is_ok());
+
+        let mut zero_owner = kept();
+        rows(&mut zero_owner)[0].flow = Some(flow(0));
+        let err = read(&zero_owner).unwrap_err();
+        assert!(
+            err.contains("flow has no worktree"),
+            "unexpected error: {err}"
+        );
+
+        let mut wrong_owner = kept();
+        rows(&mut wrong_owner)[0].flow = Some(flow(12));
+        let err = read(&wrong_owner).unwrap_err();
+        assert!(
+            err.contains("flow belongs to worktree"),
+            "unexpected error: {err}"
         );
     }
 }

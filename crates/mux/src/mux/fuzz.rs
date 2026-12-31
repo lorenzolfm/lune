@@ -880,6 +880,7 @@ impl Harness {
             colours,
             runs_in,
             scroll_frames,
+            client_session_id: None,
         };
         let (out, going) = viewer_channel();
         let (gone, let_go) = oneshot::channel();
@@ -997,7 +998,7 @@ impl Harness {
         } else {
             self.pick_terminal_key(rng)
         };
-        let result = self.mux.typed(client, key);
+        let result = self.mux.typed(client, key, None);
         if self.ended.is_some() {
             assert_eq!(result.err().expect("ended refuses").code(), Code::NotFound);
             return;

@@ -273,6 +273,7 @@ impl ShownView {
                 grid.scrollback = delta.scrollback;
                 Ok(grid)
             }
+            Framed::Pending { .. } => Err(framed),
             ended @ (Framed::Closed | Framed::Lost { .. } | Framed::Refused { .. }) => Err(ended),
         }
     }
@@ -292,6 +293,9 @@ fn found<T>(
     loop {
         let waited = format!("{what}, not only {:?}", view.grid.as_ref().map(texts));
         let framed = phone.block_on(patience.awaited(waited, view.view.next()));
+        if matches!(framed, Framed::Pending { .. }) {
+            continue;
+        }
         match view.apply(framed) {
             Ok(grid) => {
                 if let Some(found) = find(grid) {
@@ -329,7 +333,7 @@ fn ends(phone: &Phone, view: &TerminalView, what: &str) -> Framed {
     let patience = Patience::begun();
     loop {
         match phone.block_on(patience.awaited(what, view.next())) {
-            Framed::Shown { .. } | Framed::Changed { .. } => {}
+            Framed::Shown { .. } | Framed::Changed { .. } | Framed::Pending { .. } => {}
             ended @ (Framed::Closed | Framed::Lost { .. } | Framed::Refused { .. }) => {
                 return ended;
             }

@@ -248,6 +248,13 @@ struct MachineReorder {
 }
 
 struct ReachWords: View {
+    enum UnreachedPresentation: Equatable {
+        case retryable
+        case retrying
+        case relayManaged
+        case errorOnly
+    }
+
     let reached: Reached
     let via: String
     let showsRetry: Bool
@@ -263,6 +270,19 @@ struct ReachWords: View {
 
     func showsInlineRetry(directReach: Reached?) -> Bool {
         showsRetry && MachineReachability.canReconnect(reached, directReach: directReach)
+    }
+
+    func unreachedPresentation(directReach: Reached?) -> UnreachedPresentation {
+        switch directReach {
+        case .unreached:
+            showsRetry ? .retryable : .errorOnly
+        case .reaching:
+            .retrying
+        case .reached:
+            .relayManaged
+        case nil:
+            .errorOnly
+        }
     }
 
     @discardableResult
@@ -291,19 +311,22 @@ struct ReachWords: View {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                let directReach = luned.directReach(via: via)
-                if case .unreached? = directReach {
+                switch unreachedPresentation(directReach: luned.directReach(via: via)) {
+                case .retryable:
                     ErrorNotice(
                         explained.summary,
-                        retry: showsInlineRetry(directReach: directReach)
-                            ? {
-                                triggerInlineRetry(using: luned, sensory: sensory)
-                            } : nil
+                        retry: {
+                            triggerInlineRetry(using: luned, sensory: sensory)
+                        }
                     )
-                } else {
+                case .retrying:
+                    ErrorNotice(explained.summary, retry: {}, retryStatus: .retrying)
+                case .relayManaged:
                     ErrorNotice(explained.summary)
                     Text("\(via) manages this connection and retries automatically.")
                         .foregroundStyle(Palette.mute)
+                case .errorOnly:
+                    ErrorNotice(explained.summary)
                 }
                 if let detail = explained.detail {
                     DisclosureGroup(isExpanded: $showingDetails) {

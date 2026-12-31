@@ -84,7 +84,7 @@ let
   }
   // (if untestedBins == [ ] then { ignores = [ "**" ]; } else { files = untestedBins; });
 in
-if members == [ "crates/*" ] && exclude == [ ] then
+if members == [ "crates/*" ] && exclude == [ "vendor/tinyasr" ] then
   builtins.toJSON rule
 else
   throw "nix/bin-test-rules.nix: Cargo.toml workspace members changed; update nix/bin-test-rules.nix"

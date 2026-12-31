@@ -114,6 +114,7 @@ service Daemon {
   rpc RemoveAutomation(RemoveAutomationRequest) returns (RemoveAutomationResponse);
   rpc RunAutomationNow(RunAutomationNowRequest) returns (RunAutomationNowResponse);
   rpc ListAutomationRuns(ListAutomationRunsRequest) returns (ListAutomationRunsResponse);
+  rpc ShowAutomationRun(ShowAutomationRunRequest) returns (ShowAutomationRunResponse);
   rpc GitStatus(GitStatusRequest) returns (GitStatusResponse);
   rpc GitStage(GitStageRequest) returns (GitStageResponse);
   rpc GitCommit(GitCommitRequest) returns (stream GitCommitResponse);
@@ -3479,6 +3480,15 @@ message ListAutomationRunsRequest {
 
 message ListAutomationRunsResponse {
   repeated AutomationRun runs = 1;
+}
+
+message ShowAutomationRunRequest {
+  On on = 1;
+  string run_id = 2;
+}
+
+message ShowAutomationRunResponse {
+  AutomationRun run = 1;
 }
 
 message ListWorktreeFilesRequest {

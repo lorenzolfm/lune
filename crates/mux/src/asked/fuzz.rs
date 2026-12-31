@@ -218,6 +218,7 @@ fn corpus() -> Vec<Vec<u8>> {
             }),
             runs_in: Some(valid_key()),
             scroll_frames: true,
+            client_session_id: Some("fuzz-session".to_owned()),
         })),
     }
     .encode_to_vec();
@@ -272,6 +273,7 @@ fn corpus() -> Vec<Vec<u8>> {
             event: Some(api::from_viewer::Event::Typed(api::Typed {
                 terminal: Some(valid_key()),
                 event: Some(typed_event),
+                seq: Some(1),
             })),
         }
         .encode_to_vec();
@@ -489,7 +491,7 @@ fn fuzz_all_requests(seed: u64, iteration: usize, bytes: &[u8]) {
             if let Ok(heard) = heard {
                 match heard {
                     ViewerHeard::Showing(keys) => assert!(keys.len() <= SHOWN_MAX),
-                    ViewerHeard::Typed(_, input) => assert_input_bounds(&input, wire_len),
+                    ViewerHeard::Typed(_, input, _) => assert_input_bounds(&input, wire_len),
                 }
             }
         }

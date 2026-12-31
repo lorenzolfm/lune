@@ -53,6 +53,17 @@ impl Outgoing {
     }
 
     #[must_use]
+    pub fn dismiss_failure(&self) -> Outgoing {
+        let next = match self {
+            Outgoing::Failed { .. } => Outgoing::Typing,
+            Outgoing::Typing | Outgoing::Sending { .. } | Outgoing::Sent { .. } => self.clone(),
+        };
+        assert!(!matches!(next, Outgoing::Failed { .. }));
+        assert_eq!(self.locked(), next.locked());
+        next
+    }
+
+    #[must_use]
     pub fn locked(&self) -> bool {
         matches!(self, Outgoing::Sending { .. })
     }
@@ -154,6 +165,20 @@ mod tests {
             }
         );
         assert_eq!(again.arrived().moved_on(), Outgoing::Typing);
+    }
+
+    #[test]
+    fn dismiss_failure_clears_only_failed_state() {
+        let typing = Outgoing::Typing;
+        let going = sending("yes");
+        let sent = going.arrived();
+        let failed = going.unsent("offline".to_owned());
+
+        assert_eq!(typing.dismiss_failure(), Outgoing::Typing);
+        assert_eq!(going.dismiss_failure(), going);
+        assert_eq!(sent.dismiss_failure(), sent);
+        assert_eq!(failed.dismiss_failure(), Outgoing::Typing);
+        assert_eq!(failed.dismiss_failure().dismiss_failure(), Outgoing::Typing);
     }
 
     #[test]

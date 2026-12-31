@@ -261,3 +261,102 @@ struct DynamicTypeTests {
             .sizeThatFits(in: bounds)
     }
 }
+
+extension DynamicTypeTests {
+    @Test func flowBadgeReflowsAtAccessibilityDynamicType() {
+        let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
+        let withHarnesses = FlowBadge(
+            flow: sampleFlow(
+                harness: .claudeCode,
+                harnessNext: .codex,
+                badge: "Waiting for GitHub review",
+                state: .waitingForGithub))
+        let withoutHarnesses = FlowBadge(
+            flow: sampleFlow(
+                harness: nil,
+                harnessNext: nil,
+                badge: "Waiting for GitHub review",
+                state: .waitingForGithub))
+        let barePill = StatusPill(
+            "Waiting for GitHub review",
+            hue: flowHue(state: .waitingForGithub))
+
+        let narrowStandard = fittedSize(of: withHarnesses, at: .large, in: narrowBounds)
+        let narrowAccessibility = fittedSize(
+            of: withHarnesses, at: .accessibility5, in: narrowBounds)
+        let wideStandardWithHarnesses = fittedSize(of: withHarnesses, at: .large, in: wideBounds)
+        let wideStandardWithoutHarnesses = fittedSize(
+            of: withoutHarnesses, at: .large, in: wideBounds)
+        let wideAccessibilityWithHarnesses = fittedSize(
+            of: withHarnesses, at: .accessibility5, in: wideBounds)
+        let wideAccessibilityWithoutHarnesses = fittedSize(
+            of: withoutHarnesses, at: .accessibility5, in: wideBounds)
+        let wideStandardPill = fittedSize(of: barePill, at: .large, in: wideBounds)
+        let wideAccessibilityPill = fittedSize(of: barePill, at: .accessibility5, in: wideBounds)
+
+        #expect(narrowStandard.width <= narrowBounds.width)
+        #expect(narrowStandard.height > 0)
+        #expect(narrowAccessibility.width <= narrowBounds.width)
+        #expect(narrowAccessibility.height > narrowStandard.height)
+        #expect(wideStandardWithHarnesses.height == wideStandardWithoutHarnesses.height)
+        #expect(wideStandardWithHarnesses.width > wideStandardWithoutHarnesses.width)
+        #expect(wideAccessibilityWithHarnesses.height > wideAccessibilityWithoutHarnesses.height)
+        #expect(wideStandardWithoutHarnesses.height == wideStandardPill.height)
+        #expect(wideAccessibilityWithoutHarnesses.height == wideAccessibilityPill.height)
+    }
+
+    @Test func statusPillWrapsMultiWordLabelAndKeepsSingleWordCompact() {
+        let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let wideBounds = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
+        let multiWord = StatusPill("Waiting for GitHub review", hue: .yellow)
+
+        let narrowStandard = fittedSize(of: multiWord, at: .large, in: narrowBounds)
+        let narrowAccessibility = fittedSize(of: multiWord, at: .accessibility5, in: narrowBounds)
+        let wideAccessibility = fittedSize(of: multiWord, at: .accessibility5, in: wideBounds)
+
+        #expect(narrowStandard.width <= narrowBounds.width)
+        #expect(narrowStandard.height > 0)
+        #expect(narrowAccessibility.width <= narrowBounds.width)
+        #expect(narrowAccessibility.height > narrowStandard.height)
+        #expect(narrowAccessibility.height > wideAccessibility.height)
+
+        let singleWordPills = [StatusPill.new, StatusPill("Busy", hue: .yellow)]
+        for pill in singleWordPills {
+            let narrow = fittedSize(of: pill, at: .large, in: narrowBounds)
+            let wide = fittedSize(of: pill, at: .large, in: wideBounds)
+            #expect(narrow.width <= narrowBounds.width)
+            #expect(narrow.height > 0)
+            #expect(narrow.height == wide.height)
+        }
+    }
+
+    private func sampleFlow(
+        harness: Harness?,
+        harnessNext: Harness?,
+        badge: String,
+        state: FlowState
+    ) -> Flow {
+        Flow(
+            harness: harness,
+            harnessNext: harnessNext,
+            flowName: "pr",
+            title: nil,
+            progress: "1/3",
+            activeView: nil,
+            since: nil,
+            badge: badge,
+            state: state,
+            detail: nil,
+            awaitingIdle: nil,
+            limitResetsAt: nil,
+            controls: [],
+            interactive: false,
+            overnight: false,
+            pendingLandHold: nil,
+            landHoldEditable: false,
+            upNext: nil,
+            startAfter: nil,
+            landAfter: nil)
+    }
+}
