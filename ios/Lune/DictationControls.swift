@@ -1,6 +1,15 @@
 import SwiftUI
 import UIKit
 
+extension DictationSensoryCue.Kind {
+    var sensoryFeedback: SensoryFeedback {
+        switch self {
+        case .listening, .stopped: .impact(weight: .light)
+        case .error: .error
+        }
+    }
+}
+
 struct DictationButton: View {
     let dictation: VoiceDictation
     let outbox: Outbox
@@ -18,7 +27,9 @@ struct DictationButton: View {
         .buttonStyle(.borderless)
         .accessibilityHint(hint)
         .disabled(!dictation.isActive && (outbox.locked || !enabled))
-        .sensoryFeedback(.impact(weight: .light), trigger: dictation.isActive)
+        .sensoryFeedback(trigger: dictation.sensoryCue) { _, now in
+            now.kind?.sensoryFeedback
+        }
     }
 
     private var title: String {
