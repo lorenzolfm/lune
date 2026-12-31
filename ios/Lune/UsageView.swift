@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import SwiftUI
 
@@ -96,71 +97,110 @@ enum UsageEmptyState: Equatable {
     }
 }
 
+enum UsageSchedule {
+    static func activeSubscriptions(
+        _ subscriptions: [Subscription], at now: Date
+    ) -> [Subscription] {
+        subscriptions.compactMap { subscription in
+            let windows = subscription.windows.filter { window in
+                guard let reset = window.resetsAt else { return true }
+                return reset > now
+            }
+            return windows.isEmpty
+                ? nil : Subscription(harness: subscription.harness, windows: windows)
+        }
+    }
+
+    static func nextDeadline(for subscriptions: [Subscription], after now: Date) -> Date? {
+        subscriptions.lazy.flatMap(\.windows).compactMap { window -> Date? in
+            guard let reset = window.resetsAt, reset > now else { return nil }
+            return reset
+        }.min()
+    }
+
+    static func hasStaleCosts(inbox: [Agent], awayMachines: [Machine]) -> Bool {
+        let awayNames = Set(awayMachines.map(\.name))
+        return inbox.contains { awayNames.contains($0.machine) }
+    }
+}
+
 struct UsageView: View {
     let slice: UsageSlice
     @Environment(Luned.self) private var luned
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var referenceDate = Date()
 
     var body: some View {
-        TimelineView(.everyMinute) { clock in
-            let away = slice.machines.filter { !$0.reached.isReached }
-            let coverage = UsageMachineCoverage(machines: slice.machines)
-            let subscriptions = slice.subscriptions.compactMap { subscription in
-                let windows = subscription.windows.filter { window in
-                    guard let reset = window.resetsAt else { return true }
-                    return reset > clock.date
-                }
-                return windows.isEmpty
-                    ? nil : Subscription(harness: subscription.harness, windows: windows)
-            }
-            let hasStaleCosts = slice.inbox.contains { agent in
-                away.contains { $0.name == agent.machine }
-            }
-            MoonList {
-                OfflineMachinesSection(
-                    machines: away,
-                    staleFooter: !subscriptions.isEmpty || hasStaleCosts
-                        ? "Usage from offline machines may be out of date until they reconnect."
-                        : nil
-                )
-                if subscriptions.isEmpty {
-                    let empty = UsageEmptyState.subscriptions(coverage)
-                    Section("Subscriptions") {
-                        ContentUnavailableView {
-                            Label(empty.title, systemImage: empty.systemImage)
-                        } description: {
-                            Text(empty.description)
-                        }
-                    }
-                }
-                ForEach(subscriptions, id: \.harness) { subscription in
-                    Section {
-                        ForEach(subscription.windows, id: \.label) { window in
-                            WindowRow(window: window)
-                        }
-                    } header: {
-                        Label(
-                            subscription.harness.title,
-                            systemImage: "gauge.with.dots.needle.50percent"
-                        )
-                        .textCase(nil)
-                    }
-                }
-                Section("Session cost · USD") {
-                    if slice.inbox.isEmpty {
-                        let empty = UsageEmptyState.sessionCosts(coverage)
-                        ContentUnavailableView {
-                            Label(empty.title, systemImage: empty.systemImage)
-                        } description: {
-                            Text(empty.description)
-                        }
-                    } else {
-                        ForEach(slice.inbox, id: \.identity) { agent in
-                            CostRow(agent: agent)
-                        }
+        let away = slice.machines.filter { !$0.reached.isReached }
+        let coverage = UsageMachineCoverage(machines: slice.machines)
+        let subscriptions = UsageSchedule.activeSubscriptions(
+            slice.subscriptions, at: referenceDate)
+        let nextDeadline = UsageSchedule.nextDeadline(
+            for: slice.subscriptions, after: referenceDate)
+        let hasStaleCosts = UsageSchedule.hasStaleCosts(
+            inbox: slice.inbox, awayMachines: away)
+        MoonList {
+            OfflineMachinesSection(
+                machines: away,
+                staleFooter: !subscriptions.isEmpty || hasStaleCosts
+                    ? "Usage from offline machines may be out of date until they reconnect."
+                    : nil
+            )
+            if subscriptions.isEmpty {
+                let empty = UsageEmptyState.subscriptions(coverage)
+                Section("Subscriptions") {
+                    ContentUnavailableView {
+                        Label(empty.title, systemImage: empty.systemImage)
+                    } description: {
+                        Text(empty.description)
                     }
                 }
             }
-            .refreshable { await luned.refresh() }
+            ForEach(subscriptions, id: \.harness) { subscription in
+                Section {
+                    ForEach(subscription.windows, id: \.label) { window in
+                        WindowRow(window: window)
+                    }
+                } header: {
+                    Label(
+                        subscription.harness.title,
+                        systemImage: "gauge.with.dots.needle.50percent"
+                    )
+                    .textCase(nil)
+                }
+            }
+            Section("Session cost · USD") {
+                if slice.inbox.isEmpty {
+                    let empty = UsageEmptyState.sessionCosts(coverage)
+                    ContentUnavailableView {
+                        Label(empty.title, systemImage: empty.systemImage)
+                    } description: {
+                        Text(empty.description)
+                    }
+                } else {
+                    ForEach(slice.inbox, id: \.identity) { agent in
+                        CostRow(agent: agent)
+                    }
+                }
+            }
+        }
+        .refreshable {
+            referenceDate = Date()
+            await luned.refresh()
+        }
+        .task(id: nextDeadline) {
+            guard let deadline = nextDeadline else { return }
+            let delay = max(0, deadline.timeIntervalSinceNow)
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            guard !Task.isCancelled else { return }
+            referenceDate = max(Date(), deadline)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                referenceDate = Date()
+            }
         }
         .announceOfflineMachines(slice.machines)
     }

@@ -69,6 +69,50 @@ enum FlowsEmptyState: Equatable {
     }
 }
 
+struct FlowsStaleStatus: Equatable {
+    let flows: Bool
+    let overnight: Bool
+}
+
+enum FlowsSchedule {
+    static let doneVisibilityInterval: TimeInterval = 86_400
+
+    static func isVisible(_ entry: FlowEntry, at now: Date) -> Bool {
+        guard entry.flow.state.group == .done, let since = entry.flow.since else {
+            return true
+        }
+        return now.timeIntervalSince(since) <= doneVisibilityInterval
+    }
+
+    static func visibleFlows(_ flows: [FlowEntry], at now: Date) -> [FlowEntry] {
+        flows.filter { isVisible($0, at: now) }
+    }
+
+    static func nextDeadline(for flows: [FlowEntry], after now: Date) -> Date? {
+        flows.lazy.compactMap { entry -> Date? in
+            guard entry.flow.state.group == .done,
+                let since = entry.flow.since,
+                now.timeIntervalSince(since) <= doneVisibilityInterval
+            else {
+                return nil
+            }
+            return since.addingTimeInterval(doneVisibilityInterval)
+        }.min()
+    }
+
+    static func staleStatus(
+        visibleFlows: [FlowEntry],
+        overnightEntries: [OvernightQueueEntry],
+        awayMachines: [Machine]
+    ) -> FlowsStaleStatus {
+        let awayNames = Set(awayMachines.map(\.name))
+        return FlowsStaleStatus(
+            flows: visibleFlows.contains { awayNames.contains($0.machine) },
+            overnight: overnightEntries.contains { awayNames.contains($0.machine) }
+        )
+    }
+}
+
 struct FlowsView: View {
     let slice: FlowsSlice
     @Environment(Luned.self) private var luned
@@ -80,180 +124,189 @@ struct FlowsView: View {
     @State private var failed: ActionFailure?
     @State private var sensory = SensoryCue()
     @State private var surface = UUID()
+    @State private var referenceDate = Date()
 
     var body: some View {
-        TimelineView(.everyMinute) { clock in
-            let away = slice.machines.filter { !$0.reached.isReached }
-            let visible = slice.flows.filter { entry in
-                guard entry.flow.state.group == .done, let since = entry.flow.since else {
-                    return true
-                }
-                return clock.date.timeIntervalSince(since) <= 86_400
-            }
-            let groups = Dictionary(grouping: visible, by: \.flow.state.group)
-            let overnight = overnightCoordinator.entries(for: slice.machines)
-            let overnightFailures = overnightCoordinator.failures(for: slice.machines)
-            let hasStaleFlows = visible.contains { entry in
-                away.contains { $0.name == entry.machine }
-            }
-            let hasStaleOvernight = overnight.contains { entry in
-                away.contains { $0.name == entry.machine }
-            }
-            let emptyState = FlowsEmptyState(
-                hasVisibleFlows: !visible.isEmpty,
-                hasOvernight: !overnight.isEmpty,
-                hasOvernightFailures: !overnightFailures.isEmpty,
-                isLoadingOvernight: overnightCoordinator.isLoading(for: slice.machines),
-                hasAwayMachines: !away.isEmpty
+        let away = slice.machines.filter { !$0.reached.isReached }
+        let visible = FlowsSchedule.visibleFlows(slice.flows, at: referenceDate)
+        let nextDeadline = FlowsSchedule.nextDeadline(for: slice.flows, after: referenceDate)
+        let groups = Dictionary(grouping: visible, by: \.flow.state.group)
+        let overnight = overnightCoordinator.entries(for: slice.machines)
+        let overnightFailures = overnightCoordinator.failures(for: slice.machines)
+        let stale = FlowsSchedule.staleStatus(
+            visibleFlows: visible,
+            overnightEntries: overnight,
+            awayMachines: away
+        )
+        let emptyState = FlowsEmptyState(
+            hasVisibleFlows: !visible.isEmpty,
+            hasOvernight: !overnight.isEmpty,
+            hasOvernightFailures: !overnightFailures.isEmpty,
+            isLoadingOvernight: overnightCoordinator.isLoading(for: slice.machines),
+            hasAwayMachines: !away.isEmpty
+        )
+        MoonList {
+            OfflineMachinesSection(
+                machines: away,
+                staleFooter: MachineReachability.flowsStaleFooter(
+                    hasStaleFlows: stale.flows,
+                    hasStaleOvernight: stale.overnight)
             )
-            MoonList {
-                OfflineMachinesSection(
-                    machines: away,
-                    staleFooter: MachineReachability.flowsStaleFooter(
-                        hasStaleFlows: hasStaleFlows,
-                        hasStaleOvernight: hasStaleOvernight)
-                )
-                switch emptyState {
-                case .none:
-                    EmptyView()
-                case .loadingOvernight:
-                    Section {
-                        LabeledProgressView("Loading overnight queue")
-                    }
-                case .noRecentFlows:
-                    Section {
-                        ContentUnavailableView {
-                            Label("No recent flows", systemImage: "arrow.triangle.branch")
-                        } description: {
-                            Text("Start a flow from a worktree in Work.")
-                        }
-                    }
-                case .incomplete:
-                    Section {
-                        ContentUnavailableView {
-                            Label(
-                                "Flow status incomplete",
-                                systemImage: "wifi.exclamationmark")
-                        } description: {
-                            Text("Active flows will appear here when machines reconnect.")
-                        }
+            switch emptyState {
+            case .none:
+                EmptyView()
+            case .loadingOvernight:
+                Section {
+                    LabeledProgressView("Loading overnight queue")
+                }
+            case .noRecentFlows:
+                Section {
+                    ContentUnavailableView {
+                        Label("No recent flows", systemImage: "arrow.triangle.branch")
+                    } description: {
+                        Text("Start a flow from a worktree in Work.")
                     }
                 }
-                ForEach(FlowGroup.allCases, id: \.self) { group in
-                    if let rows = groups[group] {
-                        Section {
-                            ForEach(rows, id: \.seat) { entry in
-                                FlowRow(
-                                    entry: entry, now: clock.date,
-                                    busy: flowCoordinator.isBusy(entry.seat),
-                                    perform: { control, harness in
-                                        flowCoordinator.request(
-                                            control,
-                                            harness: harness,
-                                            on: FlowControlTarget(entry: entry),
-                                            in: luned,
-                                            feedback: flowFeedback(
-                                                failureTitle: FlowControlFeedback
-                                                    .updateFailureTitle)
-                                        )
-                                    },
-                                    onEditHold: {
-                                        flowCoordinator.beginHoldEdit(
-                                            on: FlowControlTarget(entry: entry))
-                                    },
-                                    onClearHold: {
-                                        flowCoordinator.clearHold(
-                                            of: FlowControlTarget(entry: entry),
-                                            in: luned,
-                                            feedback: flowFeedback(
-                                                failureTitle: FlowControlFeedback
-                                                    .updateFailureTitle)
-                                        )
-                                    },
-                                    onMoveFlow: { target in
-                                        flowCoordinator.moveFlow(
-                                            FlowControlTarget(entry: entry),
-                                            to: target,
-                                            in: luned,
-                                            feedback: flowFeedback(
-                                                failureTitle: FlowControlFeedback
-                                                    .updateFailureTitle)
-                                        )
-                                    },
-                                    onClearStartAfter: {
-                                        flowCoordinator.clearStartAfter(
-                                            of: FlowControlTarget(entry: entry),
-                                            in: luned,
-                                            feedback: flowFeedback(
-                                                failureTitle: FlowControlFeedback
-                                                    .updateFailureTitle)
-                                        )
-                                    }
-                                )
-                            }
-                        } header: {
-                            InboxSectionHeader(
-                                title: group.rawValue, count: rows.count,
-                                hue: group == .needsYou ? .accent : .mute)
-                        }
+            case .incomplete:
+                Section {
+                    ContentUnavailableView {
+                        Label(
+                            "Flow status incomplete",
+                            systemImage: "wifi.exclamationmark")
+                    } description: {
+                        Text("Active flows will appear here when machines reconnect.")
                     }
                 }
-                OvernightQueueSection(
-                    entries: overnight,
-                    failures: overnightFailures,
-                    reachedMachines: Set(reachedMachines),
-                    loadingMachines: overnightCoordinator.loading,
-                    busyOrders: overnightCoordinator.busyOrders,
-                    pruningMachines: overnightCoordinator.pruningMachines,
-                    onRemove: { machine, order in
-                        let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
-                        guard
-                            order.isRemoveEnabled(
-                                reached: luned.isMachineReached(machine),
-                                busy: overnightCoordinator.busyOrders.contains(key))
-                        else { return }
-                        confirmation = .removeOvernightOrder(
-                            "#\(order.issueNumber) · \(order.repository)",
-                            on: machine
-                        ) {
-                            overnightCoordinator.remove(
-                                order,
-                                on: machine,
-                                in: luned,
-                                feedback: flowFeedback(
-                                    failureTitle: "Couldn’t update overnight queue")
+            }
+            ForEach(FlowGroup.allCases, id: \.self) { group in
+                if let rows = groups[group] {
+                    Section {
+                        ForEach(rows, id: \.seat) { entry in
+                            FlowRow(
+                                entry: entry,
+                                busy: flowCoordinator.isBusy(entry.seat),
+                                perform: { control, harness in
+                                    flowCoordinator.request(
+                                        control,
+                                        harness: harness,
+                                        on: FlowControlTarget(entry: entry),
+                                        in: luned,
+                                        feedback: flowFeedback(
+                                            failureTitle: FlowControlFeedback
+                                                .updateFailureTitle)
+                                    )
+                                },
+                                onEditHold: {
+                                    flowCoordinator.beginHoldEdit(
+                                        on: FlowControlTarget(entry: entry))
+                                },
+                                onClearHold: {
+                                    flowCoordinator.clearHold(
+                                        of: FlowControlTarget(entry: entry),
+                                        in: luned,
+                                        feedback: flowFeedback(
+                                            failureTitle: FlowControlFeedback
+                                                .updateFailureTitle)
+                                    )
+                                },
+                                onMoveFlow: { target in
+                                    flowCoordinator.moveFlow(
+                                        FlowControlTarget(entry: entry),
+                                        to: target,
+                                        in: luned,
+                                        feedback: flowFeedback(
+                                            failureTitle: FlowControlFeedback
+                                                .updateFailureTitle)
+                                    )
+                                },
+                                onClearStartAfter: {
+                                    flowCoordinator.clearStartAfter(
+                                        of: FlowControlTarget(entry: entry),
+                                        in: luned,
+                                        feedback: flowFeedback(
+                                            failureTitle: FlowControlFeedback
+                                                .updateFailureTitle)
+                                    )
+                                }
                             )
                         }
-                    },
-                    onPrune: { machine, count in
-                        guard count > 0,
-                            MachineReachability.canMutate(
-                                reached: luned.isMachineReached(machine),
-                                busy: overnightCoordinator.pruningMachines.contains(machine))
-                        else { return }
-                        confirmation = .clearOvernightOrders(count: count, on: machine) {
-                            overnightCoordinator.prune(
-                                on: machine,
-                                in: luned,
-                                feedback: flowFeedback(
-                                    failureTitle: "Couldn’t update overnight queue")
-                            )
-                        }
-                    },
-                    onRetry: { machine in
-                        overnightCoordinator.retry(
-                            on: machine,
+                    } header: {
+                        InboxSectionHeader(
+                            title: group.rawValue, count: rows.count,
+                            hue: group == .needsYou ? .accent : .mute)
+                    }
+                }
+            }
+            OvernightQueueSection(
+                entries: overnight,
+                failures: overnightFailures,
+                reachedMachines: Set(reachedMachines),
+                loadingMachines: overnightCoordinator.loading,
+                busyOrders: overnightCoordinator.busyOrders,
+                pruningMachines: overnightCoordinator.pruningMachines,
+                onRemove: { machine, order in
+                    let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
+                    guard
+                        order.isRemoveEnabled(
                             reached: luned.isMachineReached(machine),
+                            busy: overnightCoordinator.busyOrders.contains(key))
+                    else { return }
+                    confirmation = .removeOvernightOrder(
+                        "#\(order.issueNumber) · \(order.repository)",
+                        on: machine
+                    ) {
+                        overnightCoordinator.remove(
+                            order,
+                            on: machine,
                             in: luned,
-                            announcements: announcements,
-                            onSensory: { sensory.fire($0) }
+                            feedback: flowFeedback(
+                                failureTitle: "Couldn’t update overnight queue")
                         )
                     }
-                )
+                },
+                onPrune: { machine, count in
+                    guard count > 0,
+                        MachineReachability.canMutate(
+                            reached: luned.isMachineReached(machine),
+                            busy: overnightCoordinator.pruningMachines.contains(machine))
+                    else { return }
+                    confirmation = .clearOvernightOrders(count: count, on: machine) {
+                        overnightCoordinator.prune(
+                            on: machine,
+                            in: luned,
+                            feedback: flowFeedback(
+                                failureTitle: "Couldn’t update overnight queue")
+                        )
+                    }
+                },
+                onRetry: { machine in
+                    overnightCoordinator.retry(
+                        on: machine,
+                        reached: luned.isMachineReached(machine),
+                        in: luned,
+                        announcements: announcements,
+                        onSensory: { sensory.fire($0) }
+                    )
+                }
+            )
+        }
+        .refreshable {
+            referenceDate = Date()
+            await luned.refresh()
+            await loadOvernightQueues(on: reachedMachines)
+        }
+        .task(id: nextDeadline) {
+            guard let deadline = nextDeadline else { return }
+            let delay = max(0, deadline.timeIntervalSinceNow)
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
             }
-            .refreshable {
-                await luned.refresh()
-                await loadOvernightQueues(on: reachedMachines)
+            guard !Task.isCancelled else { return }
+            referenceDate = max(Date(), deadline.addingTimeInterval(0.001))
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                referenceDate = Date()
             }
         }
         .onAppear {
@@ -277,7 +330,9 @@ struct FlowsView: View {
         .sensoryCue(sensory)
         .announceOfflineMachines(slice.machines, surface: surface)
     }
+}
 
+extension FlowsView {
     private func flowFeedback(failureTitle: String) -> FlowControlFeedback {
         FlowControlFeedback(
             announcements: announcements,
