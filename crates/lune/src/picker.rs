@@ -10263,8 +10263,8 @@ impl Picker {
                             (Hint::Tab, BrowseKind::Projects.next().title()),
                         ];
                         if self.selected_open_project().is_some() {
-                            hints.push((Hint::Ctrl('f'), "Filter"));
                             hints.push((Hint::Ctrl('r'), "Rename"));
+                            hints.push((Hint::Ctrl('f'), "Filter"));
                         }
                         hints.push((Hint::Esc, "Close"));
                         hints
@@ -20174,6 +20174,10 @@ mod tests {
             assert!(
                 !line.contains(">/<"),
                 "bare keycaps on Projects at {width} cols: {line:?}"
+            );
+            assert!(
+                line.contains("<Ctrl r>") && line.contains("Rename"),
+                "missing Rename on Projects at {width} cols: {line:?}"
             );
             assert!(
                 line.contains("<ESC>") && line.contains("Close"),
