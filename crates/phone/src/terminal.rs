@@ -1,6 +1,8 @@
 use std::borrow::Cow;
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::num::{NonZeroU16, NonZeroU64};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,7 +53,9 @@ const HOLD_TRANSITIONS_MAX: usize = HOLD_EVENTS_MAX + 1;
 const NEXT_ATTEMPTS_MAX: usize = 2;
 
 const _: () = assert!(FIRST_WORDS <= SAID_HELD);
+const _: () = assert!(SAID_HELD <= u32::MAX as usize);
 const _: () = assert!(UNACKED_PASTE_BYTES_MAX >= PASTED_BYTES_MAX);
+const _: () = assert!(!INPUT_STALL_AFTER.is_zero());
 const _: () = assert!(INPUT_SESSIONS_MAX > 0);
 const _: () = assert!(SIZE_SAID_HELD > 1);
 const _: () = assert!(PASTED_BYTES_MAX < lune_protocol::CLIPBOARD_BYTES_MAX);
@@ -325,11 +329,13 @@ static NEXT_PHONE_SESSION: AtomicU64 = AtomicU64::new(1);
 
 fn new_phone_session_id() -> String {
     let id = NEXT_PHONE_SESSION.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    format!("phone-{pid}-{id}-{nanos:x}")
+    let hi = RandomState::new().build_hasher().finish();
+    let lo = RandomState::new().build_hasher().finish();
+    let session = format!("phone-{hi:016x}{lo:016x}-{id:x}");
+    assert_ne!(session, "");
+    assert!(session.len() <= lune_protocol::CLIENT_SESSION_ID_BYTES_MAX);
+    assert!(!session.chars().any(char::is_control));
+    session
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,7 +411,10 @@ impl InputReplay {
                 "unacknowledged paste buffer is full; wait for reconnect",
             ));
         }
-        let next = self.next_seq.saturating_add(1).max(1);
+        let next = self
+            .next_seq
+            .checked_add(1)
+            .expect("sequence number fits in u64");
         let seq = NonZeroU64::new(next).expect("sequence number is non-zero");
         self.next_seq = next;
         self.pending.push_back(SequencedWord {
@@ -431,8 +440,10 @@ impl InputReplay {
                 .paste_bytes
                 .saturating_sub(Self::paste_bytes(&dropped.event));
         }
+        assert!(self.pending.len() <= SAID_HELD);
+        assert!(self.paste_bytes <= UNACKED_PASTE_BYTES_MAX);
         if self.reported_pending > 0 {
-            let count = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
+            let count = self.pending_count();
             if count != self.reported_pending {
                 self.reported_pending = count;
                 return Some(count);
@@ -459,7 +470,7 @@ impl InputReplay {
         if self.ack_support == AckSupport::Unsupported {
             return None;
         }
-        let count = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
+        let count = self.pending_count();
         if count == 0 || count == self.reported_pending {
             return None;
         }
@@ -479,7 +490,7 @@ impl InputReplay {
         if !stalled {
             return None;
         }
-        let count = u32::try_from(self.pending.len()).unwrap_or(u32::MAX);
+        let count = self.pending_count();
         if count != self.reported_pending {
             self.reported_pending = count;
             return Some(count);
@@ -494,7 +505,7 @@ impl InputReplay {
     }
 
     fn pending_count(&self) -> u32 {
-        u32::try_from(self.pending.len()).unwrap_or(u32::MAX)
+        u32::try_from(self.pending.len()).expect("pending count fits in u32")
     }
 
     fn replay_words(&self, terminal: mux::TerminalKey) -> Vec<api::FramesRequest> {
@@ -1064,9 +1075,17 @@ struct Shown {
 }
 
 enum Seen {
-    Opening,
+    Opening { pending_input: Option<u32> },
     Shown(Shown),
     Ended(End),
+}
+
+impl Seen {
+    fn opening() -> Seen {
+        Seen::Opening {
+            pending_input: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1117,6 +1136,11 @@ impl Painter {
     fn apply_whole(seen: &mut Seen, meta: FrameMeta, rows: Vec<Row>) {
         assert_eq!(rows.len(), usize::from(meta.size.rows.get()));
         assert!(meta.scrolled_back <= meta.scrollback);
+        let pending_input = match seen {
+            Seen::Opening { pending_input } => *pending_input,
+            Seen::Shown(shown) => shown.pending_input,
+            Seen::Ended(_) => None,
+        };
         let (foreground, background) = (MOONLIGHT.foreground, MOONLIGHT.background);
         let grid = Grid {
             width: meta.size.columns.get(),
@@ -1130,7 +1154,7 @@ impl Painter {
         *seen = Seen::Shown(Shown {
             grid,
             pending: Pending::Whole,
-            pending_input: None,
+            pending_input,
         });
     }
 
@@ -1143,7 +1167,7 @@ impl Painter {
         let (width, height) = meta.size.get();
         let shown = match seen {
             Seen::Shown(shown) if shown_size(&shown.grid) == meta.size => shown,
-            Seen::Opening | Seen::Shown(_) | Seen::Ended(_) => {
+            Seen::Opening { .. } | Seen::Shown(_) | Seen::Ended(_) => {
                 return Err(format!(
                     "a frame changes rows of a {width}x{height} screen the phone has not seen whole"
                 ));
@@ -1196,7 +1220,7 @@ impl Painter {
         let (width, height) = meta.size.get();
         let shown = match seen {
             Seen::Shown(shown) if shown_size(&shown.grid) == meta.size => shown,
-            Seen::Opening | Seen::Shown(_) | Seen::Ended(_) => {
+            Seen::Opening { .. } | Seen::Shown(_) | Seen::Ended(_) => {
                 return Err(format!(
                     "a frame scrolls rows of a {width}x{height} screen the phone has not seen whole"
                 ));
@@ -1454,6 +1478,10 @@ fn shown_packed(
 
 fn pending_input(tell: &watch::Sender<Seen>, count: u32) {
     tell.send_if_modified(|seen| match seen {
+        Seen::Opening { pending_input } => {
+            *pending_input = Some(count);
+            false
+        }
         Seen::Shown(shown) => {
             if shown.pending_input == Some(count) {
                 return false;
@@ -1461,7 +1489,7 @@ fn pending_input(tell: &watch::Sender<Seen>, count: u32) {
             shown.pending_input = Some(count);
             true
         }
-        Seen::Opening | Seen::Ended(_) => false,
+        Seen::Ended(_) => false,
     });
 }
 
@@ -1583,10 +1611,11 @@ async fn read_stream<M>(
                     biased;
                     message = frames.message() => Some(message),
                     () = &mut sleep => {
+                        let now = at.max(Instant::now());
                         let stalled = replay
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .check_stall(Instant::now());
+                            .check_stall(now);
                         if let Some(count) = stalled {
                             pending_input(tell, count);
                         }
@@ -1802,7 +1831,7 @@ impl TerminalView {
         first.push(word(mux::from_viewer::Event::Showing(showing)));
         first.extend(replayed);
         let painter = Painter::new(terminal);
-        let (tell, seen) = watch::channel(Seen::Opening);
+        let (tell, seen) = watch::channel(Seen::opening());
         let tell = Arc::new(tell);
         let telling = Arc::clone(&tell);
         let replay_wake = Arc::new(Notify::new());
@@ -1837,37 +1866,38 @@ impl TerminalView {
         if let Seen::Ended(_) = *self.tell.borrow() {
             return Err(Unanswered::refused("the terminal is shown no more"));
         }
-        let seq = self
-            .replay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(event.clone(), Instant::now())?;
+        let seq = {
+            let mut guard = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
+            let permit = match self.says.try_reserve() {
+                Ok(permit) => permit,
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    return Err(Unanswered::refused(format!(
+                        "{SAID_HELD} words to luned wait already"
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    return Err(Unanswered::refused("the terminal is shown no more"));
+                }
+            };
+            let seq = guard.push(event.clone(), Instant::now())?;
+            let typed = mux::Typed {
+                terminal: Some(self.terminal),
+                event: Some(event),
+                seq: seq.map(NonZeroU64::get),
+            };
+            permit.send(word(mux::from_viewer::Event::Typed(typed)));
+            seq
+        };
         if seq.is_some() {
             self.replay_wake.notify_one();
         }
-        let typed = mux::Typed {
-            terminal: Some(self.terminal),
-            event: Some(event),
-            seq: seq.map(NonZeroU64::get),
-        };
-        match self
-            .says
-            .try_send(word(mux::from_viewer::Event::Typed(typed)))
-        {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(Unanswered::refused(format!(
-                "{SAID_HELD} words to luned wait already"
-            ))),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err(Unanswered::refused("the terminal is shown no more"))
-            }
-        }
+        Ok(())
     }
 }
 
 fn take_framed(seen: &mut Seen) -> Option<Framed> {
     match seen {
-        Seen::Opening => None,
+        Seen::Opening { .. } => None,
         Seen::Ended(end) => Some(end.framed()),
         Seen::Shown(shown) => match std::mem::replace(&mut shown.pending, Pending::None) {
             Pending::None => shown
@@ -2249,7 +2279,7 @@ mod tests {
         fn new() -> Screen {
             Screen {
                 painter: Painter::new(key_of()),
-                seen: Seen::Opening,
+                seen: Seen::opening(),
             }
         }
 
@@ -2264,7 +2294,7 @@ mod tests {
         fn grid(&self) -> Grid {
             match &self.seen {
                 Seen::Shown(shown) => shown.grid.clone(),
-                Seen::Opening | Seen::Ended(_) => panic!("the screen shows no grid"),
+                Seen::Opening { .. } | Seen::Ended(_) => panic!("the screen shows no grid"),
             }
         }
     }
@@ -2734,7 +2764,7 @@ mod tests {
     #[test]
     fn a_frame_after_the_end_changes_nothing() {
         let painter = Painter::new(key_of());
-        let (tell, seen) = watch::channel(Seen::Opening);
+        let (tell, seen) = watch::channel(Seen::opening());
         shown(&tell, &painter, whole(1, vec![line(vec![narrow("a")])])).unwrap();
         ended(&tell, End::Closed);
         ended(
@@ -2755,7 +2785,7 @@ mod tests {
             .unwrap();
         let painter = Painter::new(key_of());
         let (tell, heard) = mpsc::channel(SAID_HELD);
-        let (tell_seen, seen) = watch::channel(Seen::Opening);
+        let (tell_seen, seen) = watch::channel(Seen::opening());
         let tell_seen = Arc::new(tell_seen);
         let reading = runtime.spawn(async {});
         let terminal = key_of();
@@ -2899,7 +2929,7 @@ mod tests {
     ) {
         let painter = Painter::new(key_of());
         let (tell, heard) = mpsc::channel(SAID_HELD);
-        let (tell_seen, seen) = watch::channel(Seen::Opening);
+        let (tell_seen, seen) = watch::channel(Seen::opening());
         let tell_seen = Arc::new(tell_seen);
         let view = TerminalView {
             terminal: key_of(),
@@ -4133,7 +4163,7 @@ mod tests {
             ..mux::PackedFrame::default()
         };
 
-        let mut seen = Seen::Opening;
+        let mut seen = Seen::opening();
         let too_many_styles = base(
             vec![mux::PackedLine {
                 ending: mux::Ending::Here.into(),
@@ -4914,8 +4944,8 @@ mod tests {
         );
 
         let painter = Painter::new(key_of());
-        let mut legacy_seen = Seen::Opening;
-        let mut packed_seen = Seen::Opening;
+        let mut legacy_seen = Seen::opening();
+        let mut packed_seen = Seen::opening();
         painter.painted(&mut legacy_seen, legacy_frame).unwrap();
         painter
             .painted_packed(&mut packed_seen, packed_frame)
@@ -4957,7 +4987,7 @@ mod tests {
             let Some(mux::to_viewer::Event::Frame(frame)) = decoded.event else {
                 panic!("legacy frame");
             };
-            let mut seen = Seen::Opening;
+            let mut seen = Seen::opening();
             painter.painted(&mut seen, frame).unwrap();
             legacy_times.push(start.lasted());
 
@@ -4966,7 +4996,7 @@ mod tests {
             let Some(mux::packed_to_viewer::Event::Frame(frame)) = decoded.event else {
                 panic!("packed frame");
             };
-            let mut seen = Seen::Opening;
+            let mut seen = Seen::opening();
             painter.painted_packed(&mut seen, frame).unwrap();
             packed_times.push(start.lasted());
         }
@@ -5055,5 +5085,82 @@ mod tests {
         assert_eq!(replay.pending_count(), 0);
         assert_eq!(replay.push(key, now).unwrap(), None);
         assert_eq!(replay.pending_count(), 0);
+    }
+
+    #[test]
+    fn say_does_not_buffer_replay_when_channel_is_full_or_closed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_painter, _tell_seen, heard, view) = test_view(&runtime);
+
+        for _ in 0..SAID_HELD {
+            view.scroll(1).unwrap();
+        }
+        assert_eq!(view.pending_input_count(), 0);
+        assert!(matches!(
+            view.typed("a", false),
+            Err(Unanswered::Refused { .. })
+        ));
+        assert_eq!(
+            view.pending_input_count(),
+            0,
+            "full outgoing channel must not leave rejected input in replay buffer"
+        );
+
+        drop(heard);
+        assert!(matches!(
+            view.typed("b", false),
+            Err(Unanswered::Refused { .. })
+        ));
+        assert_eq!(
+            view.pending_input_count(),
+            0,
+            "closed outgoing channel must not leave rejected input in replay buffer"
+        );
+    }
+
+    #[test]
+    fn pending_input_notice_survives_opening_and_whole_frame_updates() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (painter, tell_seen, _heard, view) = test_view(&runtime);
+
+        pending_input(&tell_seen, 2);
+        shown(
+            &tell_seen,
+            &painter,
+            whole(1, vec![line(vec![narrow("a")])]),
+        )
+        .unwrap();
+        assert!(matches!(
+            runtime.block_on(view.next()),
+            Framed::Shown { .. }
+        ));
+        assert_eq!(
+            runtime.block_on(view.next()),
+            Framed::Pending { count: 2 },
+            "stall notice recorded while opening must surface after first Whole frame"
+        );
+
+        pending_input(&tell_seen, 0);
+        shown(
+            &tell_seen,
+            &painter,
+            whole(1, vec![line(vec![narrow("b")])]),
+        )
+        .unwrap();
+        assert!(matches!(
+            runtime.block_on(view.next()),
+            Framed::Shown { .. }
+        ));
+        assert_eq!(
+            runtime.block_on(view.next()),
+            Framed::Pending { count: 0 },
+            "Whole frame must not wipe unread pending-input clear notification"
+        );
     }
 }

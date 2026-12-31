@@ -474,9 +474,7 @@ pub fn tag_heard(field: &str, tag: Vec<u8>) -> Result<Tag, Status> {
     Tag::parse(tag).map_err(|why| refused(field, why))
 }
 
-pub const CLIENT_SESSION_ID_BYTES_MAX: usize = 128;
-
-const _: () = assert!(CLIENT_SESSION_ID_BYTES_MAX > 0);
+pub use lune_protocol::CLIENT_SESSION_ID_BYTES_MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientSessionId(String);
@@ -487,7 +485,7 @@ impl ClientSessionId {
             return Ok(None);
         };
         if value.is_empty() {
-            return Ok(None);
+            return Err(refused(field, "is empty"));
         }
         if value.len() > CLIENT_SESSION_ID_BYTES_MAX {
             return Err(refused(
@@ -597,11 +595,10 @@ pub fn viewer_heard(message: api::FromViewer) -> Result<ViewerHeard, Status> {
                 Typed::Focus(api::Focus { focused }) => Input::Focus(focused),
                 Typed::Scroll(api::Scroll { back }) => Input::Scroll(back),
             };
-            ViewerHeard::Typed(
-                TerminalKey::parse("typed.terminal", terminal)?,
-                input,
-                seq.and_then(NonZeroU64::new),
-            )
+            let seq = seq
+                .map(|raw| NonZeroU64::new(raw).ok_or_else(|| refused("typed.seq", "is zero")))
+                .transpose()?;
+            ViewerHeard::Typed(TerminalKey::parse("typed.terminal", terminal)?, input, seq)
         }
     })
 }
@@ -1236,6 +1233,67 @@ mod tests {
         assert_eq!(
             unspecified.unwrap_err().message(),
             "mouse.press is not one of LEFT, MIDDLE or RIGHT"
+        );
+    }
+
+    #[test]
+    fn greeting_and_typed_reject_empty_session_id_and_zero_seq() {
+        let hello = |client_session_id| api::FromViewer {
+            event: Some(api::from_viewer::Event::Hello(api::Greeting {
+                colours: None,
+                runs_in: None,
+                scroll_frames: false,
+                client_session_id,
+            })),
+        };
+        assert_eq!(greeting(hello(None)).unwrap().client_session_id, None);
+        assert!(
+            greeting(hello(Some("sess-1".to_owned())))
+                .unwrap()
+                .client_session_id
+                .is_some()
+        );
+        assert_eq!(
+            greeting(hello(Some(String::new()))).unwrap_err().message(),
+            "hello.client_session_id is empty"
+        );
+        assert_eq!(
+            greeting(hello(Some("x".repeat(CLIENT_SESSION_ID_BYTES_MAX + 1))))
+                .unwrap_err()
+                .message(),
+            format!("hello.client_session_id is over {CLIENT_SESSION_ID_BYTES_MAX} bytes")
+        );
+        assert_eq!(
+            greeting(hello(Some("a\nb".to_owned())))
+                .unwrap_err()
+                .message(),
+            "hello.client_session_id has a control character"
+        );
+
+        let made_at = Some(prost_types::Timestamp {
+            seconds: 60,
+            nanos: 0,
+        });
+        let typed = |seq| api::FromViewer {
+            event: Some(api::from_viewer::Event::Typed(api::Typed {
+                terminal: Some(api::TerminalKey { id: 1, made_at }),
+                event: Some(api::typed::Event::Paste(api::Paste {
+                    text: "hi".to_owned(),
+                })),
+                seq,
+            })),
+        };
+        assert!(matches!(
+            viewer_heard(typed(None)).unwrap(),
+            ViewerHeard::Typed(_, _, None)
+        ));
+        assert!(matches!(
+            viewer_heard(typed(Some(1))).unwrap(),
+            ViewerHeard::Typed(_, _, Some(seq)) if seq.get() == 1
+        ));
+        assert_eq!(
+            viewer_heard(typed(Some(0))).unwrap_err().message(),
+            "typed.seq is zero"
         );
     }
 }

@@ -238,3 +238,35 @@ fn legacy_viewer_without_session_id_never_receives_input_ack() {
         assert_eq!(said, ["legacy-ok"]);
     });
 }
+
+#[test]
+fn sequenced_input_without_client_session_id_is_refused() {
+    run(async {
+        let server = Server::start().await;
+        let mut mux = server.client().await;
+        let terminal = new_terminal(&mut mux, shell(), b"no-session-seq", size(80, 24)).await;
+
+        let mut viewer = Viewer::new(&mut mux).await;
+        viewer.show(&[terminal]).await;
+        let _ = viewer.until_prompted(terminal.id).await;
+
+        send_sequenced(&viewer, terminal, 1, char_key('a')).await;
+
+        let patience = Patience::begun();
+        loop {
+            let event = viewer
+                .next(patience, "refusal for sequenced input without session id")
+                .await
+                .unwrap()
+                .expect("stream stays open after refusal");
+            if let api::to_viewer::Event::Refused(refused) = event {
+                assert!(
+                    refused.reason.contains("client_session_id"),
+                    "expected client_session_id refusal, got: {}",
+                    refused.reason
+                );
+                break;
+            }
+        }
+    });
+}

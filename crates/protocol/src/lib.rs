@@ -52,6 +52,10 @@ pub const CONFLICTED_NAMED_MAX: usize = 20;
 
 pub const MUX_STREAMS_MAX: u32 = 256;
 
+pub const CLIENT_SESSION_ID_BYTES_MAX: usize = 128;
+
+const _: () = assert!(CLIENT_SESSION_ID_BYTES_MAX > 0);
+
 pub const READY_BYTES_MAX: usize = 4096;
 
 const _: () = assert!(READY_BYTES_MAX >= 64);

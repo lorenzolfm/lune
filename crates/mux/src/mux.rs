@@ -453,8 +453,13 @@ impl Mux {
         )
     }
 
-    pub fn typed(&self, client: ClientId, terminal: TerminalKey) -> Result<TerminalSender, Status> {
-        self.model.read().typed(client, terminal)
+    pub fn typed(
+        &self,
+        client: ClientId,
+        terminal: TerminalKey,
+        seq: Option<std::num::NonZeroU64>,
+    ) -> Result<TerminalSender, Status> {
+        self.model.read().typed(client, terminal, seq)
     }
 
     pub fn unview(&self, client: ClientId) {
@@ -1550,11 +1555,12 @@ mod model {
             &self,
             client: ClientId,
             terminal: TerminalKey,
+            seq: Option<std::num::NonZeroU64>,
         ) -> Result<TerminalSender, Status> {
             let Model::Holds(holding) = self else {
                 return Err(no_client(client));
             };
-            holding.typed(client, terminal)
+            holding.typed(client, terminal, seq)
         }
     }
 
@@ -1846,7 +1852,12 @@ mod model {
             }
         }
 
-        fn typed(&self, client: ClientId, terminal: TerminalKey) -> Result<TerminalSender, Status> {
+        fn typed(
+            &self,
+            client: ClientId,
+            terminal: TerminalKey,
+            seq: Option<std::num::NonZeroU64>,
+        ) -> Result<TerminalSender, Status> {
             let viewing = self
                 .viewers
                 .viewing
@@ -1855,6 +1866,11 @@ mod model {
             if !viewing.shows.contains(&terminal) {
                 let not_shown = format!("terminal {} is not shown", terminal.id);
                 return Err(Status::failed_precondition(not_shown));
+            }
+            if seq.is_some() && viewing.client_session_id.is_none() {
+                return Err(Status::failed_precondition(
+                    "sequenced input requires hello.client_session_id",
+                ));
             }
             let terminal = self
                 .terminals

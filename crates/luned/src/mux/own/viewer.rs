@@ -41,6 +41,7 @@ const OUTBOX_SLACK: usize = 16;
 const _: () = assert!(LAYOUT_VIEWS_MAX <= SHOWN_MAX);
 const _: () = assert!(COPIES_MAX > 0);
 const _: () = assert!(COPIES_MAX <= FRAMES_MAX);
+const _: () = assert!(OUTBOX_SLACK > 0);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Greeting {

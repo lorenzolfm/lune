@@ -9026,9 +9026,11 @@ impl App {
             Event::Answered(answer) => self.answered(answer),
             Event::Shown(number, heard) => {
                 let laid = matches!(heard, luned::Heard::Laid { .. });
+                let mut pending_notices = Vec::new();
                 let heeded = self.pane.with_viewed_mut(|right| {
                     (right.number() == number).then(|| {
                         let heeded = right.heard(heard);
+                        pending_notices = right.take_notices();
                         if laid
                             && right.has_review()
                             && let Some(state) = self
@@ -9044,6 +9046,10 @@ impl App {
                     Some(heeded) => self.heeded(heeded, now.system),
                     None => false,
                 };
+                for notice in pending_notices {
+                    self.sidebar.notify(Level::Warn, notice);
+                    dirty = true;
+                }
                 self.read_unread_files();
                 let _ = self.sync_flash_tiles(self.layout().views);
                 dirty |= self.maybe_fetch_diff(false);
@@ -10991,7 +10997,7 @@ impl App {
             picker.ticked(now);
         }
         let mut dirty = self.ask_picker();
-        let mut pending_notice = None;
+        let mut pending_notices = Vec::new();
         let outcome = self
             .pane
             .with_right_mut(|right| match right {
@@ -11000,14 +11006,14 @@ impl App {
                         Ok(()) => TickOutcome::None,
                         Err(why) => TickOutcome::Lost(lost_layout(&why)),
                     };
-                    pending_notice = right.take_notice();
+                    pending_notices = right.take_notices();
                     outcome
                 }
                 Right::Home(_) => TickOutcome::AskWork,
                 Right::Making(_) => TickOutcome::None,
             })
             .unwrap_or(TickOutcome::None);
-        if let Some(notice) = pending_notice {
+        for notice in pending_notices {
             self.sidebar.notify(Level::Warn, notice);
             dirty = true;
         }
@@ -13164,13 +13170,13 @@ impl App {
         if self.pane.right().is_none() {
             return self.welcome.paste(text);
         }
-        let mut pending_notice = None;
+        let mut pending_notices = Vec::new();
         let pasted = self
             .pane
             .with_right_mut(|right| match right {
                 Right::Worktree(right) => {
                     let pasted = right.paste(text);
-                    pending_notice = right.take_notice();
+                    pending_notices = right.take_notices();
                     pasted
                 }
                 Right::Home(shown) => {
@@ -13180,11 +13186,11 @@ impl App {
                 Right::Making(_) => false,
             })
             .unwrap_or(false);
-        if let Some(notice) = pending_notice {
+        let notified = !pending_notices.is_empty();
+        for notice in pending_notices {
             self.sidebar.notify(Level::Warn, notice);
-            return true;
         }
-        pasted
+        pasted || notified
     }
 
     #[must_use]

@@ -89,6 +89,7 @@ const SESSION_WATERMARKS_MAX: usize = 256;
 const SESSION_WATERMARK_TTL: Duration = Duration::from_secs(3600);
 
 const _: () = assert!(SESSION_WATERMARKS_MAX > 0);
+const _: () = assert!(!SESSION_WATERMARK_TTL.is_zero());
 
 const _: () = assert!(INITIAL_LOOK_RETRIES_MAX > 0);
 const _: () = assert!(FRONT_SETTLE_PASSES_MAX > 0);
@@ -373,6 +374,12 @@ impl ViewerOut {
 
     fn try_send_input_ack(&self, ack: api::InputAck) -> Sent {
         fn send<M>(tx: &mpsc::Sender<Outgoing<M>>, message: M) -> Sent {
+            if tx.is_closed() {
+                return Sent::Closed;
+            }
+            if tx.capacity() <= FOR_WORDS {
+                return Sent::Full;
+            }
             match tx.try_send(Outgoing {
                 message: Ok(message),
                 _permit: None,
@@ -721,11 +728,12 @@ struct Watcher {
     owed: bool,
     copied: Option<Arc<ClipboardText>>,
     pending_ack: Option<u64>,
+    dropped_seq: Option<NonZeroU64>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct SessionWatermark {
-    highest_seq: u64,
+    highest_seq: NonZeroU64,
     last_seen: Instant,
     order: u64,
 }
@@ -741,9 +749,10 @@ impl InputWatermarks {
         self.entries.retain(|_, entry| {
             now.saturating_duration_since(entry.last_seen) < SESSION_WATERMARK_TTL
         });
+        assert!(self.entries.len() <= SESSION_WATERMARKS_MAX);
     }
 
-    fn highest(&mut self, session: &ClientSessionId, now: Instant) -> Option<u64> {
+    fn highest(&mut self, session: &ClientSessionId, now: Instant) -> Option<NonZeroU64> {
         let expired = self.entries.get(session).is_some_and(|entry| {
             now.saturating_duration_since(entry.last_seen) >= SESSION_WATERMARK_TTL
         });
@@ -758,7 +767,7 @@ impl InputWatermarks {
         Some(entry.highest_seq)
     }
 
-    fn record(&mut self, session: ClientSessionId, seq: u64, now: Instant) -> u64 {
+    fn record(&mut self, session: ClientSessionId, seq: NonZeroU64, now: Instant) -> NonZeroU64 {
         self.next_order = self.next_order.saturating_add(1);
         let order = self.next_order;
         if let Some(entry) = self.entries.get_mut(&session) {
@@ -769,7 +778,10 @@ impl InputWatermarks {
             }
             entry.last_seen = now;
             entry.order = order;
-            return entry.highest_seq;
+            let highest = entry.highest_seq;
+            assert!(highest >= seq);
+            assert!(self.entries.len() <= SESSION_WATERMARKS_MAX);
+            return highest;
         }
         if self.entries.len() >= SESSION_WATERMARKS_MAX {
             self.prune_expired(now);
@@ -1519,6 +1531,7 @@ impl Thread {
             {
                 if watcher.viewer.came != viewer.came {
                     watcher.shown = None;
+                    watcher.dropped_seq = None;
                     self.dirty = true;
                 }
                 watcher.viewer = viewer;
@@ -1536,7 +1549,7 @@ impl Thread {
             let initial_ack = viewer.client_session_id.as_ref().map(|session| {
                 self.input_watermarks
                     .highest(session, Instant::now())
-                    .unwrap_or(0)
+                    .map_or(0, NonZeroU64::get)
             });
             self.watchers.push(Watcher {
                 viewer,
@@ -1545,6 +1558,7 @@ impl Thread {
                 owed: false,
                 copied: None,
                 pending_ack: initial_ack,
+                dropped_seq: None,
             });
             self.dirty = true;
         }
@@ -1794,16 +1808,24 @@ impl Thread {
 
     fn input(&mut self, client: ClientId, input: Input, seq: Option<NonZeroU64>) -> io::Result<()> {
         let now = Instant::now();
-        let session_id = self
-            .watcher(client)
-            .and_then(|watcher| watcher.viewer.client_session_id.clone());
+        let (session_id, dropped_seq) = match self.watcher(client) {
+            Some(watcher) => (
+                watcher.viewer.client_session_id.clone(),
+                watcher.dropped_seq,
+            ),
+            None => (None, None),
+        };
         if let Some(seq) = seq {
-            let seq_val = seq.get();
-            if let Some(session_id) = session_id.as_ref()
-                && let Some(highest) = self.input_watermarks.highest(session_id, now)
-                && seq_val <= highest
+            let Some(session_id) = session_id.as_ref() else {
+                return Ok(());
+            };
+            if dropped_seq.is_some_and(|dropped| seq >= dropped) {
+                return Ok(());
+            }
+            if let Some(highest) = self.input_watermarks.highest(session_id, now)
+                && seq <= highest
             {
-                self.queue_input_ack(client, highest);
+                self.queue_input_ack(client, highest.get());
                 return Ok(());
             }
         }
@@ -1837,12 +1859,18 @@ impl Thread {
             }
             Does::Nothing => true,
         };
-        if applied && let Some(seq) = seq {
-            let ack = match session_id {
-                Some(session_id) => self.input_watermarks.record(session_id, seq.get(), now),
-                None => seq.get(),
-            };
-            self.queue_input_ack(client, ack);
+        if let Some(seq) = seq {
+            if applied {
+                let session_id = session_id.expect("sequenced input checked session_id above");
+                let ack = self.input_watermarks.record(session_id, seq, now);
+                self.queue_input_ack(client, ack.get());
+            } else if let Some(watcher) = self.watcher(client) {
+                watcher.dropped_seq = Some(
+                    watcher
+                        .dropped_seq
+                        .map_or(seq, |existing| existing.min(seq)),
+                );
+            }
         }
         Ok(())
     }
@@ -3132,6 +3160,7 @@ mod tests {
             owed: false,
             copied: None,
             pending_ack: None,
+            dropped_seq: None,
         });
         rx
     }
@@ -4029,6 +4058,7 @@ mod tests {
             owed: false,
             copied: None,
             pending_ack: None,
+            dropped_seq: None,
         });
         rx
     }
@@ -4129,33 +4159,95 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
+        let seq = |n: u64| NonZeroU64::new(n).unwrap();
         let mut watermarks = InputWatermarks::default();
         let start = Instant::now();
 
         for i in 0..SESSION_WATERMARKS_MAX {
             let id = session(format!("sess-{i}"));
-            assert_eq!(watermarks.record(id, (i + 1) as u64, start), (i + 1) as u64);
+            let expected = seq(u64::try_from(i + 1).unwrap());
+            assert_eq!(watermarks.record(id, expected, start), expected);
         }
         assert_eq!(watermarks.entries.len(), SESSION_WATERMARKS_MAX);
 
         let touched = session("sess-0".to_owned());
-        assert_eq!(watermarks.highest(&touched, start), Some(1));
+        assert_eq!(watermarks.highest(&touched, start), Some(seq(1)));
 
         let extra = session("sess-overflow".to_owned());
-        assert_eq!(watermarks.record(extra.clone(), 99, start), 99);
+        assert_eq!(watermarks.record(extra.clone(), seq(99), start), seq(99));
         assert_eq!(watermarks.entries.len(), SESSION_WATERMARKS_MAX);
 
         let evicted = session("sess-1".to_owned());
         assert_eq!(watermarks.highest(&evicted, start), None);
-        assert_eq!(watermarks.highest(&touched, start), Some(1));
-        assert_eq!(watermarks.highest(&extra, start), Some(99));
+        assert_eq!(watermarks.highest(&touched, start), Some(seq(1)));
+        assert_eq!(watermarks.highest(&extra, start), Some(seq(99)));
 
-        assert_eq!(watermarks.record(extra.clone(), 50, start), 99);
-        assert_eq!(watermarks.record(extra.clone(), 120, start), 120);
+        assert_eq!(watermarks.record(extra.clone(), seq(50), start), seq(99));
+        assert_eq!(watermarks.record(extra.clone(), seq(120), start), seq(120));
 
         let expired = start + SESSION_WATERMARK_TTL + Duration::from_secs(1);
         assert_eq!(watermarks.highest(&extra, expired), None);
-        assert_eq!(watermarks.record(extra.clone(), 1, expired), 1);
+        assert_eq!(watermarks.record(extra.clone(), seq(1), expired), seq(1));
+    }
+
+    #[test]
+    fn input_ack_never_consumes_for_words_control_headroom() {
+        let (out, _rx) = viewer_channel();
+        for _ in 0..(CLIENT_MESSAGES - FOR_WORDS) {
+            out.try_send(Ok(api::ToViewer { event: None })).unwrap();
+        }
+        assert_eq!(out.capacity(), FOR_WORDS);
+        let ack = api::InputAck {
+            terminal: None,
+            ack_seq: 1,
+        };
+        assert_eq!(
+            out.try_send_input_ack(ack),
+            Sent::Full,
+            "input acks never consume FOR_WORDS control headroom"
+        );
+        assert_eq!(out.capacity(), FOR_WORDS);
+    }
+
+    #[test]
+    fn dropped_sequenced_input_blocks_later_cumulative_ack() {
+        let mut thread = test_thread(Size::new(80, 24).unwrap(), 0);
+        let client = ClientId::next(&mut None);
+        let (out, _rx) = viewer_channel();
+        let session = ClientSessionId::parse("client_session_id", Some("sess-drop".to_owned()))
+            .unwrap()
+            .unwrap();
+        thread.watchers.push(Watcher {
+            viewer: Viewer {
+                client,
+                frames: out,
+                colours: Colours::default(),
+                came: Arrival::next(&mut None),
+                scroll_frames: true,
+                client_session_id: Some(session.clone()),
+            },
+            back: 0,
+            shown: None,
+            owed: false,
+            copied: None,
+            pending_ack: None,
+            dropped_seq: None,
+        });
+
+        let seq1 = NonZeroU64::new(1).unwrap();
+        let seq2 = NonZeroU64::new(2).unwrap();
+        thread
+            .input(client, Input::Paste("dropped".to_owned()), Some(seq1))
+            .unwrap();
+        assert_eq!(thread.watchers[0].dropped_seq, Some(seq1));
+        assert_eq!(thread.watchers[0].pending_ack, None);
+
+        thread.input(client, Input::Scroll(1), Some(seq2)).unwrap();
+        assert_eq!(thread.watchers[0].pending_ack, None);
+        assert_eq!(
+            thread.input_watermarks.highest(&session, Instant::now()),
+            None
+        );
     }
 }
 

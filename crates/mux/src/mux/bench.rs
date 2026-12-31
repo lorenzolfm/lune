@@ -160,7 +160,7 @@ fn run_scale(terminal_count: usize) {
             let began = Began::now();
             let sender = env
                 .mux
-                .typed(active_client, active_key)
+                .typed(active_client, active_key, None)
                 .expect("typed succeeds");
             std::hint::black_box(sender);
             typed_samples.push(began.lasted());

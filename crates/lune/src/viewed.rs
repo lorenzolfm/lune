@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -155,19 +157,25 @@ const UNACKED_PASTE_BYTES_MAX: usize = 2 * 1024 * 1024;
 
 const UNACKED_STALL_AFTER: Duration = Duration::from_secs(2);
 
+const PENDING_NOTICES_MAX: usize = 8;
+
 const _: () = assert!(UNSENT_MAX <= viewer::SAID_MAX / 4);
 const _: () = assert!(UNACKED_EVENTS_MAX > 0);
 const _: () = assert!(UNACKED_PASTE_BYTES_MAX > 0);
+const _: () = assert!(!UNACKED_STALL_AFTER.is_zero());
+const _: () = assert!(PENDING_NOTICES_MAX > 0);
 
 static NEXT_CLIENT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 fn new_client_session_id() -> String {
     let id = NEXT_CLIENT_SESSION.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    format!("tui-{pid}-{id}-{nanos:x}")
+    let hi = RandomState::new().build_hasher().finish();
+    let lo = RandomState::new().build_hasher().finish();
+    let session = format!("tui-{hi:016x}{lo:016x}-{id:x}");
+    assert_ne!(session, "");
+    assert!(session.len() <= lune_protocol::CLIENT_SESSION_ID_BYTES_MAX);
+    assert!(!session.chars().any(char::is_control));
+    session
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,14 +192,9 @@ struct SequencedInput {
 }
 
 #[derive(Default)]
-struct TerminalUnacked {
-    next_seq: u64,
-    pending: VecDeque<SequencedInput>,
-}
-
-#[derive(Default)]
 struct UnackedInputs {
-    by_terminal: BTreeMap<TerminalKey, TerminalUnacked>,
+    next_seq: u64,
+    by_terminal: BTreeMap<TerminalKey, VecDeque<SequencedInput>>,
     total_events: usize,
     total_paste_bytes: usize,
     stall_notified: bool,
@@ -231,15 +234,20 @@ impl UnackedInputs {
                     .to_owned(),
             );
         }
-        let entry = self.by_terminal.entry(terminal).or_default();
-        let next = entry.next_seq.saturating_add(1).max(1);
+        let next = self
+            .next_seq
+            .checked_add(1)
+            .expect("sequence number fits in u64");
         let seq = NonZeroU64::new(next).expect("sequence number is non-zero");
-        entry.next_seq = next;
-        entry.pending.push_back(SequencedInput {
-            seq,
-            event,
-            sent_at: now,
-        });
+        self.next_seq = next;
+        self.by_terminal
+            .entry(terminal)
+            .or_default()
+            .push_back(SequencedInput {
+                seq,
+                event,
+                sent_at: now,
+            });
         self.total_events += 1;
         self.total_paste_bytes = self.total_paste_bytes.saturating_add(bytes);
         assert!(self.total_events <= UNACKED_EVENTS_MAX);
@@ -248,33 +256,35 @@ impl UnackedInputs {
     }
 
     fn ack(&mut self, terminal: TerminalKey, ack_seq: u64) -> usize {
-        let Some(entry) = self.by_terminal.get_mut(&terminal) else {
+        let Some(pending) = self.by_terminal.get_mut(&terminal) else {
             return 0;
         };
         let mut removed = 0;
-        while entry
-            .pending
+        while pending
             .front()
             .is_some_and(|front| front.seq.get() <= ack_seq)
         {
-            let dropped = entry.pending.pop_front().expect("front exists");
+            let dropped = pending.pop_front().expect("front exists");
             self.total_events = self.total_events.saturating_sub(1);
             self.total_paste_bytes = self
                 .total_paste_bytes
                 .saturating_sub(Self::paste_bytes(&dropped.event));
             removed += 1;
         }
+        if pending.is_empty() {
+            self.by_terminal.remove(&terminal);
+        }
         if self.total_events == 0 {
             self.stall_notified = false;
         }
+        assert!(self.total_events <= UNACKED_EVENTS_MAX);
+        assert!(self.total_paste_bytes <= UNACKED_PASTE_BYTES_MAX);
         removed
     }
 
     fn clear_all(&mut self) -> usize {
         let dropped = self.total_events;
-        for entry in self.by_terminal.values_mut() {
-            entry.pending.clear();
-        }
+        self.by_terminal.clear();
         self.total_events = 0;
         self.total_paste_bytes = 0;
         self.stall_notified = false;
@@ -285,17 +295,16 @@ impl UnackedInputs {
         let mut dropped = 0;
         let mut remaining_events = 0;
         let mut remaining_bytes = 0;
-        self.by_terminal.retain(|key, entry| {
+        self.by_terminal.retain(|key, pending| {
             if wanted.contains(key) {
-                remaining_events += entry.pending.len();
-                remaining_bytes += entry
-                    .pending
+                remaining_events += pending.len();
+                remaining_bytes += pending
                     .iter()
                     .map(|item| Self::paste_bytes(&item.event))
                     .sum::<usize>();
                 true
             } else {
-                dropped += entry.pending.len();
+                dropped += pending.len();
                 false
             }
         });
@@ -304,6 +313,8 @@ impl UnackedInputs {
         if self.total_events == 0 {
             self.stall_notified = false;
         }
+        assert!(self.total_events <= UNACKED_EVENTS_MAX);
+        assert!(self.total_paste_bytes <= UNACKED_PASTE_BYTES_MAX);
         dropped
     }
 
@@ -312,14 +323,15 @@ impl UnackedInputs {
         wanted: &BTreeSet<TerminalKey>,
     ) -> Vec<(TerminalKey, NonZeroU64, typed::Event)> {
         let mut out = Vec::with_capacity(self.total_events);
-        for (&terminal, entry) in &self.by_terminal {
+        for (&terminal, pending) in &self.by_terminal {
             if !wanted.contains(&terminal) {
                 continue;
             }
-            for item in &entry.pending {
+            for item in pending {
                 out.push((terminal, item.seq, item.event.clone()));
             }
         }
+        assert!(out.len() <= self.total_events);
         out
     }
 
@@ -327,8 +339,8 @@ impl UnackedInputs {
         if self.total_events == 0 || self.stall_notified {
             return None;
         }
-        let stalled = self.by_terminal.values().any(|entry| {
-            entry.pending.front().is_some_and(|item| {
+        let stalled = self.by_terminal.values().any(|pending| {
+            pending.front().is_some_and(|item| {
                 now.saturating_duration_since(item.sent_at) >= UNACKED_STALL_AFTER
             })
         });
@@ -341,6 +353,23 @@ impl UnackedInputs {
         Some(format!(
             "{count} {word} waiting for terminal acknowledgment"
         ))
+    }
+
+    #[cfg(test)]
+    fn take_pending_keys(&mut self) -> Vec<api::Key> {
+        let mut keys = Vec::new();
+        let pending = std::mem::take(&mut self.by_terminal);
+        for items in pending.into_values() {
+            for item in items {
+                if let typed::Event::Key(key) = item.event {
+                    keys.push(key);
+                }
+            }
+        }
+        self.total_events = 0;
+        self.total_paste_bytes = 0;
+        self.stall_notified = false;
+        keys
     }
 
     #[cfg(test)]
@@ -3588,7 +3617,7 @@ pub struct Viewed {
     events: Events,
     client_session_id: String,
     unacked: UnackedInputs,
-    pending_notice: Option<String>,
+    pending_notices: VecDeque<String>,
 }
 
 impl Viewed {
@@ -3625,7 +3654,7 @@ impl Viewed {
             events: events.clone(),
             client_session_id: new_client_session_id(),
             unacked: UnackedInputs::default(),
-            pending_notice: None,
+            pending_notices: VecDeque::new(),
         };
         let shown = viewed.shown();
         (viewed, shown)
@@ -4320,7 +4349,9 @@ impl Viewed {
                     }
                 }
                 self.watch();
-                self.send_unsent();
+                if let Some(notice) = self.send_unsent() {
+                    self.record_notice(notice);
+                }
                 let became_live = !was_live && self.show.is_live();
                 match (emptied, followed, laid_changed || became_live) {
                     (true, ..) => Heeded::Emptied,
@@ -4341,7 +4372,9 @@ impl Viewed {
                 {
                     EdgeHeard::Crosses(across) => Heeded::Edged(across),
                     EdgeHeard::Stayed => {
-                        self.send_unsent();
+                        if let Some(notice) = self.send_unsent() {
+                            self.record_notice(notice);
+                        }
                         Heeded::Quiet
                     }
                     EdgeHeard::Ignored => Heeded::Quiet,
@@ -4380,8 +4413,16 @@ impl Viewed {
         Err(why)
     }
 
-    pub fn take_notice(&mut self) -> Option<String> {
-        self.pending_notice.take()
+    pub fn take_notices(&mut self) -> Vec<String> {
+        self.pending_notices.drain(..).collect()
+    }
+
+    fn record_notice(&mut self, notice: String) {
+        if self.pending_notices.len() >= PENDING_NOTICES_MAX {
+            self.pending_notices.pop_front();
+        }
+        self.pending_notices.push_back(notice);
+        assert!(self.pending_notices.len() <= PENDING_NOTICES_MAX);
     }
 
     fn note_dropped_unacked(&mut self, dropped: usize, why: &str) {
@@ -4391,7 +4432,7 @@ impl Viewed {
         let word = if dropped == 1 { "input" } else { "inputs" };
         let notice = format!("Dropped {dropped} unacknowledged {word}: {why}");
         log::say(&notice);
-        self.pending_notice = Some(notice);
+        self.record_notice(notice);
     }
 
     fn watch(&mut self) {
@@ -4488,7 +4529,9 @@ impl Viewed {
             Seen::Copied(held) => return held.take(|copied| self.seen_copied(watcher, copied)),
             Seen::InputAck { terminal, ack_seq } => {
                 watching.ack_support = AckSupport::Supported;
-                self.unacked.ack(terminal, ack_seq);
+                if watching.showing.contains(&terminal) {
+                    self.unacked.ack(terminal, ack_seq);
+                }
                 return Heeded::Quiet;
             }
             Seen::Refused(why) => {
@@ -4557,11 +4600,11 @@ impl Viewed {
         if self.watcher.is_none() {
             self.watch();
             if let Some(notice) = self.send_unsent() {
-                self.pending_notice = Some(notice);
+                self.record_notice(notice);
             }
         }
         if let Some(notice) = self.unacked.take_stall_notice(Instant::now()) {
-            self.pending_notice = Some(notice);
+            self.record_notice(notice);
         }
         shown
     }
@@ -4770,7 +4813,9 @@ impl Viewed {
 
     pub fn stayed_at_edge(&mut self) {
         self.layout.stayed_at_edge(Instant::now());
-        self.send_unsent();
+        if let Some(notice) = self.send_unsent() {
+            self.record_notice(notice);
+        }
     }
 
     pub fn crossed_edge(&mut self) {
@@ -5044,22 +5089,51 @@ impl Viewed {
         }
     }
 
+    #[must_use]
+    fn flush_unsent_to_unacked(&mut self, now: Instant) -> Option<String> {
+        let ((), key, events) = self.layout.take_unsent(Some(()), now)?;
+        if events.iter().any(takes_size_event) {
+            self.ask_take_size();
+        }
+        let mut rejected = None;
+        for prior in events {
+            if !UnackedInputs::is_replayable(&prior) {
+                continue;
+            }
+            if let Err(notice) = self.unacked.push(key, prior, now) {
+                log::say(&notice);
+                if rejected.is_none() {
+                    rejected = Some(notice);
+                }
+            }
+        }
+        rejected
+    }
+
+    #[must_use]
     fn type_focused(&mut self, event: typed::Event) -> Option<String> {
         let now = Instant::now();
         if self.watcher.is_none()
             && UnackedInputs::is_replayable(&event)
             && let Typing::Into(key) = self.layout.typing()
         {
+            if takes_size_event(&event) {
+                self.ask_take_size();
+            }
+            let mut rejected = self.flush_unsent_to_unacked(now);
             if let Err(notice) = self.unacked.push(key, event, now) {
                 log::say(&notice);
-                return Some(notice);
+                if rejected.is_none() {
+                    rejected = Some(notice);
+                }
             }
-            return None;
+            return rejected;
         }
         self.layout.keep_unsent(event, now);
         self.send_unsent()
     }
 
+    #[must_use]
     fn send_unsent(&mut self) -> Option<String> {
         let now = Instant::now();
         let ((), key, events) = self
@@ -5370,15 +5444,17 @@ impl Viewed {
         if let Some(notice) = self.type_focused(typed::Event::Paste(api::Paste {
             text: text.to_owned(),
         })) {
-            self.pending_notice = Some(notice);
+            self.record_notice(notice);
             return true;
         }
         unselected
     }
 
     pub fn focus(&mut self, focused: bool) {
-        if self.layout.phone_controlled().is_none() {
-            self.type_focused(typed::Event::Focus(api::Focus { focused }));
+        if self.layout.phone_controlled().is_none()
+            && let Some(notice) = self.type_focused(typed::Event::Focus(api::Focus { focused }))
+        {
+            self.record_notice(notice);
         }
     }
 
@@ -5434,18 +5510,15 @@ impl Viewed {
 
     #[cfg(test)]
     pub(crate) fn take_unsent_keys(&mut self) -> Vec<api::Key> {
-        self.layout
-            .take_unsent(Some(()), Instant::now())
-            .map(|((), _, events)| {
-                events
-                    .into_iter()
-                    .filter_map(|event| match event {
-                        typed::Event::Key(key) => Some(key),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut keys = self.unacked.take_pending_keys();
+        if let Some(((), _, events)) = self.layout.take_unsent(Some(()), Instant::now()) {
+            for event in events {
+                if let typed::Event::Key(key) = event {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent, at: Spot, width: u16, now: Instant) -> Clicked {
@@ -11828,7 +11901,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         let s3 = buf.push(term_b, key_a.clone(), now).unwrap();
         assert_eq!(s1.get(), 1);
         assert_eq!(s2.get(), 2);
-        assert_eq!(s3.get(), 1);
+        assert_eq!(s3.get(), 3);
         assert_eq!(buf.total_events(), 3);
 
         assert_eq!(buf.take_stall_notice(now), None);
@@ -11850,6 +11923,14 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(buf.total_events(), 1);
 
         assert_eq!(buf.ack(term_a, 2), 1);
+        assert_eq!(buf.total_events(), 0);
+
+        let s4 = buf.push(term_b, key_a.clone(), now).unwrap();
+        assert!(
+            s4 > s3,
+            "sequence numbers stay strictly monotonic after retain_terminals"
+        );
+        assert_eq!(buf.ack(term_b, s4.get()), 1);
         assert_eq!(buf.total_events(), 0);
 
         let huge_paste = typed::Event::Paste(mux_api::Paste {

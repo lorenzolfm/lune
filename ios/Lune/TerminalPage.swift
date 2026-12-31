@@ -281,22 +281,31 @@ extension TerminalContent {
                 view.close()
             }
             guard !Task.isCancelled else { return }
-            switch framed {
-            case .shown(let grid):
-                applyShown(grid, through: view)
-            case .changed(let delta):
-                seeing.apply(delta, from: view)
-            case .pending(let count):
-                pendingInput = count
-            case .closed:
-                pendingInput = 0
-                seeing = .closed
-                return
-            case .lost(let why), .refused(let why):
-                pendingInput = 0
-                seeing = .ended(why, last: seeing.store)
+            if !handle(framed, from: view) {
                 return
             }
+        }
+    }
+
+    private func handle(_ framed: Framed, from view: TerminalView) -> Bool {
+        switch framed {
+        case .shown(let grid):
+            applyShown(grid, through: view)
+            return true
+        case .changed(let delta):
+            seeing.apply(delta, from: view)
+            return true
+        case .pending(let count):
+            pendingInput = count
+            return true
+        case .closed:
+            pendingInput = 0
+            seeing = .closed
+            return false
+        case .lost(let why), .refused(let why):
+            pendingInput = 0
+            seeing = .ended(why, last: seeing.store)
+            return false
         }
     }
 

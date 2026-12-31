@@ -251,7 +251,7 @@ async fn listen_to_viewer(
         };
         let refusals = match said {
             ViewerHeard::Showing(keys) => mux.show(client, &keys).unwrap_or_else(|all| vec![all]),
-            ViewerHeard::Typed(terminal, input, seq) => match mux.typed(client, terminal) {
+            ViewerHeard::Typed(terminal, input, seq) => match mux.typed(client, terminal, seq) {
                 Ok(handle) => {
                     handle.send(ToTerminal::Input(client, input, seq)).await;
                     Vec::new()
