@@ -671,6 +671,13 @@ impl DashboardPane {
                     self.overlay = None;
                     DashboardAction::Redraw
                 }
+                PaneKey::Shortcut('r') | PaneKey::Ctrl('r') | PaneKey::Bare(KeyCode::Enter)
+                    if matches!(overlay.state, OverlayState::Failed(_)) =>
+                {
+                    overlay.state = OverlayState::Loading;
+                    overlay.scroll = 0;
+                    DashboardAction::InspectAutomation(overlay.target.clone())
+                }
                 PaneKey::Bare(KeyCode::Down) | PaneKey::Shortcut('j') => {
                     overlay.scroll = overlay.scroll.saturating_add(1);
                     DashboardAction::Redraw
