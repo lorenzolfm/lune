@@ -3091,15 +3091,15 @@ pub(super) fn draw_automation_overlay(
                 Style::new().fg(moonlight::RED).add_modifier(Modifier::BOLD),
             ))];
             push_wrapped_text(&mut lines, error, inner_w, Style::new().fg(moonlight::RED));
-            if let Some(retry_keys) = menu::pane_keys("r/Enter", shortcuts) {
-                lines.push(Line::default());
-                push_wrapped_text(
-                    &mut lines,
-                    &format!("Press {retry_keys} to retry, or Esc to close."),
-                    inner_w,
-                    mute(),
-                );
-            }
+            let retry_keys = menu::pane_keys("r/Enter", shortcuts)
+                .expect("Enter retries in every shortcut mode");
+            lines.push(Line::default());
+            push_wrapped_text(
+                &mut lines,
+                &format!("Press {retry_keys} to retry, or Esc to close."),
+                inner_w,
+                mute(),
+            );
             (&target.name, target.paused, lines)
         }
         OverlayState::Loaded(detail) => (

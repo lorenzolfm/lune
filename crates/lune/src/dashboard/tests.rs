@@ -86,14 +86,33 @@ fn press(code: KeyCode) -> KeyEvent {
 }
 
 fn screen_buffer(pane: &mut DashboardPane, width: u16, height: u16, focused: bool) -> Buffer {
+    screen_buffer_with_shortcuts(pane, width, height, focused, SingleKeyShortcuts::Enabled)
+}
+
+fn screen_buffer_with_shortcuts(
+    pane: &mut DashboardPane,
+    width: u16,
+    height: u16,
+    focused: bool,
+    shortcuts: SingleKeyShortcuts,
+) -> Buffer {
     let area = Rect::new(0, 0, width, height);
     let mut buffer = Buffer::empty(area);
-    pane.draw(&mut buffer, area, focused, SingleKeyShortcuts::Enabled);
+    pane.draw(&mut buffer, area, focused, shortcuts);
     buffer
 }
 
 fn screen(pane: &mut DashboardPane, width: u16, height: u16) -> Vec<String> {
-    let buffer = screen_buffer(pane, width, height, true);
+    screen_with_shortcuts(pane, width, height, SingleKeyShortcuts::Enabled)
+}
+
+fn screen_with_shortcuts(
+    pane: &mut DashboardPane,
+    width: u16,
+    height: u16,
+    shortcuts: SingleKeyShortcuts,
+) -> Vec<String> {
+    let buffer = screen_buffer_with_shortcuts(pane, width, height, true, shortcuts);
     (0..height)
         .map(|y| {
             let row: String = (0..width)
@@ -3710,22 +3729,6 @@ fn automation_detail_overlay_renders_full_multiline_output_scrolls_and_closes() 
 
 #[test]
 fn failed_automation_overlay_renders_retry_hints_and_retries_inline() {
-    let screen_with_shortcuts =
-        |pane: &mut DashboardPane, width: u16, height: u16, shortcuts: SingleKeyShortcuts| {
-            let area = Rect::new(0, 0, width, height);
-            let mut buffer = Buffer::empty(area);
-            pane.draw(&mut buffer, area, true, shortcuts);
-            (0..height)
-                .map(|y| {
-                    (0..width)
-                        .map(|x| buffer[(x, y)].symbol().to_owned())
-                        .collect::<String>()
-                        .trim_end()
-                        .to_owned()
-                })
-                .collect::<Vec<_>>()
-        };
-
     let work = Work {
         machines: vec![MachineWork {
             on: Machine::Local,
