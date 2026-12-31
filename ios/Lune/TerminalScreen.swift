@@ -10,9 +10,23 @@ struct TerminalInput {
     let keystrokes: UInt64
 }
 
-private struct Overscroll: Equatable {
-    let pastTop: CGFloat
-    let pastBottom: CGFloat
+private struct ScrollExtent: Equatable {
+    let topInset: CGFloat
+    let left: CGFloat
+    let top: CGFloat
+    let visibleHeight: CGFloat
+    let lowestTop: CGFloat
+
+    init(_ geometry: ScrollGeometry) {
+        topInset = geometry.contentInsets.top
+        left = geometry.contentOffset.x + geometry.contentInsets.leading
+        top = geometry.contentOffset.y + topInset
+        visibleHeight = geometry.containerSize.height
+        lowestTop = max(geometry.contentSize.height - visibleHeight, 0)
+    }
+
+    var pastTop: CGFloat { -top }
+    var pastBottom: CGFloat { top - lowestTop }
 }
 
 struct TerminalScreen: View {
@@ -27,6 +41,8 @@ struct TerminalScreen: View {
     var surface: UUID?
     @GestureState private var pinched: CGFloat = 1
     @State private var pulled = false
+    @State private var barTookRoom = false
+    @State private var position = ScrollPosition()
     @State private var followUntil: ContinuousClock.Instant?
     @State private var visibleRows: Range<Int>?
 
@@ -34,8 +50,13 @@ struct TerminalScreen: View {
     private static let pullFar: CGFloat = 48
     private static let echoWait = Duration.seconds(1)
 
-    private static func visibleHeight(_ geometry: ScrollGeometry) -> CGFloat {
-        geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom
+    static func shouldScrollToCursorOnResize(
+        typing: Bool,
+        isScrolledBack: Bool,
+        before: CGFloat,
+        after: CGFloat
+    ) -> Bool {
+        typing && !isScrolledBack && after < before
     }
 
     var body: some View {
@@ -76,7 +97,7 @@ struct TerminalScreen: View {
                     }
                 }
                 .scrollBounceBehavior(.always, axes: .vertical)
-                .background { TerminalBackground(store: store) }
+                .scrollPosition($position)
                 .simultaneousGesture(
                     MagnifyGesture()
                         .updating($pinched) { value, state, _ in
@@ -87,33 +108,33 @@ struct TerminalScreen: View {
                         }
                 )
                 .onScrollGeometryChange(for: Range<Int>.self) { geometry in
-                    let top = geometry.contentOffset.y + geometry.contentInsets.top
-                    let height = TerminalScreen.visibleHeight(geometry)
+                    let extent = ScrollExtent(geometry)
                     return TerminalViewport.visibleRowRange(
-                        top: top, height: height, rowHeight: cell.height,
+                        top: extent.top, height: extent.visibleHeight, rowHeight: cell.height,
                         rowCount: store.rowCount)
                 } action: { _, updated in
                     visibleRows = updated
                 }
-                .onScrollGeometryChange(for: Overscroll.self) { geometry in
-                    let insets = geometry.contentInsets
-                    let down = geometry.contentOffset.y + insets.top
-                    let visible = TerminalScreen.visibleHeight(geometry)
-                    let lowest = max(geometry.contentSize.height - visible, 0)
-                    return Overscroll(pastTop: -down, pastBottom: down - lowest)
-                } action: { _, pull in
-                    if let input {
-                        pulledTo(pull, scroll: input.scroll)
+                .onScrollPhaseChange { _, phase in
+                    if phase == .interacting {
+                        pulled = false
                     }
                 }
-                .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                    TerminalScreen.visibleHeight(geometry)
+                .onScrollGeometryChange(for: ScrollExtent.self) { geometry in
+                    ScrollExtent(geometry)
                 } action: { before, after in
-                    if typing {
-                        if after < before {
-                            reader.scrollTo(TerminalScreen.cursorAt)
-                        }
+                    if let input {
+                        pulledTo(after, scroll: input.scroll)
                     }
+                    if TerminalScreen.shouldScrollToCursorOnResize(
+                        typing: typing,
+                        isScrolledBack: store.isScrolledBack,
+                        before: before.visibleHeight,
+                        after: after.visibleHeight
+                    ) {
+                        reader.scrollTo(TerminalScreen.cursorAt)
+                    }
+                    settleAroundBar(from: before, to: after)
                 }
                 .onChange(of: input?.keystrokes) {
                     followUntil = .now + TerminalScreen.echoWait
@@ -125,9 +146,10 @@ struct TerminalScreen: View {
                     viewport = measured
                     reader.scrollTo(TerminalScreen.cursorAt, anchor: .center)
                 }
-            }
-            .overlay(alignment: .top) {
-                TerminalScrolledBackOverlay(store: store, input: input)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    TerminalScrolledBackOverlay(store: store, input: input)
+                }
+                .background { TerminalBackground(store: store) }
             }
             .toolbar {
                 if isActive {
@@ -157,20 +179,26 @@ extension TerminalScreen {
         }
     }
 
-    private func pulledTo(_ pull: Overscroll, scroll: (Int32) -> Void) {
-        let far = TerminalScreen.pullFar
-        if pull.pastTop < far / 2 && pull.pastBottom < far / 2 {
-            pulled = false
-            return
-        }
+    private func pulledTo(_ extent: ScrollExtent, scroll: (Int32) -> Void) {
         guard !pulled else { return }
+        let far = TerminalScreen.pullFar
         let page = store.halfPage
-        if pull.pastTop >= far {
+        if extent.pastTop >= far {
             pulled = true
             scroll(page)
-        } else if pull.pastBottom >= far && store.isScrolledBack {
+        } else if extent.pastBottom >= far && store.isScrolledBack {
             pulled = true
             scroll(-page)
+        }
+    }
+
+    private func settleAroundBar(from before: ScrollExtent, to after: ScrollExtent) {
+        guard barTookRoom || store.isScrolledBack else { return }
+        guard before.topInset != after.topInset else { return }
+        barTookRoom = store.isScrolledBack
+        let rest = before.top <= 0 ? 0 : min(after.top, after.lowestTop)
+        if after.top != rest {
+            position.scrollTo(point: CGPoint(x: after.left, y: rest))
         }
     }
 }
