@@ -10734,6 +10734,43 @@ pub fn keys_line(width: usize, keys: &[(Hint, &str)]) -> Line<'static> {
     keyed(width, keys).0
 }
 
+fn labeled_tight_width<R>(hints: &[(Hint, &str, R)]) -> usize {
+    if hints.is_empty() {
+        return 0;
+    }
+    let items: usize = hints
+        .iter()
+        .map(|(hint, does, _)| hint.label().width() + 1 + does.width())
+        .sum();
+    items + hints.len() - 1
+}
+
+#[must_use]
+pub fn fit_hints<R: Ord>(width: usize, mut hints: Vec<(Hint, &str, R)>) -> Vec<(Hint, &str)> {
+    let initial_count = hints.len();
+    let room = width.saturating_sub(1);
+    let mut dropped = 0usize;
+    while hints.len() > 1 && labeled_tight_width(&hints) > room {
+        assert!(dropped < initial_count);
+        let drop_at = hints
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, (_, _, rank))| (rank, *index))
+            .map(|(index, _)| index)
+            .expect("non-empty hints has a highest drop rank");
+        hints.remove(drop_at);
+        dropped += 1;
+    }
+    if hints.len() > 1 {
+        assert!(labeled_tight_width(&hints) <= room);
+    }
+    assert!(hints.len() <= initial_count);
+    hints
+        .into_iter()
+        .map(|(hint, label, _)| (hint, label))
+        .collect()
+}
+
 pub fn keyed(width: usize, keys: &[(Hint, &str)]) -> (Line<'static>, Spots<KeyEvent>) {
     let labels: Vec<String> = keys.iter().map(|(hint, _)| hint.label()).collect();
     let spelled = |sep: &str| -> Vec<String> {
@@ -20195,5 +20232,70 @@ mod tests {
             DiscardOutcome::Close
         );
         assert!(!guard.is_armed());
+    }
+
+    #[test]
+    fn fit_hints_drops_by_tier_then_rightmost_and_never_collapses_multi_hint_footers() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        enum Tier {
+            Dismiss,
+            Primary,
+            Shortcut,
+            Navigation,
+        }
+
+        let empty: Vec<(Hint, &str, Tier)> = Vec::new();
+        assert_eq!(fit_hints(80, empty), Vec::<(Hint, &str)>::new());
+
+        let base = || {
+            vec![
+                (Hint::Moves, "Move", Tier::Navigation),
+                (Hint::Enter, "Run", Tier::Primary),
+                (Hint::Ctrl('t'), "Tab", Tier::Shortcut),
+                (Hint::Ctrl('y'), "Copy", Tier::Shortcut),
+                (Hint::Esc, "Close", Tier::Dismiss),
+            ]
+        };
+
+        for width in 0usize..=100 {
+            let fitted = fit_hints(width, base());
+            assert_eq!(fitted.last(), Some(&(Hint::Esc, "Close")));
+            let line = keys_line(width, &fitted);
+            let rendered: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            if fitted.len() > 1 {
+                assert!(
+                    !rendered.contains(">/<"),
+                    "width {width} collapsed multi-hint footer: {rendered:?}"
+                );
+            }
+        }
+
+        let without_moves = fit_hints(52, base());
+        assert_eq!(
+            without_moves,
+            vec![
+                (Hint::Enter, "Run"),
+                (Hint::Ctrl('t'), "Tab"),
+                (Hint::Ctrl('y'), "Copy"),
+                (Hint::Esc, "Close"),
+            ]
+        );
+
+        let tie_dropped_rightmost = fit_hints(40, base());
+        assert_eq!(
+            tie_dropped_rightmost,
+            vec![
+                (Hint::Enter, "Run"),
+                (Hint::Ctrl('t'), "Tab"),
+                (Hint::Esc, "Close"),
+            ]
+        );
+
+        let narrow = fit_hints(1, base());
+        assert_eq!(narrow, vec![(Hint::Esc, "Close")]);
     }
 }

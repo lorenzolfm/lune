@@ -120,9 +120,13 @@ const PALETTE_ROWS: u16 = 16;
 
 const PALETTE_HEIGHT: u16 = BORDER_LINES + PALETTE_ROWS + BORDER_LINES + INPUT_HEIGHT + HELP_LINES;
 
-const PALETTE_WIDTH_MIN: u16 = 48;
+const PICKER_WIDTH_MIN: u16 = 64;
 
-const PALETTE_WIDTH_MAX: u16 = 80;
+const PALETTE_WIDTH_MIN: u16 = 64;
+
+const PALETTE_WIDTH_MAX: u16 = 108;
+
+const _: () = assert!(PICKER_WIDTH_MIN >= MIN_HALF * 2 + BORDER_LINES);
 
 const _: () = assert!(PALETTE_WIDTH_MIN <= PALETTE_WIDTH_MAX);
 
@@ -5320,12 +5324,22 @@ impl Picker {
     }
 
     pub fn area(over: Rect) -> Rect {
-        Rect::new(
-            over.x + over.width / 5,
-            over.y + over.height / 5,
-            over.width * 3 / 5,
-            over.height * 3 / 5,
-        )
+        let three_fifths_width = u16::try_from(u32::from(over.width) * 3 / 5)
+            .expect("three fifths of a width fits its type");
+        let three_fifths_height = u16::try_from(u32::from(over.height) * 3 / 5)
+            .expect("three fifths of a height fits its type");
+        let width = three_fifths_width.max(over.width.min(PICKER_WIDTH_MIN));
+        let x = over.x + (over.width - width) / 2;
+        let area = Rect::new(x, over.y + over.height / 5, width, three_fifths_height);
+        assert!(
+            area.right() <= over.right(),
+            "the picker fits the width it is drawn over"
+        );
+        assert!(
+            area.bottom() <= over.bottom(),
+            "the picker fits the height it is drawn over"
+        );
+        area
     }
 
     fn compact(over: Rect) -> Rect {
@@ -10093,7 +10107,13 @@ impl Picker {
         let Some(help) = help else {
             return Spots::default();
         };
-        let (keys, spots) = menu::keyed(usize::from(help.width), &self.keys(shortcuts));
+        let tiered = self
+            .keys(shortcuts)
+            .into_iter()
+            .map(|(hint, label)| (hint, label, HintDropOrder::of(hint)))
+            .collect();
+        let hints = menu::fit_hints(usize::from(help.width), tiered);
+        let (keys, spots) = menu::keyed(usize::from(help.width), &hints);
         let keys = moonlight::line_on(keys, moonlight::LIFTED);
         buffer.set_line(help.x, help.y, &keys, help.width);
         spots.map(Pick::Key).placed(help)
@@ -10212,17 +10232,30 @@ impl Picker {
                         if self.rename_row().is_some() {
                             hints.push((Hint::Ctrl('r'), "Rename"));
                         }
-                        hints.push((Hint::Delete, "Close it"));
+                        if matches!(
+                            self.worktrees.selected().map(|row| &row.key),
+                            Some(Key::Worktree { .. })
+                        ) {
+                            hints.push((Hint::Delete, "Close"));
+                        }
                         hints.push((Hint::Esc, "Close"));
                         hints
                     }
-                    Browse::Agents => vec![
-                        (Hint::Moves, "Move"),
-                        (Hint::Enter, "Go"),
-                        (Hint::Tab, BrowseKind::Agents.next().title()),
-                        (Hint::Delete, "Close its terminal"),
-                        (Hint::Esc, "Close"),
-                    ],
+                    Browse::Agents => {
+                        let mut hints = vec![
+                            (Hint::Moves, "Move"),
+                            (Hint::Enter, "Go"),
+                            (Hint::Tab, BrowseKind::Agents.next().title()),
+                        ];
+                        if matches!(
+                            self.agents.selected().map(|row| &row.key),
+                            Some(Key::Agent { .. })
+                        ) {
+                            hints.push((Hint::Delete, "Close"));
+                        }
+                        hints.push((Hint::Esc, "Close"));
+                        hints
+                    }
                     Browse::Projects => {
                         let mut hints = vec![
                             (Hint::Moves, "Move"),
@@ -10230,8 +10263,8 @@ impl Picker {
                             (Hint::Tab, BrowseKind::Projects.next().title()),
                         ];
                         if self.selected_open_project().is_some() {
-                            hints.push((Hint::Ctrl('f'), "Filter sidebar"));
                             hints.push((Hint::Ctrl('r'), "Rename"));
+                            hints.push((Hint::Ctrl('f'), "Filter"));
                         }
                         hints.push((Hint::Esc, "Close"));
                         hints
@@ -11137,6 +11170,31 @@ impl Layout {
             input,
             bordered,
             help,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HintDropOrder {
+    Dismiss,
+    Primary,
+    SwitchTab,
+    Destructive,
+    Shortcut,
+    Navigation,
+}
+
+impl HintDropOrder {
+    const fn of(hint: Hint) -> Self {
+        match hint {
+            Hint::Esc => Self::Dismiss,
+            Hint::Enter | Hint::Space | Hint::Backspace | Hint::AnyKey | Hint::AnyOtherKey => {
+                Self::Primary
+            }
+            Hint::Tab => Self::SwitchTab,
+            Hint::Delete => Self::Destructive,
+            Hint::Ctrl(_) | Hint::Alt(_) | Hint::Char(_) => Self::Shortcut,
+            Hint::Moves | Hint::Pages => Self::Navigation,
         }
     }
 }
@@ -12814,7 +12872,7 @@ mod tests {
         };
         let picker = opened(listing);
 
-        let over = Rect::new(0, 0, 40, 30);
+        let over = Rect::new(0, 0, 24, 30);
         let mut buffer = Buffer::empty(over);
         picker.draw(
             &mut buffer,
@@ -18835,8 +18893,13 @@ mod tests {
 
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         let open_shown = said(&picker);
+        let open_words = open_shown
+            .replace('│', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(open_shown.contains("Trust local commands"), "{open_shown}");
-        assert!(open_shown.contains("ask codex"), "{open_shown}");
+        assert!(open_words.contains("ask codex"), "{open_shown}");
 
         assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
         assert_eq!(control(&mut picker, 'e'), Picked::Nothing);
@@ -19939,5 +20002,231 @@ mod tests {
         assert!(screen.contains("local socket gone"), "{screen}");
         assert!(screen.contains("local luned daemon"), "{screen}");
         assert!(!screen.contains("SSH config"), "{screen}");
+    }
+
+    fn footer_at(picker: &Picker, width: u16, height: u16) -> String {
+        let over = Rect::new(0, 0, width, height);
+        let mut buffer = Buffer::empty(over);
+        picker.draw(
+            &mut buffer,
+            over,
+            now(),
+            luned::keys::SingleKeyShortcuts::Enabled,
+        );
+        let area = match &picker.mode {
+            Mode::Commands { .. } => Picker::compact(over),
+            Mode::Browse { .. } => Picker::area(over),
+        };
+        let inside = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
+        let help = Layout::of(inside).help.expect("help row should render");
+        text(&buffer, help).into_iter().next().unwrap_or_default()
+    }
+
+    #[test]
+    fn picker_area_and_compact_width_floors_and_centering() {
+        let area_80 = Picker::area(Rect::new(0, 0, 80, 30));
+        assert_eq!(area_80.width, 64);
+        assert_eq!(area_80.x, 8);
+
+        let area_120 = Picker::area(Rect::new(0, 0, 120, 30));
+        assert_eq!(area_120.width, 72);
+        assert_eq!(area_120.x, 24);
+
+        let area_200 = Picker::area(Rect::new(0, 0, 200, 50));
+        assert_eq!(area_200.width, 120);
+        assert_eq!(area_200.x, 40);
+
+        let area_narrow = Picker::area(Rect::new(0, 0, 50, 30));
+        assert_eq!(area_narrow.width, 50);
+        assert_eq!(area_narrow.x, 0);
+
+        let compact_80 = Picker::compact(Rect::new(0, 0, 80, 30));
+        assert_eq!(compact_80.width, 64);
+        assert_eq!(compact_80.x, 8);
+
+        let compact_120 = Picker::compact(Rect::new(0, 0, 120, 30));
+        assert_eq!(compact_120.width, 72);
+        assert_eq!(compact_120.x, 24);
+
+        let compact_200 = Picker::compact(Rect::new(0, 0, 200, 50));
+        assert_eq!(compact_200.width, 108);
+        assert_eq!(compact_200.x, 46);
+
+        let compact_narrow = Picker::compact(Rect::new(0, 0, 50, 30));
+        assert_eq!(compact_narrow.width, 50);
+        assert_eq!(compact_narrow.x, 0);
+    }
+
+    #[test]
+    fn picker_footer_guards_delete_and_uses_concise_labels() {
+        let empty_project_listing = Listing {
+            shelves: vec![shelved(
+                Machine::Local,
+                vec![housed("notes", 1, Vec::new())],
+            )],
+            ..Listing::default()
+        };
+        let worktrees_on_project = opened(empty_project_listing);
+        let project_keys = worktrees_on_project.keys(luned::keys::SingleKeyShortcuts::Enabled);
+        assert!(
+            !project_keys.iter().any(|(hint, _)| *hint == Hint::Delete),
+            "non-closable project row must not advertise Delete: {project_keys:?}"
+        );
+
+        let worktree_listing = works();
+        let worktrees_on_wt = opened(worktree_listing);
+        let wt_keys = worktrees_on_wt.keys(luned::keys::SingleKeyShortcuts::Enabled);
+        assert!(
+            wt_keys.contains(&(Hint::Delete, "Close")),
+            "closable worktree row must show concise Delete label: {wt_keys:?}"
+        );
+
+        let empty_agents = Picker::open(
+            1,
+            List::Agents,
+            Listing::default(),
+            Machine::Local,
+            at_host(),
+        );
+        let empty_agent_keys = empty_agents.keys(luned::keys::SingleKeyShortcuts::Enabled);
+        assert!(
+            !empty_agent_keys
+                .iter()
+                .any(|(hint, _)| *hint == Hint::Delete),
+            "empty agents list must not advertise Delete: {empty_agent_keys:?}"
+        );
+
+        let agent_listing = Listing {
+            local: agents(vec![seated("c", 30, 4, "fold", Mark::Idle)]),
+            ..Listing::default()
+        };
+        let active_agents = Picker::open(1, List::Agents, agent_listing, Machine::Local, at_host());
+        let active_agent_keys = active_agents.keys(luned::keys::SingleKeyShortcuts::Enabled);
+        assert!(
+            active_agent_keys.contains(&(Hint::Delete, "Close")),
+            "active agent row must show concise Delete label: {active_agent_keys:?}"
+        );
+
+        let projects_picker = Picker::open(1, List::Projects, works(), Machine::Local, at_host());
+        let project_tab_keys = projects_picker.keys(luned::keys::SingleKeyShortcuts::Enabled);
+        assert!(
+            project_tab_keys.contains(&(Hint::Ctrl('f'), "Filter")),
+            "projects tab must use concise Filter label: {project_tab_keys:?}"
+        );
+    }
+
+    #[test]
+    fn picker_footers_never_collapse_or_clip_esc_across_widths() {
+        let project_only = Listing {
+            shelves: vec![shelved(
+                Machine::Local,
+                vec![housed("notes", 1, Vec::new())],
+            )],
+            ..Listing::default()
+        };
+        let worktrees_project = opened(project_only);
+        for width in [80u16, 120, 200] {
+            let line = footer_at(&worktrees_project, width, 30);
+            assert!(
+                !line.contains(">/<"),
+                "bare keycaps at {width} cols: {line:?}"
+            );
+            assert!(
+                line.contains("<ESC>") && line.contains("Close"),
+                "missing <ESC> Close at {width} cols: {line:?}"
+            );
+            assert!(
+                !line.contains("<Del>"),
+                "non-closable project must omit <Del> at {width} cols: {line:?}"
+            );
+        }
+        let wt_80 = footer_at(&worktrees_project, 80, 30);
+        assert_eq!(
+            wt_80,
+            "<↓↑> Move <ENTER> Go <TAB> Agents <Ctrl r> Rename <ESC> Close"
+        );
+
+        let agent_listing = Listing {
+            local: agents(vec![seated("c", 30, 4, "fold", Mark::Idle)]),
+            ..Listing::default()
+        };
+        let agents_picker = Picker::open(1, List::Agents, agent_listing, Machine::Local, at_host());
+        for width in [80u16, 120, 200] {
+            let line = footer_at(&agents_picker, width, 30);
+            assert!(
+                !line.contains(">/<"),
+                "bare keycaps on Agents at {width} cols: {line:?}"
+            );
+            assert!(
+                line.contains("<Del>") && line.contains("<ESC>"),
+                "missing Del/ESC on Agents at {width} cols: {line:?}"
+            );
+        }
+        let agents_120 = footer_at(&agents_picker, 120, 30);
+        assert_eq!(
+            agents_120,
+            "<↓↑> Move  <ENTER> Go  <TAB> Projects  <Del> Close  <ESC> Close"
+        );
+
+        let projects_picker = Picker::open(1, List::Projects, works(), Machine::Local, at_host());
+        for width in [80u16, 120, 200] {
+            let line = footer_at(&projects_picker, width, 30);
+            assert!(
+                !line.contains(">/<"),
+                "bare keycaps on Projects at {width} cols: {line:?}"
+            );
+            assert!(
+                line.contains("<Ctrl r>") && line.contains("Rename"),
+                "missing Rename on Projects at {width} cols: {line:?}"
+            );
+            assert!(
+                line.contains("<ESC>") && line.contains("Close"),
+                "missing ESC on Projects at {width} cols: {line:?}"
+            );
+        }
+
+        let local = checkout(CheckoutFile::Local);
+        let command = QuickCommand {
+            id: QuickCommandId::parse("quick-run-tests").unwrap(),
+            label: Name::parse("Run Tests").unwrap(),
+            source: QuickCommandSource::Checkout(local.clone()),
+            mode: QuickCommandMode::TAB,
+            scope_tag: None,
+            kind: QuickCommandKind::Shell(luned::quick_commands::ShellCommand::Script(
+                luned::quick_commands::ShellScript::parse("cargo test").unwrap(),
+            )),
+        };
+        let mut quick_picker = Picker::open(
+            1,
+            List::Actions,
+            works(),
+            Machine::Local,
+            at_fix(Origin::Views),
+        );
+        let (_, ask) = quick_commands_asked(&mut quick_picker);
+        quick_picker.heard(Heard::QuickCommands {
+            ask,
+            found: Ok(listing_of(vec![command], vec![local])),
+        });
+        typed(&mut quick_picker, "quick-run-tests");
+        for width in [80u16, 120, 200] {
+            let line = footer_at(&quick_picker, width, 30);
+            assert!(
+                !line.contains(">/<"),
+                "bare keycaps on quick command at {width} cols: {line:?}"
+            );
+            assert!(
+                line.contains("<ENTER>")
+                    && line.contains("Run")
+                    && line.contains("<ESC>")
+                    && line.contains("Close"),
+                "missing primary/ESC labels on quick command at {width} cols: {line:?}"
+            );
+        }
+        let quick_200 = footer_at(&quick_picker, 200, 50);
+        assert_eq!(
+            quick_200,
+            "<ENTER> Run <Ctrl t> Tab <Ctrl r> Split R <Ctrl d> Split D <Ctrl e> Insert <Ctrl y> Copy <ESC> Close"
+        );
     }
 }
