@@ -833,6 +833,8 @@ impl Restart {
 
 const REMOTE_LIMIT: Duration = Duration::from_secs(60);
 
+const _: () = assert!(!REMOTE_LIMIT.is_zero());
+
 pub fn fetch(folder: &Path, on: &Machine, events: &Events) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
     let (folder, on) = (folder.to_owned(), on.clone());
@@ -925,17 +927,28 @@ pub fn mux_said(updated: &UpdateMuxResponse) -> Result<String, String> {
 
 #[must_use]
 pub fn remote_args(plan: &Plan, destination: &Destination) -> Vec<String> {
-    let mut args = vec![
-        "-T".to_owned(),
-        "-o".to_owned(),
-        "BatchMode=yes".to_owned(),
+    assert!(
+        !destination.as_str().is_empty(),
+        "remote update destination is not blank"
+    );
+    assert!(
+        !destination.as_str().starts_with('-'),
+        "remote update destination cannot be parsed as an ssh option"
+    );
+    let liveness = luned::ssh_liveness();
+    let expected_len = 3 + liveness.len() + 3 + usize::from(plan.has(Program::Mux));
+    let mut args = Vec::with_capacity(expected_len);
+    args.extend(["-T".to_owned(), "-o".to_owned(), "BatchMode=yes".to_owned()]);
+    args.extend(liveness);
+    args.extend([
         destination.to_string(),
         "lune".to_owned(),
         "update".to_owned(),
-    ];
+    ]);
     if plan.has(Program::Mux) {
         args.push("--mux".to_owned());
     }
+    assert_eq!(args.len(), expected_len);
     args
 }
 
@@ -1307,5 +1320,64 @@ mod tests {
         assert_eq!(modal.key(&bare('q'), Disabled), Keyed::Nothing);
         assert_eq!(modal.key(&alt('q'), Alt), Keyed::Close);
         assert_eq!(modal.key(&bare('q'), Enabled), Keyed::Close);
+    }
+
+    #[test]
+    fn remote_args_include_liveness_options_and_pass_ssh_validation() {
+        let behind = said(
+            ("0.3.0+1", "0.3.0+2"),
+            (Some("0.3.0+1"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        let plan_with_mux = here("0.3.0+2", &behind).plan(Program::Luned).unwrap();
+        let destination: Destination = "box".parse().unwrap();
+        let args = remote_args(&plan_with_mux, &destination);
+        let expected_with_mux = [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-o",
+            "ConnectTimeout=10",
+            "box",
+            "lune",
+            "update",
+            "--mux",
+        ];
+        assert_eq!(args, expected_with_mux);
+
+        let no_mux = said(("0.3.0+1", "0.3.0+2"), (None, "0.3.0+2"), "0.3.0+2");
+        let plan_without_mux = here("0.3.0+2", &no_mux).plan(Program::Luned).unwrap();
+        assert_eq!(
+            remote_args(&plan_without_mux, &destination),
+            expected_with_mux[..expected_with_mux.len() - 1]
+        );
+
+        let destination_index = args.iter().position(|arg| arg == "box").unwrap();
+        let mut ssh = Command::new("ssh");
+        ssh.args(["-G", "-F", "/dev/null"]);
+        ssh.args(&args[..=destination_index]);
+        let read = match ssh.output() {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => panic!("ssh: {error}"),
+        };
+        let stderr = String::from_utf8_lossy(&read.stderr);
+        assert!(read.status.success(), "{stderr}");
+        let stdout = String::from_utf8(read.stdout).unwrap();
+        for expected in [
+            "batchmode yes",
+            "serveraliveinterval 5",
+            "serveralivecountmax 2",
+            "connecttimeout 10",
+        ] {
+            assert!(
+                stdout.lines().any(|line| line == expected),
+                "missing {expected:?}"
+            );
+        }
     }
 }

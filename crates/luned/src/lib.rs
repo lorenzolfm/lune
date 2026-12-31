@@ -138,7 +138,7 @@ pub use process::{
 pub use remote::{
     Destination, FILE as HOSTS_FILE, HELD_MAX as BRIDGE_HELD_MAX, HOSTS_MAX, Line as HostsLine,
     Parsed as HostsParsed, THIS_MACHINE, named_by as hosts_named, parsed as hosts_parsed, said_by,
-    sharing, told_by,
+    sharing, ssh_liveness, told_by,
 };
 pub use shows::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
