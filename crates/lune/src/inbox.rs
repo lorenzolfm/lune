@@ -654,21 +654,31 @@ impl InboxEntry {
         }
     }
 
-    fn display_preview(&self) -> Cow<'_, str> {
+    fn display_preview(&self, room: usize) -> String {
+        assert!(room > 0, "the preview needs at least one cell");
         match self.kind {
             InboxKind::Waiting {
                 severity: WaitingSeverity::Error,
                 ..
             } => {
-                if self
+                let error = "Error";
+                let preview = if self
                     .preview
-                    .get(..5)
-                    .is_some_and(|head| head.eq_ignore_ascii_case("error"))
+                    .get(..error.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(error))
                 {
                     Cow::Borrowed(self.preview.as_str())
                 } else {
-                    Cow::Owned(format!("Error: {}", self.preview))
+                    Cow::Owned(format!("{error}: {}", self.preview))
+                };
+                if room <= cells(error) && cells(&preview) > room {
+                    return if room == 1 {
+                        indicators::FAILED_GLYPH.to_owned()
+                    } else {
+                        format!("{}…", indicators::FAILED_GLYPH)
+                    };
                 }
+                sidebar::cut(&preview, room)
             }
             InboxKind::Need { .. }
             | InboxKind::Waiting {
@@ -677,7 +687,7 @@ impl InboxEntry {
             }
             | InboxKind::FinishedView { .. }
             | InboxKind::FinishedEnded { .. }
-            | InboxKind::Activity { .. } => Cow::Borrowed(self.preview.as_str()),
+            | InboxKind::Activity { .. } => sidebar::cut(&self.preview, room),
         }
     }
 
@@ -789,32 +799,34 @@ impl Entry for InboxEntry {
         } else {
             0
         };
-        let display_preview = self.display_preview();
         let mut detail_pieces = Vec::new();
         let content_room = available.saturating_sub(age_reserve);
+        let agent_reserve = self
+            .agent()
+            .filter(|agent| !agent.is_empty())
+            .and_then(|agent| {
+                let reserve = cells(agent) + dot_cells;
+                (content_room > reserve).then_some((agent, reserve))
+            });
+        let after_agent = agent_reserve.map_or(content_room, |(_, reserve)| content_room - reserve);
         let label_reserve = self
             .activity_kind()
             .map(EventKind::label)
-            .filter(|label| label.as_str() != display_preview.as_ref())
+            .filter(|label| label != &self.preview)
             .and_then(|label| {
                 let reserve = cells(&label) + dot_cells;
-                (content_room >= reserve + MIN_ACTIVITY_PREVIEW_CELLS).then_some((label, reserve))
+                (after_agent >= reserve + MIN_ACTIVITY_PREVIEW_CELLS).then_some((label, reserve))
             });
         let preview_room = label_reserve
             .as_ref()
-            .map_or(content_room, |(_, reserve)| content_room - *reserve)
+            .map_or(after_agent, |(_, reserve)| after_agent - *reserve)
             .max(1);
-        let preview = sidebar::cut(&display_preview, preview_room);
-        let mut used = cells(&preview) + age_reserve;
-        if let Some((label, reserve)) = label_reserve {
-            used += reserve;
+        let preview = self.display_preview(preview_room);
+        if let Some((label, _)) = label_reserve {
             detail_pieces.push(Piece::shed(label, mute));
         }
-        if let Some(agent) = self.agent().filter(|agent| !agent.is_empty()) {
-            let needed = cells(agent) + dot_cells + used;
-            if needed <= available {
-                detail_pieces.push(Piece::shed(agent.to_owned(), mute));
-            }
+        if let Some((agent, _)) = agent_reserve {
+            detail_pieces.push(Piece::kept(agent.to_owned(), mute));
         }
         detail_pieces.push(Piece::kept(preview, self.preview_style()));
         if let Some(since) = since {
@@ -2366,11 +2378,23 @@ mod tests {
             let text = line.to_string();
             assert!(cells(&text) <= 16, "overflowed narrow width: {text:?}");
         }
-        let err_compact = plain(err_entry, 22);
+        for width in 20..=24 {
+            let cue = if width == 20 { "✗" } else { "✗…" };
+            for entry in [err_entry, pre_entry, def_entry] {
+                let lines = entry.lines(width, wall);
+                let detail = lines.last().unwrap().to_string();
+                assert!(detail.contains(&format!("claude · {cue} · ")), "{detail}");
+                assert!(cells(&detail) <= width, "{detail}");
+            }
+            assert!(!plain(blk_entry, width).contains('✗'));
+        }
+        assert!(plain(err_entry, 25).contains("claude · Error…"));
+        let err_compact = plain(err_entry, 26);
+        assert!(err_compact.contains("claude"), "{err_compact}");
         assert!(err_compact.contains("Error:"), "{err_compact}");
-        for line in err_entry.lines(22, wall) {
+        for line in err_entry.lines(26, wall) {
             let text = line.to_string();
-            assert!(cells(&text) <= 22, "overflowed compact width: {text:?}");
+            assert!(cells(&text) <= 26, "overflowed compact width: {text:?}");
         }
 
         let pre_wide = plain(pre_entry, 60);
@@ -2637,6 +2661,205 @@ mod tests {
             let cell = colourless.cell((x, 0)).unwrap();
             assert_eq!(cell.fg, Color::Reset, "colourless resets col {x} fg");
             assert_eq!(cell.bg, Color::Reset, "colourless resets col {x} bg");
+        }
+    }
+
+    #[test]
+    fn inbox_entry_lines_reserve_agent_name_across_sidebar_widths() {
+        let wall = ts(10_000);
+        let since_secs = 9_880;
+        let long_preview = "Need approval to run cargo test across all crates";
+        let previews = [
+            "Need approval now!",
+            "Need approval to run tests",
+            long_preview,
+        ];
+        let widths = [30, 40, 54];
+
+        for text in previews {
+            let agent = make_agent(
+                51,
+                &AgentStatus::Blocked {
+                    reason: BlockedReason::Permission,
+                    message: Some(Message::parse("message", text).unwrap()),
+                },
+                since_secs,
+            );
+            let entries = assemble(
+                Vec::new(),
+                vec![AgentInput {
+                    on: Machine::Local,
+                    machine: None,
+                    agent: &agent,
+                    project: Some("feat".to_owned()),
+                    worktree: Some("auth".to_owned()),
+                    place: None,
+                }],
+                Vec::new(),
+                wall,
+            );
+            let entry = &entries[0];
+
+            for width in widths {
+                let lines = entry.lines(width, wall);
+                assert_eq!(lines.len(), 2, "text={text:?} width={width}");
+                for line in &lines {
+                    let rendered = line.to_string();
+                    assert!(
+                        cells(&rendered) <= width,
+                        "text={text:?} width={width} overflowed: {rendered:?}"
+                    );
+                }
+                let detail = lines[1].to_string();
+                assert!(
+                    detail.contains("claude"),
+                    "text={text:?} width={width} hid agent: {detail:?}"
+                );
+                assert!(
+                    detail.contains("2m"),
+                    "text={text:?} width={width} hid age: {detail:?}"
+                );
+                let after_agent = width
+                    - DETAIL_INDENT
+                    - (cells(DOT) + AGE_BUDGET)
+                    - (cells("claude") + cells(DOT));
+                if cells(text) > after_agent {
+                    assert!(
+                        detail.contains('…'),
+                        "text={text:?} width={width} did not truncate preview: {detail:?}"
+                    );
+                }
+            }
+
+            if text == long_preview {
+                assert_eq!(
+                    entry.lines(30, wall)[1].to_string(),
+                    "   claude · Need appro… · 2m"
+                );
+                assert_eq!(
+                    entry.lines(40, wall)[1].to_string(),
+                    "   claude · Need approval to run… · 2m"
+                );
+                assert_eq!(
+                    entry.lines(54, wall)[1].to_string(),
+                    "   claude · Need approval to run cargo test ac… · 2m"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inbox_entry_lines_shed_activity_label_before_agent_and_handle_narrow_fallbacks() {
+        let wall = ts(10_000);
+        let since = ts(9_880);
+        let activity_event = EndedEvent {
+            at: since,
+            kind: EventKind::Known(Kind::AgentEnded),
+            project: Some("feat".to_owned()),
+            worktree: Some("auth".to_owned()),
+            agent: Some("claude".to_owned()),
+            preview: "Finished refactoring authentication middleware across workspace".to_owned(),
+            link: None,
+        };
+        let activity_entries = assemble_activity(
+            vec![EndedInput {
+                on: Machine::Local,
+                machine: None,
+                project: None,
+                worktree: None,
+                event: &activity_event,
+                place: None,
+            }],
+            ActivityFilter::All,
+            wall,
+        );
+        let activity = &activity_entries[0];
+
+        let wide_detail = activity.lines(54, wall)[1].to_string();
+        assert!(cells(&wide_detail) <= 54, "{wide_detail:?}");
+        assert!(wide_detail.contains("agent ended"), "{wide_detail:?}");
+        assert!(wide_detail.contains("claude"), "{wide_detail:?}");
+        assert!(wide_detail.contains('…'), "{wide_detail:?}");
+
+        let narrow_detail = activity.lines(30, wall)[1].to_string();
+        assert!(cells(&narrow_detail) <= 30, "{narrow_detail:?}");
+        assert!(!narrow_detail.contains("agent ended"), "{narrow_detail:?}");
+        assert!(narrow_detail.contains("claude"), "{narrow_detail:?}");
+        assert!(narrow_detail.contains('…'), "{narrow_detail:?}");
+
+        let duplicate_event = EndedEvent {
+            at: since,
+            kind: EventKind::Known(Kind::AgentEnded),
+            project: Some("feat".to_owned()),
+            worktree: Some("auth".to_owned()),
+            agent: Some("claude".to_owned()),
+            preview: "agent ended".to_owned(),
+            link: None,
+        };
+        let duplicate_entries = assemble_activity(
+            vec![EndedInput {
+                on: Machine::Local,
+                machine: None,
+                project: None,
+                worktree: None,
+                event: &duplicate_event,
+                place: None,
+            }],
+            ActivityFilter::All,
+            wall,
+        );
+        let duplicate_detail = duplicate_entries[0].lines(54, wall)[1].to_string();
+        assert_eq!(
+            duplicate_detail.matches("agent ended").count(),
+            1,
+            "{duplicate_detail:?}"
+        );
+        assert!(duplicate_detail.contains("claude"), "{duplicate_detail:?}");
+
+        let no_agent_need = make_need(
+            9,
+            "lune",
+            "Approve deploy",
+            "Need approval to run cargo test across all crates",
+            9_880,
+        );
+        let need_entries = assemble(
+            vec![NeedInput {
+                on: Machine::Local,
+                machine: None,
+                id: NonZeroU32::new(9).unwrap(),
+                need: &no_agent_need,
+                place: None,
+            }],
+            Vec::new(),
+            Vec::new(),
+            wall,
+        );
+        let need_detail = need_entries[0].lines(30, wall)[1].to_string();
+        assert_eq!(need_detail, "   Approve deploy — Ne… · 2m");
+
+        let exact_fit_detail = activity.lines(20, wall)[1].to_string();
+        assert!(cells(&exact_fit_detail) <= 20, "{exact_fit_detail:?}");
+        assert!(exact_fit_detail.contains("claude"), "{exact_fit_detail:?}");
+
+        let fallback_detail = activity.lines(19, wall)[1].to_string();
+        assert!(cells(&fallback_detail) <= 19, "{fallback_detail:?}");
+        assert!(!fallback_detail.contains("claude"), "{fallback_detail:?}");
+        assert!(fallback_detail.contains("Finished"), "{fallback_detail:?}");
+
+        for width in [0, 1, 3, 4, 8, 10, 12, 16] {
+            let lines = activity.lines(width, wall);
+            assert!(lines.len() >= 2, "width={width}");
+            if width > DETAIL_INDENT {
+                for line in &lines {
+                    let text = line.to_string();
+                    assert!(
+                        cells(&text) <= width,
+                        "width={width} overflowed: {text:?} ({} cells)",
+                        cells(&text)
+                    );
+                }
+            }
         }
     }
 }
