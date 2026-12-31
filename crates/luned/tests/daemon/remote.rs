@@ -648,6 +648,34 @@ fn a_dropped_bridge_is_unreached_with_its_projects_while_reconnecting() {
 }
 
 #[test]
+fn a_bridge_that_drops_after_each_snapshot_backs_off() {
+    let here = Host::new();
+    let far = Host::new();
+    let ssh = FakeSsh::new(here.bin());
+    ssh.reaches("far", far.vars());
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let mut daemon = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let mut killed = None;
+    eventually("luned says far is unreached", || {
+        let latest = ssh.bridges("far").last().copied();
+        let far_is_reached = here.host().remotes.iter().any(|remote| {
+            remote.destination == "far" && matches!(remote.reached, Some(Reached::Host(_)))
+        });
+        if far_is_reached && latest != killed {
+            let bridge = Pid::from_raw(i32::try_from(latest?).unwrap()).unwrap();
+            kill_process(bridge, Signal::KILL).unwrap();
+            killed = latest;
+        }
+        let mut said = daemon.said().iter();
+        said.any(|line| line.contains("far: unreached: "))
+            .then_some(())
+    });
+}
+
+#[test]
 fn two_daemons_that_watch_each_other_come_to_rest() {
     let here = Host::new();
     let far = Host::new();
