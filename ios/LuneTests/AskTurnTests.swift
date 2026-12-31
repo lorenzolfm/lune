@@ -1,4 +1,5 @@
 import LunePhone
+import SwiftUI
 import Testing
 
 @testable import Lune
@@ -77,6 +78,35 @@ struct AskTurnTests {
         let retry = ScrollFollow(lastTurn: AskTurn(words: turn.words), waiting: true)
         #expect(retry.shouldScroll(from: idle, awayFromEnd: true))
         #expect(!retry.shouldScroll(from: retry, awayFromEnd: false))
+    }
+
+    @Test func scrollFollowStartsFirstTurnEvenWhenAwayAndDoesNotScrollWhenCleared() {
+        let empty = ScrollFollow(lastTurn: nil, waiting: false)
+        let first = ScrollFollow(lastTurn: AskTurn(words: "hello"), waiting: true)
+
+        #expect(!empty.hasTurn)
+        #expect(first.hasTurn)
+        #expect(first.shouldScroll(from: empty, awayFromEnd: true))
+        #expect(!empty.shouldScroll(from: first, awayFromEnd: false))
+        #expect(!empty.shouldScroll(from: first, awayFromEnd: true))
+    }
+
+    @Test func talkBriefsWithoutTurnsAnchorAtTopWhileActiveTurnsAndFolderAskAnchorAtBottom() {
+        #expect(TranscriptScroll.initialAnchor(isTalk: true, hasTurns: false) == .top)
+        #expect(TranscriptScroll.initialAnchor(isTalk: true, hasTurns: true) == .bottom)
+        #expect(TranscriptScroll.initialAnchor(isTalk: false, hasTurns: false) == .bottom)
+        #expect(TranscriptScroll.initialAnchor(isTalk: false, hasTurns: true) == .bottom)
+    }
+
+    @Test func transcriptScrollThresholdAndJumpButtonRespectScrollbackAndTurnPresence() {
+        #expect(!TranscriptScroll.isAwayFromEnd(contentHeight: 500, visibleMaxY: 500))
+        #expect(!TranscriptScroll.isAwayFromEnd(contentHeight: 600, visibleMaxY: 500))
+        #expect(TranscriptScroll.isAwayFromEnd(contentHeight: 600.5, visibleMaxY: 500))
+
+        #expect(!TranscriptScroll.showsJumpButton(awayFromEnd: false, hasTurns: false))
+        #expect(!TranscriptScroll.showsJumpButton(awayFromEnd: true, hasTurns: false))
+        #expect(!TranscriptScroll.showsJumpButton(awayFromEnd: false, hasTurns: true))
+        #expect(TranscriptScroll.showsJumpButton(awayFromEnd: true, hasTurns: true))
     }
 
     @Test func wordsWhoseSendIsCancelledStayInTheBoxWithNoFailure() async {
