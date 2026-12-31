@@ -54,6 +54,18 @@ struct HeldStartSheet: View {
     }
 }
 
+enum WorktreeBusy: Equatable {
+    case closing
+    case updatingFlow
+
+    var label: String {
+        switch self {
+        case .closing: "Closing…"
+        case .updatingFlow: "Updating…"
+        }
+    }
+}
+
 struct WorktreeHeader: View {
     let worktree: Worktree
     let ask: () -> Void

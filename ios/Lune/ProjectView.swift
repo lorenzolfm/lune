@@ -162,9 +162,9 @@ struct ProjectView: View {
                 machine: seat.machine,
                 worktree: held.worktree,
                 start: { interactive, landHold in
-                    heldStart = nil
-                    performFlow(
-                        .start(interactive: interactive, landHold: landHold), in: held.worktree)
+                    if startFlow(interactive: interactive, landHold: landHold, in: held.worktree) {
+                        heldStart = nil
+                    }
                 },
                 onCancel: { heldStart = nil }
             )
@@ -224,49 +224,67 @@ extension ProjectView {
         }
     }
 
+    private func startFlow(interactive: Bool, landHold: LandHold, in worktree: Worktree) -> Bool {
+        let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
+        guard !closings.contains(worktree.id), !flowCoordinator.isBusy(worktreeSeat) else {
+            return false
+        }
+        let feedback = flowFeedback(failureTitle: ProjectFlowAction.startHeld.failureTitle)
+        guard feedback.confirmReached(seat.machine, in: luned) else { return false }
+        dispatchStartFlow(
+            interactive: interactive, landHold: landHold, in: worktree,
+            worktreeSeat: worktreeSeat, feedback: feedback)
+        return true
+    }
+
+    private func dispatchStartFlow(
+        interactive: Bool, landHold: LandHold, in worktree: Worktree,
+        worktreeSeat: WorktreeSeat, feedback: FlowControlFeedback
+    ) {
+        assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
+        let name = worktree.name
+        flowCoordinator.runBusy(
+            on: worktreeSeat, sensory: .impact(weight: .light),
+            busyAnnouncement: Spoken.startingFlow(worktree: name, interactive: interactive),
+            feedback: feedback
+        ) {
+            let flow = try await luned.startFlow(
+                on: seat.machine, worktree: worktree.id, interactive: interactive,
+                landHold: landHold)
+            if case .queued = flow.state {
+                queuedFlow = flow.detail ?? "Flow queued until a running flow ends."
+                return nil
+            }
+            return Spoken.startedFlow(worktree: name, interactive: interactive)
+        }
+        assert(flowCoordinator.isBusy(worktreeSeat), "startFlow must mark the worktree seat busy")
+    }
+
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
-        guard !closings.contains(worktree.id) else { return }
+        let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
+        guard !closings.contains(worktree.id), !flowCoordinator.isBusy(worktreeSeat) else { return }
         let feedback = flowFeedback(failureTitle: action.failureTitle)
         guard feedback.confirmReached(seat.machine, in: luned) else { return }
+        let target = { FlowControlTarget(seat: seat, worktree: worktree, flow: $0) }
         switch action {
         case .start(let interactive, let landHold):
-            assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
-            let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
-            let name = worktree.name
-            flowCoordinator.runBusy(
-                on: worktreeSeat,
-                sensory: .impact(weight: .light),
-                busyAnnouncement: Spoken.startingFlow(worktree: name, interactive: interactive),
-                feedback: feedback,
-                operation: {
-                    let flow = try await luned.startFlow(
-                        on: seat.machine, worktree: worktree.id, interactive: interactive,
-                        landHold: landHold)
-                    if case .queued = flow.state {
-                        queuedFlow = flow.detail ?? "Flow queued until a running flow ends."
-                        return nil
-                    }
-                    return Spoken.startedFlow(worktree: name, interactive: interactive)
-                }
-            )
+            dispatchStartFlow(
+                interactive: interactive, landHold: landHold, in: worktree,
+                worktreeSeat: worktreeSeat, feedback: feedback)
         case .startHeld:
+            guard worktree.flow.canStartNew else { return }
             heldStart = HeldStart(worktree: worktree)
         case .control(let control, let harness, let flow):
-            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(
-                control, harness: harness, on: target, in: luned, feedback: feedback)
+                control, harness: harness, on: target(flow), in: luned, feedback: feedback)
         case .editHold(let flow):
-            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
-            flowCoordinator.beginHoldEdit(on: target)
+            flowCoordinator.beginHoldEdit(on: target(flow))
         case .clearHold(let flow):
-            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
-            flowCoordinator.clearHold(of: target, in: luned, feedback: feedback)
+            flowCoordinator.clearHold(of: target(flow), in: luned, feedback: feedback)
         case .moveFlow(let destination, let flow):
-            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
-            flowCoordinator.moveFlow(target, to: destination, in: luned, feedback: feedback)
+            flowCoordinator.moveFlow(target(flow), to: destination, in: luned, feedback: feedback)
         case .clearStartAfter(let flow):
-            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
-            flowCoordinator.clearStartAfter(of: target, in: luned, feedback: feedback)
+            flowCoordinator.clearStartAfter(of: target(flow), in: luned, feedback: feedback)
         }
     }
 
@@ -342,18 +360,6 @@ extension ProjectView {
 
     private var queuedShown: Binding<Bool> {
         Binding(get: { queuedFlow != nil }, set: { if !$0 { queuedFlow = nil } })
-    }
-}
-
-enum WorktreeBusy: Equatable {
-    case closing
-    case updatingFlow
-
-    var label: String {
-        switch self {
-        case .closing: "Closing…"
-        case .updatingFlow: "Updating…"
-        }
     }
 }
 

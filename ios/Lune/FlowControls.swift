@@ -146,8 +146,11 @@ final class FlowControlCoordinator {
         in luned: Luned,
         feedback: FlowControlFeedback
     ) {
-        pendingHoldEdit = nil
+        guard !busy.contains(target.seat) else { return }
         guard feedback.confirmReached(target.seat.machine, in: luned) else { return }
+        if pendingHoldEdit?.seat == target.seat {
+            pendingHoldEdit = nil
+        }
         runBusy(
             on: target.seat,
             sensory: .impact(weight: .light),
@@ -162,6 +165,10 @@ final class FlowControlCoordinator {
                 return Spoken("Updated land hold on \(target.worktreeName)")
             }
         )
+        assert(busy.contains(target.seat), "submitHoldEdit must mark the target seat busy")
+        assert(
+            pendingHoldEdit?.seat != target.seat,
+            "submitHoldEdit must clear the submitted hold edit")
     }
 
     func clearHold(
