@@ -1,10 +1,15 @@
 #[cfg(test)]
 mod seeded;
 
+use libghostty_vt::RenderState;
+use libghostty_vt::render::{CellIterator, RowIterator};
 use lune_protocol::grapheme::Grapheme;
 use lune_protocol::made::Made;
 
-use super::{Draw, Ending, Pushed, RowShift, Screen, ScrolledView, Since, Size, View};
+use super::{
+    Draw, Ending, Pushed, RowPoint, RowShift, Screen, ScrolledView, Since, Size, View, lines,
+    read_row, read_styled_row,
+};
 use crate::api;
 use crate::asked::{SIDE_MAX, TerminalKey};
 use crate::frame::{self, Flags, Scrollback};
@@ -583,6 +588,43 @@ fn check_watcher_against_drawn<'w>(
     })
 }
 
+fn check_row_reads(screen: &Screen) {
+    let terminal = screen.answering.terminal();
+    let (columns, rows) = screen.size.get();
+    let mut render = RenderState::new().expect("create a render state");
+    let snapshot = render.update(terminal).expect("render the whole screen");
+    let mut row_iterator = RowIterator::new().expect("create a row iterator");
+    let mut cell_iterator = CellIterator::new().expect("create a cell iterator");
+    let mut text = String::new();
+    let mut cells = Vec::new();
+    let rendered = lines(
+        &mut row_iterator.update(&snapshot).expect("iterate the rows"),
+        &mut cell_iterator,
+        &mut text,
+        &mut cells,
+        usize::from(columns),
+        usize::from(rows),
+    )
+    .expect("read the rendered rows");
+    for (y, expected) in (0..u32::from(rows)).zip(&rendered) {
+        let row = RowPoint::Active(y);
+        let styled = read_styled_row(terminal, columns, row, &mut text, &mut cells)
+            .expect("read a styled row");
+        assert_eq!(&styled, expected, "row {y} diverged from its render");
+        let plain =
+            read_row(terminal, columns, row, &mut text, &mut cells).expect("read a plain row");
+        assert_eq!(plain.ending(), expected.ending());
+        assert!(
+            plain
+                .cells()
+                .iter()
+                .map(|cell| &cell.glyph)
+                .eq(expected.cells().iter().map(|cell| &cell.glyph)),
+            "plain row {y} diverged from its render"
+        );
+    }
+}
+
 fn check_bottom_frame<'w>(
     key: TerminalKey,
     screen: &mut Screen,
@@ -630,6 +672,7 @@ fn check_bottom_frame<'w>(
             "returning from scrollback frame diverged from whole frame"
         );
     }
+    check_row_reads(reference);
     updated
 }
 

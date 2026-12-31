@@ -1381,8 +1381,20 @@ fn cell_style(cell: &CellIteration<'static, '_>) -> Result<Style, Error> {
 fn grid_ref_style(
     grid_ref: &GridRef<'_>,
     raw: libghostty_vt::screen::Cell,
+    codepoint: u32,
+    row_styled: bool,
+    default_style: Style,
 ) -> Result<Style, Error> {
-    cell_bg_style(raw, grid_ref.style()?)
+    let style = if row_styled && raw.has_styling()? {
+        grid_ref.style()?
+    } else {
+        default_style
+    };
+    if codepoint == 0 {
+        cell_bg_style(raw, style)
+    } else {
+        Ok(style)
+    }
 }
 
 fn classify_cell(
@@ -1515,48 +1527,83 @@ fn read_row_with_style(
     let column_count = usize::from(columns);
     kept.clear();
     kept.reserve(column_count);
+    let default_style = Style::default();
     let mut visited = 0usize;
     let mut spacer_owed = false;
     let mut padded = false;
     let mut wraps = false;
+    let mut row_has_grapheme = false;
+    let mut row_styled = false;
+    let mut blank = None;
     let mut stack_buffer = ['\0'; 16];
+    let mut char_buffer = [0u8; 4];
     for x in 0..columns {
         let grid_ref = terminal.grid_ref(row.at(x))?;
         if x == 0 {
-            wraps = grid_ref.row()?.is_wrapped()?;
+            let raw_row = grid_ref.row()?;
+            wraps = raw_row.is_wrapped()?;
+            row_has_grapheme = raw_row.has_grapheme_cluster()?;
+            row_styled = raw_row.is_styled()?;
         }
         let raw = grid_ref.cell()?;
-        let wide = raw.wide()?;
-        text.clear();
-        match grid_ref.graphemes(&mut stack_buffer) {
-            Ok(0) => {}
-            Ok(len) => text.extend(stack_buffer[..len].iter().copied()),
-            Err(Error::OutOfSpace { required }) => {
-                if required > GRAPHEME_CHARS_MAX {
-                    return Err(Error::InvalidValue);
-                }
-                let mut heap_buffer = vec!['\0'; required];
-                let len = grid_ref.graphemes(&mut heap_buffer)?;
-                text.extend(heap_buffer[..len].iter().copied());
-            }
-            Err(error) => return Err(error),
+        if !spacer_owed
+            && let Some((blank_raw, style)) = blank
+            && blank_raw == raw
+        {
+            kept.push(Cell {
+                glyph: Glyph::Blank,
+                style,
+            });
+            visited += 1;
+            continue;
         }
-        let glyph = classify_cell(wide, text, visited, column_count, spacer_owed);
+        let wide = raw.wide()?;
+        let codepoint = raw.codepoint()?;
+        let shown = if codepoint == 0 {
+            ""
+        } else if row_has_grapheme && raw.content_tag()? == CellContentTag::CodepointGrapheme {
+            text.clear();
+            match grid_ref.graphemes(&mut stack_buffer) {
+                Ok(len) => text.extend(stack_buffer[..len].iter().copied()),
+                Err(Error::OutOfSpace { required }) => {
+                    if required > GRAPHEME_CHARS_MAX {
+                        return Err(Error::InvalidValue);
+                    }
+                    let mut heap_buffer = vec!['\0'; required];
+                    let len = grid_ref.graphemes(&mut heap_buffer)?;
+                    text.extend(heap_buffer[..len].iter().copied());
+                }
+                Err(error) => return Err(error),
+            }
+            text.as_str()
+        } else {
+            let single = char::from_u32(codepoint).ok_or(Error::InvalidValue)?;
+            single.encode_utf8(&mut char_buffer)
+        };
+        let glyph = classify_cell(wide, shown, visited, column_count, spacer_owed);
         spacer_owed = wide == CellWide::Wide;
         match glyph {
             CellGlyph::None => {}
             CellGlyph::Padding => padded = true,
             CellGlyph::One(glyph) => {
                 let style = match row_style {
-                    RowStyle::Plain => Style::default(),
-                    RowStyle::Styled => grid_ref_style(&grid_ref, raw)?,
+                    RowStyle::Plain => default_style,
+                    RowStyle::Styled => {
+                        grid_ref_style(&grid_ref, raw, codepoint, row_styled, default_style)?
+                    }
                 };
+                if codepoint == 0 {
+                    assert_eq!(glyph, Glyph::Blank);
+                    blank = Some((raw, style));
+                }
                 kept.push(Cell { glyph, style });
             }
             CellGlyph::TwoBlanks => {
                 let style = match row_style {
-                    RowStyle::Plain => Style::default(),
-                    RowStyle::Styled => grid_ref_style(&grid_ref, raw)?,
+                    RowStyle::Plain => default_style,
+                    RowStyle::Styled => {
+                        grid_ref_style(&grid_ref, raw, codepoint, row_styled, default_style)?
+                    }
                 };
                 kept.push(Cell {
                     glyph: Glyph::Blank,
@@ -3262,5 +3309,51 @@ mod tests {
             foreign.since(&after_roundtrip),
             foreign.view().since(after_roundtrip.view())
         );
+    }
+
+    #[test]
+    fn read_rows_shows_a_mark_that_joined_a_drawn_cell_without_clustering() {
+        let mut screen = scrolling(12, 2);
+        assert_eq!(answered(&mut screen, b"\x1b[?2027le"), b"");
+        let _ = screen.drawn().unwrap();
+        assert_eq!(answered(&mut screen, "\u{301}".as_bytes()), b"");
+        let _ = screen.drawn().unwrap();
+
+        let rows = screen.read_rows(0, ReadRowsCount::ONE).unwrap();
+        assert_eq!(glyphs(&rows[0])[0], narrow("e\u{301}"));
+    }
+
+    #[test]
+    fn styled_scrollback_short_circuits_match_viewport_reference() {
+        let mut screen = scrolling(14, 5);
+        let mut reference = scrolling(14, 5);
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let payload = format!(
+            "\r\n\
+             plain-row\r\n\
+             \x1b[48;5;196m\x1b[K\x1b[0m\r\n\
+             \x1b[48;2;10;20;30m\x1b[K\x1b[0m\r\n\
+             \x1b[41m\x1b[2X\x1b[2C\x1b[42m\x1b[2X\x1b[2C\x1b[41m\x1b[2X\x1b[0m\r\n\
+             \x1b[1;4;44m中\x1b[0m\r\x1b[X\r\n\
+             \x1b[1;33;44m中\x1b[0m \x1b[48;2;5;6;7m  \x1b[0m\r\n\
+             1234567890123中\r\n\
+             \x1b[38;5;82me\u{0301} 👍🏽 {family}\x1b[0m\r\n\
+             {family} e\u{0301}\r\n\
+             active-0\r\n\
+             active-1\r\n\
+             active-2\r\n\
+             active-3"
+        );
+        assert_eq!(answered(&mut screen, payload.as_bytes()), b"");
+        assert_eq!(answered(&mut reference, payload.as_bytes()), b"");
+        let _ = screen.drawn().unwrap();
+
+        let scrollback = screen.scrollback();
+        assert!(scrollback >= 10, "scrollback has {scrollback} rows");
+        for back in 1..=scrollback {
+            let actual = screen.scrolled_from(back, None).unwrap();
+            let expected = viewport_scrolled_reference(&mut reference, back);
+            assert_eq!(actual.view(), &expected, "mismatch at back={back}");
+        }
     }
 }
