@@ -94,6 +94,7 @@ const ON_WHAT_FIELDS: [&str; 15] = [
     "cmd",
 ];
 
+const _: () = assert!(IDS_MAX <= crate::statuses::AGENTS_MAX);
 const _: () = assert!(ALL_KINDS.len() == KINDS.len() + AGY_KINDS.len());
 const _: () = assert!(WINDOW_BYTES > 0);
 const _: () = assert!(WINDOW_BYTES < u64::MAX);
@@ -193,19 +194,29 @@ impl Folders {
         ids: &[SessionId],
         runs_in: &RunsIn,
     ) -> HashMap<SessionId, io::Result<Option<PathBuf>>> {
-        let mut resolved: HashMap<SessionId, io::Result<Option<PathBuf>>> = HashMap::new();
-        let mut wanted: Vec<SessionId> = Vec::new();
-        let mut seen: HashSet<SessionId> = HashSet::new();
+        assert!(
+            ids.len() <= crate::statuses::AGENTS_MAX,
+            "a transcript lookup stays within AGENTS_MAX"
+        );
+        let mut resolved = HashMap::with_capacity(ids.len());
+        let mut wanted = Vec::new();
+        let mut seen = HashSet::with_capacity(ids.len());
         for id in ids {
-            if !seen.insert(id.clone()) {
+            if !seen.insert(id) {
                 continue;
             }
             match runs_in.located(harness, id) {
                 Located::Named(path) => {
-                    resolved.insert(id.clone(), Ok(Some(path.to_owned())));
+                    assert!(
+                        !path.as_os_str().is_empty(),
+                        "a named transcript has a non-empty path"
+                    );
+                    let replaced = resolved.insert(id.clone(), Ok(Some(path.to_owned())));
+                    assert!(replaced.is_none(), "each unique id is resolved once");
                 }
                 Located::Unreachable(error) => {
-                    resolved.insert(id.clone(), Err(error));
+                    let replaced = resolved.insert(id.clone(), Err(error));
+                    assert!(replaced.is_none(), "each unique id is resolved once");
                 }
                 Located::LookUp => {
                     wanted.push(id.clone());
@@ -226,11 +237,13 @@ impl Folders {
                             "a found transcript has a non-empty path"
                         );
                     }
-                    resolved.insert(id, found);
+                    let replaced = resolved.insert(id, found);
+                    assert!(replaced.is_none(), "each unique id is resolved once");
                 }
             } else {
                 for id in wanted {
-                    resolved.insert(id, Ok(None));
+                    let replaced = resolved.insert(id, Ok(None));
+                    assert!(replaced.is_none(), "each unique id is resolved once");
                 }
             }
         }
@@ -1431,6 +1444,10 @@ enum Lookup {
 
 impl Lookup {
     fn of(found: HashMap<SessionId, PathBuf>, unread: Option<String>, wanted: usize) -> Self {
+        assert!(
+            found.len() <= wanted,
+            "found sessions cannot exceed wanted count"
+        );
         match unread {
             Some(why) if found.len() < wanted => Lookup::Partial { found, why },
             _ => Lookup::Resolved(found.into_iter().map(|(id, path)| (id, Ok(path))).collect()),
@@ -1463,6 +1480,10 @@ fn lookup(
     ids: &[SessionId],
     runs_in: &RunsIn,
 ) -> Lookup {
+    assert!(
+        ids.len() <= crate::statuses::AGENTS_MAX,
+        "a transcript lookup stays within AGENTS_MAX"
+    );
     match harness {
         TranscriptHarness::Claude => claude_sessions(root, ids, runs_in),
         TranscriptHarness::Antigravity => Lookup::each(ids, |id| agy_file(root, id)),
@@ -1562,7 +1583,11 @@ fn pi_sessions(pi: &Path, ids: &[SessionId], entries_max: usize) -> Lookup {
                 }
             };
         for (id, path) in folder_found {
-            found.entry(id).or_insert(path);
+            let replaced = found.insert(id, path);
+            assert!(
+                replaced.is_none(),
+                "pi_scan_folder only returns unfound ids"
+            );
         }
         if found.len() == wanted.len() {
             break;
@@ -1586,6 +1611,9 @@ fn pi_scan_folder(
     entries_read: &mut usize,
     entries_max: usize,
 ) -> Result<HashMap<SessionId, PathBuf>, Unlisted> {
+    assert!(entries_max > 0, "a pi folder scan reads some entries");
+    assert!(*entries_read <= entries_max);
+    assert!(found.len() < wanted.len(), "some wanted ids remain unfound");
     let unread = |error: io::Error| Unlisted::Unread(format!("{}: {error}", folder.display()));
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -1602,8 +1630,9 @@ fn pi_scan_folder(
                 folder.display()
             )));
         }
-        let path = entry.map_err(unread)?.path();
-        let Some(id) = pi_session_id(&path) else {
+        let entry = entry.map_err(unread)?;
+        let file_name = entry.file_name();
+        let Some(id) = file_name.to_str().and_then(pi_session_id_from_name) else {
             continue;
         };
         let Some(&session_id) = wanted.get(id) else {
@@ -1612,6 +1641,7 @@ fn pi_scan_folder(
         if found.contains_key(session_id) {
             continue;
         }
+        let path = entry.path();
         if folder_found
             .get(session_id)
             .is_some_and(|kept| kept <= &path)
@@ -1623,6 +1653,10 @@ fn pi_scan_folder(
         }
     }
     assert!(*entries_read <= entries_max);
+    assert!(
+        folder_found.len() <= wanted.len() - found.len(),
+        "a pi folder scan finds at most the remaining wanted ids"
+    );
     Ok(folder_found)
 }
 
