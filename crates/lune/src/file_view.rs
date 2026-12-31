@@ -99,6 +99,11 @@ mod file_search {
     };
     use crate::{menu, sidebar, sweep};
 
+    pub(super) struct SearchFooter {
+        pub(super) text: String,
+        pub(super) cursor_col: Option<u16>,
+    }
+
     #[derive(Clone, Debug, Default)]
     enum SearchMatches {
         #[default]
@@ -191,10 +196,14 @@ mod file_search {
             self.matches = SearchMatches::of(found);
         }
 
-        fn footer(&self, typing: bool, shortcuts: SingleKeyShortcuts, width: usize) -> String {
+        fn footer(
+            &self,
+            typing: bool,
+            shortcuts: SingleKeyShortcuts,
+            width: usize,
+        ) -> SearchFooter {
             const QUERY_COLUMNS_MIN: usize = 4;
             let count = self.matches.count_label();
-            let caret = if typing { "_" } else { "" };
             let raw_hints = if typing {
                 SEARCH_TYPING_HINTS
             } else if self.matches.is_empty() {
@@ -206,15 +215,34 @@ mod file_search {
             assert!(!hints.is_empty(), "search footer always retains Esc hint");
             let status = format!("  ({count})");
             let prefix = if width > 2 { " /" } else { "/" };
-            let room = width.saturating_sub(prefix.len() + caret.len());
+            let room = width.saturating_sub(prefix.len());
             let query = self.query.as_str();
-            let budget = if room >= status.len() + sweep::cells(query).min(QUERY_COLUMNS_MIN) {
-                room - status.len()
-            } else {
-                room
+            let cursor_cells = usize::from(typing);
+            let field_width_min = (sweep::cells(query) + cursor_cells).min(QUERY_COLUMNS_MIN);
+            let (field_width, trailer) = match room.checked_sub(status.len()) {
+                Some(field_width) if field_width >= field_width_min => {
+                    (field_width, format!("{status}  {hints} "))
+                }
+                _ => (room, String::new()),
             };
-            let fitted = sidebar::tail(query, budget);
-            format!("{prefix}{fitted}{caret}{status}  {hints} ")
+            if !typing {
+                let fitted = sidebar::tail(query, field_width);
+                return SearchFooter {
+                    text: format!("{prefix}{fitted}{trailer}"),
+                    cursor_col: None,
+                };
+            }
+            let viewport = self.query.viewport(field_width);
+            let prefix_cols = u16::try_from(prefix.len()).expect("search prefix fits a u16");
+            let cursor_col = prefix_cols.saturating_add(viewport.cursor_col);
+            assert!(
+                usize::from(cursor_col) <= prefix.len() + field_width,
+                "search cursor stays within the query field"
+            );
+            SearchFooter {
+                text: format!("{prefix}{}{trailer}", viewport.text),
+                cursor_col: Some(cursor_col),
+            }
         }
     }
 
@@ -307,7 +335,11 @@ mod file_search {
             }
         }
 
-        pub(super) fn footer(&self, shortcuts: SingleKeyShortcuts, width: usize) -> Option<String> {
+        pub(super) fn footer(
+            &self,
+            shortcuts: SingleKeyShortcuts,
+            width: usize,
+        ) -> Option<SearchFooter> {
             let state = self.active()?;
             assert!(self.is_typing() || !state.query.is_empty());
             Some(state.footer(self.is_typing(), shortcuts, width))
@@ -588,7 +620,7 @@ impl FileText {
         buffer: &mut Buffer,
         area: Rect,
         shortcuts: SingleKeyShortcuts,
-    ) -> u16 {
+    ) -> Option<CursorPlacement> {
         assert!(area.width > 0, "file text draw requires non-zero width");
         assert!(area.height > 0, "file text draw requires non-zero height");
         let bottom = area.bottom();
@@ -654,17 +686,22 @@ impl FileText {
 
         if let Some(footer) = footer {
             let style = Style::new().bg(moonlight::HEADER).fg(moonlight::MUTE);
-            let told = match self.search.footer(shortcuts, usize::from(area.width)) {
-                Some(search_footer) => search_footer.into(),
-                None => menu::pane_hints(FOOTER_HINTS, shortcuts),
-            };
-            draw_bar(buffer, area, footer, &told, style);
-            if self.search.is_typing() {
-                return footer;
+            if let Some(search_footer) = self.search.footer(shortcuts, usize::from(area.width)) {
+                draw_bar(buffer, area, footer, &search_footer.text, style);
+                if let Some(cursor_col) = search_footer.cursor_col {
+                    return CursorPlacement::text_input(
+                        Position::new(area.x.saturating_add(cursor_col), footer),
+                        area,
+                    );
+                }
+            } else {
+                let told = menu::pane_hints(FOOTER_HINTS, shortcuts);
+                draw_bar(buffer, area, footer, &told, style);
             }
         }
         let row = u16::try_from(self.cursor - self.scroll).unwrap_or(u16::MAX);
-        body.saturating_add(row).min(body_bottom.saturating_sub(1))
+        let body_row = body.saturating_add(row).min(body_bottom.saturating_sub(1));
+        cursor::navigation_on_row(buffer, area, body_row)
     }
 }
 
@@ -816,11 +853,11 @@ impl FilePane {
         let width = usize::from(area.width);
         let mute = Style::new().fg(moonlight::MUTE);
         let path = &self.path;
-        let cursor_row = match &mut self.state {
+        let placement = match &mut self.state {
             FilePaneState::Unread | FilePaneState::Reading => {
                 let told = format!("Loading {path}…");
                 buffer.set_stringn(area.x, area.y, told, width, mute);
-                area.y
+                cursor::navigation_on_row(buffer, area, area.y)
             }
             FilePaneState::Failed(why) => {
                 draw_pinned_header(buffer, area, path.as_str(), "[Error]");
@@ -848,18 +885,18 @@ impl FilePane {
                     let told = format!(" {}", edit_action_hint(shortcuts));
                     draw_bar(buffer, area, footer, &told, style);
                 }
-                area.y
+                cursor::navigation_on_row(buffer, area, area.y)
             }
             FilePaneState::Binary { total_bytes } => {
                 draw_pinned_header(buffer, area, path.as_str(), "[Binary]");
                 let size = format_byte_size(*total_bytes);
                 let banner = format!("Binary file ({size}), no preview{}", edit_hint(shortcuts));
                 draw_banner(buffer, area, area.bottom(), &banner);
-                area.y
+                cursor::navigation_on_row(buffer, area, area.y)
             }
             FilePaneState::Text(text) => text.draw(path, buffer, area, shortcuts),
         };
-        focused.then(|| cursor::navigation_on_row(buffer, area, cursor_row))?
+        if focused { placement } else { None }
     }
 }
 
@@ -1191,6 +1228,7 @@ mod tests {
         FileAction, FilePane, FilePaneState, editor_argv_for, format_byte_size, highlight_snippet,
         tab_label,
     };
+    use crate::cursor::{CursorPlacement, CursorRole};
     use crate::moonlight;
 
     const MAIN: &str = "fn main() {\n    let x = 42;\n    println!(\"{x}\");\n}\n";
@@ -1297,7 +1335,7 @@ mod tests {
         assert!(!pane.paste("let"), "no search takes the paste");
         press(&mut pane, KeyCode::Char('/'), KeyModifiers::NONE, Enabled);
         assert!(pane.paste("let x\n"));
-        assert!(drawn(&mut pane, 60, 8, Enabled)[7].contains("/let x_  (1/1)"));
+        assert!(drawn(&mut pane, 60, 8, Enabled)[7].contains("/let x  (1/1)"));
         press(&mut pane, KeyCode::Enter, KeyModifiers::NONE, Enabled);
         let edit = press(&mut pane, KeyCode::Char('e'), KeyModifiers::NONE, Enabled);
         assert_eq!(edit, edit_at("src/main.rs", 2));
@@ -1940,22 +1978,217 @@ mod tests {
         assert_eq!(super::visible_prefix("a界b", 3), "a界");
     }
 
+    fn draw_cursor(
+        pane: &mut FilePane,
+        area: Rect,
+        focused: bool,
+        mode: SingleKeyShortcuts,
+    ) -> (Vec<String>, Option<CursorPlacement>) {
+        let mut buffer = Buffer::empty(area);
+        let cursor = pane.draw(&mut buffer, area, focused, mode);
+        let rows = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        (rows, cursor)
+    }
+
     #[test]
-    fn narrow_search_footer_keeps_the_query_tail_caret_and_count_visible() {
+    fn narrow_search_footer_scrolls_query_and_tracks_hardware_cursor() {
         let mut pane = pane_of("notes.txt", text("a long query ending in 界"));
         press(&mut pane, KeyCode::Char('/'), KeyModifiers::NONE, Enabled);
         assert!(pane.paste("a long query ending in 界"));
-        let footer = &drawn(&mut pane, 20, 4, Enabled)[3];
-        assert!(footer.contains(" /…"), "{footer}");
-        assert!(
-            footer.ends_with("_  (1/1)") && footer.contains('界'),
-            "{footer}"
+
+        let area = Rect::new(0, 0, 20, 4);
+        let (rows, cursor) = draw_cursor(&mut pane, area, true, Enabled);
+        let footer = &rows[3];
+        assert!(footer.starts_with(" /"), "{footer}");
+        assert!(footer.contains('界'), "{footer}");
+        assert!(footer.contains("  (1/1)"), "{footer}");
+        assert!(!footer.contains('_'), "{footer}");
+        assert_eq!(
+            cursor,
+            Some(CursorPlacement {
+                position: Position::new(12, 3),
+                role: CursorRole::TextInput,
+            })
         );
+
+        let very_narrow = Rect::new(0, 0, 10, 4);
+        let (narrow_rows, narrow_cursor) = draw_cursor(&mut pane, very_narrow, true, Enabled);
+        assert!(narrow_rows[3].starts_with(" /"), "{narrow_rows:?}");
+        assert!(narrow_rows[3].contains('界'), "{narrow_rows:?}");
+        assert!(!narrow_rows[3].contains("(1/1)"), "{narrow_rows:?}");
+        assert_eq!(
+            narrow_cursor,
+            Some(CursorPlacement {
+                position: Position::new(9, 3),
+                role: CursorRole::TextInput,
+            })
+        );
+
         press(&mut pane, KeyCode::Enter, KeyModifiers::NONE, Enabled);
-        let footer = &drawn(&mut pane, 20, 4, Enabled)[3];
-        assert!(
-            footer.ends_with("  (1/1)") && footer.contains('界'),
-            "{footer}"
+        let (browsed_rows, browsed_cursor) = draw_cursor(&mut pane, area, true, Enabled);
+        let browsed_footer = &browsed_rows[3];
+        assert!(browsed_footer.contains('界'), "{browsed_footer}");
+        assert!(browsed_footer.contains("  (1/1)"), "{browsed_footer}");
+        assert_eq!(
+            browsed_cursor.map(|placement| (placement.position.y, placement.role)),
+            Some((1, CursorRole::NavigationRow))
+        );
+    }
+
+    #[test]
+    fn browsed_search_footer_spends_no_cell_on_a_cursor_and_marks_a_cut_query() {
+        let mut pane = pane_of("notes.txt", text("hello"));
+        press(&mut pane, KeyCode::Char('/'), KeyModifiers::NONE, Enabled);
+        assert!(pane.paste("hello"));
+        assert!(drawn(&mut pane, 14, 4, Enabled)[3].starts_with(" /ello  (1/1)"));
+
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE, Enabled);
+        assert_eq!(drawn(&mut pane, 14, 4, Enabled)[3], " /hello  (1/1)");
+        assert_eq!(drawn(&mut pane, 13, 4, Enabled)[3], " /…llo  (1/1)");
+        assert_eq!(drawn(&mut pane, 7, 4, Enabled)[3], " /hello");
+        assert_eq!(drawn(&mut pane, 6, 4, Enabled)[3], " /…llo");
+    }
+
+    #[test]
+    fn file_search_cursor_tracks_empty_ascii_wide_and_post_search_navigation() {
+        let mut pane = pane_of("src/main.rs", text("fn main() {\n    let 日本 = 42;\n}\n"));
+        let area = Rect::new(5, 3, 40, 6);
+        let footer_y = area.bottom() - 1;
+        let none = KeyModifiers::NONE;
+
+        let (_, initial) = draw_cursor(&mut pane, area, true, Enabled);
+        assert_eq!(
+            initial.map(|placement| (placement.position.y, placement.role)),
+            Some((area.y + 1, CursorRole::NavigationRow))
+        );
+
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        let (_, empty_cursor) = draw_cursor(&mut pane, area, true, Enabled);
+        assert_eq!(
+            empty_cursor,
+            Some(CursorPlacement {
+                position: Position::new(area.x + 2, footer_y),
+                role: CursorRole::TextInput,
+            })
+        );
+
+        for typed in "let ".chars() {
+            press(&mut pane, KeyCode::Char(typed), none, Enabled);
+        }
+        let (_, ascii_cursor) = draw_cursor(&mut pane, area, true, Enabled);
+        assert_eq!(
+            ascii_cursor,
+            Some(CursorPlacement {
+                position: Position::new(area.x + 6, footer_y),
+                role: CursorRole::TextInput,
+            })
+        );
+
+        for typed in "日本".chars() {
+            press(&mut pane, KeyCode::Char(typed), none, Enabled);
+        }
+        let (_, wide_cursor) = draw_cursor(&mut pane, area, true, Enabled);
+        assert_eq!(
+            wide_cursor,
+            Some(CursorPlacement {
+                position: Position::new(area.x + 10, footer_y),
+                role: CursorRole::TextInput,
+            })
+        );
+
+        press(&mut pane, KeyCode::Backspace, none, Enabled);
+        let (_, after_backspace) = draw_cursor(&mut pane, area, true, Enabled);
+        assert_eq!(
+            after_backspace,
+            Some(CursorPlacement {
+                position: Position::new(area.x + 8, footer_y),
+                role: CursorRole::TextInput,
+            })
+        );
+
+        let (_, unfocused) = draw_cursor(&mut pane, area, false, Enabled);
+        assert_eq!(unfocused, None);
+
+        press(&mut pane, KeyCode::Enter, none, Enabled);
+        let (_, after_enter) = draw_cursor(&mut pane, area, true, Enabled);
+        assert_eq!(
+            after_enter.map(|placement| (placement.position.y, placement.role)),
+            Some((area.y + 2, CursorRole::NavigationRow))
+        );
+
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        press(&mut pane, KeyCode::Esc, none, Enabled);
+        let (_, after_esc) = draw_cursor(&mut pane, area, true, Enabled);
+        assert_eq!(
+            after_esc.map(|placement| (placement.position.y, placement.role)),
+            Some((area.y + 2, CursorRole::NavigationRow))
+        );
+    }
+
+    #[test]
+    fn file_search_cursor_handles_short_and_tiny_panes_and_non_text_states() {
+        let mut pane = pane_of("src/main.rs", text(MAIN));
+        let none = KeyModifiers::NONE;
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        assert!(pane.paste("let"));
+
+        let short_area = Rect::new(2, 4, 30, 2);
+        let (_, short_cursor) = draw_cursor(&mut pane, short_area, true, Enabled);
+        assert_eq!(
+            short_cursor.map(|placement| (placement.position.y, placement.role)),
+            Some((short_area.y + 1, CursorRole::NavigationRow))
+        );
+
+        for width in [1, 2] {
+            let tiny = Rect::new(3, 1, width, 4);
+            let (_, tiny_cursor) = draw_cursor(&mut pane, tiny, true, Enabled);
+            let placement = tiny_cursor.expect("non-empty focused pane emits cursor");
+            assert_eq!(placement.role, CursorRole::TextInput);
+            assert_eq!(placement.position.y, tiny.bottom() - 1);
+            assert!(placement.position.x >= tiny.left() && placement.position.x < tiny.right());
+        }
+
+        let area = Rect::new(0, 0, 40, 5);
+        let mut unread = FilePane::new(relative("src/main.rs"));
+        assert_eq!(
+            draw_cursor(&mut unread, area, true, Enabled)
+                .1
+                .map(|placement| placement.role),
+            Some(CursorRole::NavigationRow)
+        );
+        assert_eq!(draw_cursor(&mut unread, area, false, Enabled).1, None);
+
+        let _ = unread.start_read();
+        assert_eq!(
+            draw_cursor(&mut unread, area, true, Enabled)
+                .1
+                .map(|placement| placement.role),
+            Some(CursorRole::NavigationRow)
+        );
+
+        unread.loaded(Err("boom".to_owned()));
+        assert_eq!(
+            draw_cursor(&mut unread, area, true, Enabled)
+                .1
+                .map(|placement| placement.role),
+            Some(CursorRole::NavigationRow)
+        );
+
+        unread.loaded(Ok(ReadFileContent {
+            total_bytes: 16,
+            body: FileBody::Binary,
+        }));
+        assert_eq!(
+            draw_cursor(&mut unread, area, true, Enabled)
+                .1
+                .map(|placement| placement.role),
+            Some(CursorRole::NavigationRow)
         );
     }
 }
