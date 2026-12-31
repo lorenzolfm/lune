@@ -97,7 +97,7 @@ mod file_search {
     use super::{
         CodeLines, Query, SEARCH_BROWSE_EMPTY_HINTS, SEARCH_BROWSE_HINTS, SEARCH_TYPING_HINTS,
     };
-    use crate::{menu, sweep};
+    use crate::{menu, sidebar, sweep};
 
     pub(super) struct SearchFooter {
         pub(super) text: String,
@@ -216,23 +216,33 @@ mod file_search {
             let status = format!("  ({count})");
             let prefix = if width > 2 { " /" } else { "/" };
             let room = width.saturating_sub(prefix.len());
-            let min_field = (sweep::cells(self.query.as_str()) + 1).min(QUERY_COLUMNS_MIN);
-            let (field_width, include_status) = if room >= status.len() + min_field {
-                (room - status.len(), true)
-            } else {
-                (room, false)
+            let query = self.query.as_str();
+            let cursor_cells = usize::from(typing);
+            let field_width_min = (sweep::cells(query) + cursor_cells).min(QUERY_COLUMNS_MIN);
+            let (field_width, trailer) = match room.checked_sub(status.len()) {
+                Some(field_width) if field_width >= field_width_min => {
+                    (field_width, format!("{status}  {hints} "))
+                }
+                _ => (room, String::new()),
             };
+            if !typing {
+                let fitted = sidebar::tail(query, field_width);
+                return SearchFooter {
+                    text: format!("{prefix}{fitted}{trailer}"),
+                    cursor_col: None,
+                };
+            }
             let viewport = self.query.viewport(field_width);
-            let text = if include_status {
-                format!("{prefix}{}{status}  {hints} ", viewport.text)
-            } else {
-                format!("{prefix}{}", viewport.text)
-            };
-            let cursor_col = typing.then(|| {
-                let prefix_cols = u16::try_from(prefix.len()).unwrap_or(u16::MAX);
-                prefix_cols.saturating_add(viewport.cursor_col)
-            });
-            SearchFooter { text, cursor_col }
+            let prefix_cols = u16::try_from(prefix.len()).expect("search prefix fits a u16");
+            let cursor_col = prefix_cols.saturating_add(viewport.cursor_col);
+            assert!(
+                usize::from(cursor_col) <= prefix.len() + field_width,
+                "search cursor stays within the query field"
+            );
+            SearchFooter {
+                text: format!("{prefix}{}{trailer}", viewport.text),
+                cursor_col: Some(cursor_col),
+            }
         }
     }
 
@@ -2029,6 +2039,20 @@ mod tests {
             browsed_cursor.map(|placement| (placement.position.y, placement.role)),
             Some((1, CursorRole::NavigationRow))
         );
+    }
+
+    #[test]
+    fn browsed_search_footer_spends_no_cell_on_a_cursor_and_marks_a_cut_query() {
+        let mut pane = pane_of("notes.txt", text("hello"));
+        press(&mut pane, KeyCode::Char('/'), KeyModifiers::NONE, Enabled);
+        assert!(pane.paste("hello"));
+        assert!(drawn(&mut pane, 14, 4, Enabled)[3].starts_with(" /ello  (1/1)"));
+
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE, Enabled);
+        assert_eq!(drawn(&mut pane, 14, 4, Enabled)[3], " /hello  (1/1)");
+        assert_eq!(drawn(&mut pane, 13, 4, Enabled)[3], " /…llo  (1/1)");
+        assert_eq!(drawn(&mut pane, 7, 4, Enabled)[3], " /hello");
+        assert_eq!(drawn(&mut pane, 6, 4, Enabled)[3], " /…llo");
     }
 
     #[test]
