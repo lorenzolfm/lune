@@ -700,7 +700,11 @@ impl Modal {
             }
         }
         lines.push(Line::default());
-        let asks = self.confirming && self.items.get(self.cursor).is_some();
+        let can_update = self
+            .items
+            .get(self.cursor)
+            .is_some_and(|item| item.plan.is_some());
+        let asks = self.confirming && can_update;
         let confirm_keys = [
             (
                 menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
@@ -714,8 +718,10 @@ impl Modal {
         ];
         let keys: &[(Hint, &str)] = if asks {
             &confirm_keys
-        } else {
+        } else if can_update {
             &[(Hint::Enter, "Update"), (Hint::Esc, "Close")]
+        } else {
+            &[(Hint::Esc, "Close")]
         };
         lines.push(menu::keys_line(inner, keys));
         lines
@@ -733,6 +739,7 @@ impl Modal {
         }
         let lines = self.lines(box_room.inner(), shortcuts);
         let right = match self.items.len() {
+            0 => "Up to date".to_owned(),
             1 => "1 behind".to_owned(),
             count => format!("{count} behind"),
         };
@@ -1320,6 +1327,156 @@ mod tests {
         assert_eq!(modal.key(&bare('q'), Disabled), Keyed::Nothing);
         assert_eq!(modal.key(&alt('q'), Alt), Keyed::Close);
         assert_eq!(modal.key(&bare('q'), Enabled), Keyed::Close);
+    }
+
+    fn render_modal(modal: &Modal) -> String {
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buffer = Buffer::empty(area);
+        let _ = modal.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn footer_of(modal: &Modal) -> String {
+        modal
+            .lines(80, SingleKeyShortcuts::Enabled)
+            .last()
+            .expect("footer line")
+            .to_string()
+    }
+
+    #[test]
+    fn empty_modal_hides_enter_update_hint_and_shows_up_to_date_header() {
+        let mut modal = Modal::open(Vec::new());
+        let footer = footer_of(&modal);
+        assert!(footer.contains("Close"), "{footer}");
+        assert!(!footer.contains("Update"), "{footer}");
+
+        let rendered = render_modal(&modal);
+        assert!(rendered.contains("Up to date"), "{rendered}");
+        assert!(!rendered.contains("0 behind"), "{rendered}");
+        assert!(
+            rendered.contains("Every program runs the build that is installed."),
+            "{rendered}"
+        );
+
+        assert_eq!(
+            modal.key(&KeyEvent::from(KeyCode::Enter), SingleKeyShortcuts::Enabled),
+            Keyed::Close
+        );
+    }
+
+    #[test]
+    fn refused_item_hides_enter_update_hint_and_cursor_updates_footer() {
+        let far = Machine::Remote("me@vps".parse().unwrap());
+        let mut updates = Updates::of(Some(build("0.3.0+2")));
+        let now = Instant::now();
+        let _ = updates.ask([&Machine::Local, &far], now);
+        let behind = said(
+            ("0.3.0+1", "0.3.0+2"),
+            (Some("0.3.0+1"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        let _ = updates.heard(&far, Ok(behind), now);
+        let other: Destination = "box".parse().unwrap();
+        let why = "luned 0.2.0 is another build than this one".to_owned();
+        updates.refused(BTreeMap::from([(other, why)]));
+
+        let items = updates.items();
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert!(items[0].plan.is_none());
+        assert!(items[1].plan.is_some());
+
+        let mut refused_only = Modal::open(vec![items[0].clone()]);
+        let refused_footer = footer_of(&refused_only);
+        assert!(refused_footer.contains("Close"), "{refused_footer}");
+        assert!(!refused_footer.contains("Update"), "{refused_footer}");
+        let refused_rendered = render_modal(&refused_only);
+        assert!(refused_rendered.contains("1 behind"), "{refused_rendered}");
+        assert_eq!(
+            refused_only.key(&KeyEvent::from(KeyCode::Enter), SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+
+        let mut modal = Modal::open(items);
+        let initial_footer = footer_of(&modal);
+        assert!(initial_footer.contains("Close"), "{initial_footer}");
+        assert!(!initial_footer.contains("Update"), "{initial_footer}");
+        assert_eq!(
+            modal.key(&KeyEvent::from(KeyCode::Enter), SingleKeyShortcuts::Enabled),
+            Keyed::Nothing
+        );
+
+        let _ = modal.key(
+            &KeyEvent::from(KeyCode::Char('j')),
+            SingleKeyShortcuts::Enabled,
+        );
+        let updatable_footer = footer_of(&modal);
+        assert!(updatable_footer.contains("Update"), "{updatable_footer}");
+        assert!(updatable_footer.contains("Close"), "{updatable_footer}");
+
+        let _ = modal.key(
+            &KeyEvent::from(KeyCode::Char('k')),
+            SingleKeyShortcuts::Enabled,
+        );
+        let back_footer = footer_of(&modal);
+        assert!(back_footer.contains("Close"), "{back_footer}");
+        assert!(!back_footer.contains("Update"), "{back_footer}");
+
+        let _ = modal.key(&KeyEvent::from(KeyCode::Down), SingleKeyShortcuts::Enabled);
+        let down_footer = footer_of(&modal);
+        assert!(down_footer.contains("Update"), "{down_footer}");
+
+        let _ = modal.key(&KeyEvent::from(KeyCode::Up), SingleKeyShortcuts::Enabled);
+        let up_footer = footer_of(&modal);
+        assert!(!up_footer.contains("Update"), "{up_footer}");
+    }
+
+    #[test]
+    fn heard_refresh_updates_footer_hint_and_empty_header() {
+        let only_lune = said(
+            ("0.3.0+2", "0.3.0+2"),
+            (Some("0.3.0+2"), "0.3.0+2"),
+            "0.3.0+3",
+        );
+        let mut updates = Updates::of(Some(build("0.3.0+2")));
+        let now = Instant::now();
+        let _ = updates.ask(&[Machine::Local], now);
+        let _ = updates.heard(&Machine::Local, Ok(only_lune), now);
+
+        let mut modal = Modal::open(updates.items());
+        let updatable_footer = footer_of(&modal);
+        assert!(updatable_footer.contains("Update"), "{updatable_footer}");
+        let updatable_rendered = render_modal(&modal);
+        assert!(
+            updatable_rendered.contains("1 behind"),
+            "{updatable_rendered}"
+        );
+
+        let mut refused_updates = Updates::of(Some(build("0.3.0+2")));
+        let other: Destination = "box".parse().unwrap();
+        refused_updates.refused(BTreeMap::from([(
+            other,
+            "luned 0.2.0 is another build than this one".to_owned(),
+        )]));
+        modal.heard(refused_updates.items());
+        let refused_footer = footer_of(&modal);
+        assert!(refused_footer.contains("Close"), "{refused_footer}");
+        assert!(!refused_footer.contains("Update"), "{refused_footer}");
+
+        modal.heard(Vec::new());
+        let empty_footer = footer_of(&modal);
+        assert!(empty_footer.contains("Close"), "{empty_footer}");
+        assert!(!empty_footer.contains("Update"), "{empty_footer}");
+        let empty_rendered = render_modal(&modal);
+        assert!(empty_rendered.contains("Up to date"), "{empty_rendered}");
+        assert!(!empty_rendered.contains("0 behind"), "{empty_rendered}");
     }
 
     #[test]
