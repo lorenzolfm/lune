@@ -69,47 +69,30 @@ enum FlowsEmptyState: Equatable {
     }
 }
 
-struct FlowsStaleStatus: Equatable {
-    let flows: Bool
-    let overnight: Bool
-}
+struct FlowsSchedule {
+    private static let doneVisibilityInterval: TimeInterval = 86_400
 
-enum FlowsSchedule {
-    static let doneVisibilityInterval: TimeInterval = 86_400
+    let visibleFlows: [FlowEntry]
+    let nextDeadline: Date?
 
-    static func isVisible(_ entry: FlowEntry, at now: Date) -> Bool {
-        guard entry.flow.state.group == .done, let since = entry.flow.since else {
+    init(_ flows: [FlowEntry], at now: Date) {
+        var earliestEnd: Date?
+        visibleFlows = flows.filter { entry in
+            guard entry.flow.state.group == .done, let since = entry.flow.since else {
+                return true
+            }
+            let visibleThrough = since.addingTimeInterval(Self.doneVisibilityInterval)
+            guard now <= visibleThrough else { return false }
+            earliestEnd = min(earliestEnd ?? visibleThrough, visibleThrough)
             return true
         }
-        return now.timeIntervalSince(since) <= doneVisibilityInterval
-    }
-
-    static func visibleFlows(_ flows: [FlowEntry], at now: Date) -> [FlowEntry] {
-        flows.filter { isVisible($0, at: now) }
-    }
-
-    static func nextDeadline(for flows: [FlowEntry], after now: Date) -> Date? {
-        flows.lazy.compactMap { entry -> Date? in
-            guard entry.flow.state.group == .done,
-                let since = entry.flow.since,
-                now.timeIntervalSince(since) <= doneVisibilityInterval
-            else {
-                return nil
-            }
-            return since.addingTimeInterval(doneVisibilityInterval)
-        }.min()
-    }
-
-    static func staleStatus(
-        visibleFlows: [FlowEntry],
-        overnightEntries: [OvernightQueueEntry],
-        awayMachines: [Machine]
-    ) -> FlowsStaleStatus {
-        let awayNames = Set(awayMachines.map(\.name))
-        return FlowsStaleStatus(
-            flows: visibleFlows.contains { awayNames.contains($0.machine) },
-            overnight: overnightEntries.contains { awayNames.contains($0.machine) }
-        )
+        nextDeadline = earliestEnd.map {
+            Date(timeIntervalSinceReferenceDate: $0.timeIntervalSinceReferenceDate.nextUp)
+        }
+        if let nextDeadline {
+            assert(nextDeadline > now)
+            assert(!visibleFlows.isEmpty)
+        }
     }
 }
 
@@ -128,18 +111,13 @@ struct FlowsView: View {
 
     var body: some View {
         let away = slice.machines.filter { !$0.reached.isReached }
-        let visible = FlowsSchedule.visibleFlows(slice.flows, at: referenceDate)
-        let nextDeadline = FlowsSchedule.nextDeadline(for: slice.flows, after: referenceDate)
-        let groups = Dictionary(grouping: visible, by: \.flow.state.group)
+        let schedule = FlowsSchedule(slice.flows, at: max(referenceDate, .now))
+        let groups = Dictionary(grouping: schedule.visibleFlows, by: \.flow.state.group)
         let overnight = overnightCoordinator.entries(for: slice.machines)
         let overnightFailures = overnightCoordinator.failures(for: slice.machines)
-        let stale = FlowsSchedule.staleStatus(
-            visibleFlows: visible,
-            overnightEntries: overnight,
-            awayMachines: away
-        )
+        let awayNames = Set(away.map(\.name))
         let emptyState = FlowsEmptyState(
-            hasVisibleFlows: !visible.isEmpty,
+            hasVisibleFlows: !schedule.visibleFlows.isEmpty,
             hasOvernight: !overnight.isEmpty,
             hasOvernightFailures: !overnightFailures.isEmpty,
             isLoadingOvernight: overnightCoordinator.isLoading(for: slice.machines),
@@ -149,8 +127,10 @@ struct FlowsView: View {
             OfflineMachinesSection(
                 machines: away,
                 staleFooter: MachineReachability.flowsStaleFooter(
-                    hasStaleFlows: stale.flows,
-                    hasStaleOvernight: stale.overnight)
+                    hasStaleFlows: schedule.visibleFlows.contains {
+                        awayNames.contains($0.machine)
+                    },
+                    hasStaleOvernight: overnight.contains { awayNames.contains($0.machine) })
             )
             switch emptyState {
             case .none:
@@ -295,20 +275,7 @@ struct FlowsView: View {
             await luned.refresh()
             await loadOvernightQueues(on: reachedMachines)
         }
-        .task(id: nextDeadline) {
-            guard let deadline = nextDeadline else { return }
-            let delay = max(0, deadline.timeIntervalSinceNow)
-            if delay > 0 {
-                try? await Task.sleep(for: .seconds(delay))
-            }
-            guard !Task.isCancelled else { return }
-            referenceDate = max(Date(), deadline.addingTimeInterval(0.001))
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                referenceDate = Date()
-            }
-        }
+        .advancesReferenceDate($referenceDate, at: schedule.nextDeadline)
         .onAppear {
             overnightCoordinator.surface = surface
             overnightCoordinator.isVisible = true

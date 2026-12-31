@@ -97,56 +97,49 @@ enum UsageEmptyState: Equatable {
     }
 }
 
-enum UsageSchedule {
-    static func activeSubscriptions(
-        _ subscriptions: [Subscription], at now: Date
-    ) -> [Subscription] {
-        subscriptions.compactMap { subscription in
+struct UsageSchedule {
+    let activeSubscriptions: [Subscription]
+    let nextDeadline: Date?
+
+    init(_ subscriptions: [Subscription], at now: Date) {
+        var earliestReset: Date?
+        activeSubscriptions = subscriptions.compactMap { subscription in
             let windows = subscription.windows.filter { window in
                 guard let reset = window.resetsAt else { return true }
-                return reset > now
+                guard reset > now else { return false }
+                earliestReset = min(earliestReset ?? reset, reset)
+                return true
             }
             return windows.isEmpty
                 ? nil : Subscription(harness: subscription.harness, windows: windows)
         }
-    }
-
-    static func nextDeadline(for subscriptions: [Subscription], after now: Date) -> Date? {
-        subscriptions.lazy.flatMap(\.windows).compactMap { window -> Date? in
-            guard let reset = window.resetsAt, reset > now else { return nil }
-            return reset
-        }.min()
-    }
-
-    static func hasStaleCosts(inbox: [Agent], awayMachines: [Machine]) -> Bool {
-        let awayNames = Set(awayMachines.map(\.name))
-        return inbox.contains { awayNames.contains($0.machine) }
+        nextDeadline = earliestReset
+        if let nextDeadline {
+            assert(nextDeadline > now)
+            assert(!activeSubscriptions.isEmpty)
+        }
     }
 }
 
 struct UsageView: View {
     let slice: UsageSlice
     @Environment(Luned.self) private var luned
-    @Environment(\.scenePhase) private var scenePhase
     @State private var referenceDate = Date()
 
     var body: some View {
         let away = slice.machines.filter { !$0.reached.isReached }
         let coverage = UsageMachineCoverage(machines: slice.machines)
-        let subscriptions = UsageSchedule.activeSubscriptions(
-            slice.subscriptions, at: referenceDate)
-        let nextDeadline = UsageSchedule.nextDeadline(
-            for: slice.subscriptions, after: referenceDate)
-        let hasStaleCosts = UsageSchedule.hasStaleCosts(
-            inbox: slice.inbox, awayMachines: away)
+        let schedule = UsageSchedule(slice.subscriptions, at: max(referenceDate, .now))
+        let awayNames = Set(away.map(\.name))
+        let hasStaleCosts = slice.inbox.contains { awayNames.contains($0.machine) }
         MoonList {
             OfflineMachinesSection(
                 machines: away,
-                staleFooter: !subscriptions.isEmpty || hasStaleCosts
+                staleFooter: !schedule.activeSubscriptions.isEmpty || hasStaleCosts
                     ? "Usage from offline machines may be out of date until they reconnect."
                     : nil
             )
-            if subscriptions.isEmpty {
+            if schedule.activeSubscriptions.isEmpty {
                 let empty = UsageEmptyState.subscriptions(coverage)
                 Section("Subscriptions") {
                     ContentUnavailableView {
@@ -156,7 +149,7 @@ struct UsageView: View {
                     }
                 }
             }
-            ForEach(subscriptions, id: \.harness) { subscription in
+            ForEach(schedule.activeSubscriptions, id: \.harness) { subscription in
                 Section {
                     ForEach(subscription.windows, id: \.label) { window in
                         WindowRow(window: window)
@@ -188,20 +181,7 @@ struct UsageView: View {
             referenceDate = Date()
             await luned.refresh()
         }
-        .task(id: nextDeadline) {
-            guard let deadline = nextDeadline else { return }
-            let delay = max(0, deadline.timeIntervalSinceNow)
-            if delay > 0 {
-                try? await Task.sleep(for: .seconds(delay))
-            }
-            guard !Task.isCancelled else { return }
-            referenceDate = max(Date(), deadline)
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                referenceDate = Date()
-            }
-        }
+        .advancesReferenceDate($referenceDate, at: schedule.nextDeadline)
         .announceOfflineMachines(slice.machines)
     }
 }
