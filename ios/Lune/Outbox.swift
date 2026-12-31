@@ -267,6 +267,14 @@ extension View {
         outbox: Outbox,
         typing: FocusState<Bool>.Binding
     ) -> some View {
+        draftReplaceAlert(pending: pending, typing: typing) { outbox.replaceDraft($0) }
+    }
+
+    func draftReplaceAlert<Pending>(
+        pending: Binding<Pending?>,
+        typing: FocusState<Bool>.Binding,
+        replace: @escaping (Pending) -> Bool
+    ) -> some View {
         alert(
             "Replace current draft?",
             isPresented: Binding(
@@ -274,9 +282,9 @@ extension View {
                 set: { if !$0 { pending.wrappedValue = nil } }
             ),
             presenting: pending.wrappedValue
-        ) { words in
+        ) { draft in
             Button("Replace", role: .destructive) {
-                if outbox.replaceDraft(words) {
+                if replace(draft) {
                     typing.wrappedValue = true
                 }
             }

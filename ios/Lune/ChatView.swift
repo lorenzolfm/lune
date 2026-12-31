@@ -65,7 +65,7 @@ struct ChatView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(
-                "All recent chats have drafts or pending replies. Clear a draft or wait for a reply to make room."
+                "All recent chats have drafts, queued prompts or pending replies. Clear a draft or a queue, or wait for a reply, to make room."
             )
         }
         .sheet(item: $brief) { place in
@@ -106,7 +106,8 @@ struct ChatView: View {
                     } label: {
                         Text(
                             verbatim: String(
-                                (chat.turns.first?.words ?? chat.outbox.typed).prefix(72)))
+                                (chat.turns.first?.words ?? chat.queued.first?.words
+                                    ?? chat.outbox.typed).prefix(72)))
                         Text("\(chat.harness.title) · \(chat.machine)")
                     }
                     .disabled(!machines.contains { $0.name == chat.machine })
@@ -150,12 +151,11 @@ private struct ChatTranscript: View {
     @Environment(Luned.self) private var luned
     @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.scenePhase) private var phase
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var harnessIconSize: CGFloat = 20
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
     @State private var awayFromEnd = false
     @State private var pendingEdit: String?
+    @State private var pendingQueuedEdit: QueuedPrompt?
     @State private var surface = UUID()
 
     var body: some View {
@@ -216,7 +216,13 @@ private struct ChatTranscript: View {
             }
             .overlay {
                 if thread.turns.isEmpty && !thread.busy {
-                    welcome
+                    ChatWelcome(harness: thread.harness, reachable: activeMachine != nil) {
+                        pick(thread.machine, $0)
+                    }
+                    .simultaneousGesture(
+                        TapGesture().onEnded { _ in typing = false },
+                        including: typing ? .all : .subviews
+                    )
                 }
             }
         }
@@ -247,26 +253,45 @@ private struct ChatTranscript: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            AskComposer(
-                outbox: thread.outbox, dictation: dictation,
-                prompt: "Message \(thread.harness.title)",
-                access: access, typing: $typing,
-                send: {
-                    guard access.canSend else { return }
-                    dictation.stop()
-                    dictation.clearNotice()
-                    if GCKeyboard.coalesced == nil { typing = false }
-                    thread.send(using: luned, announcements: announcements, surface: surface)
-                },
-                toggleDictation: {
-                    typing = false
-                    dictation.toggle(
-                        into: thread.outbox, announcements: announcements, surface: surface)
-                },
-                stop: thread.busy ? { thread.cancel(on: surface) } : nil
-            )
+            VStack(spacing: 0) {
+                if !thread.queued.isEmpty {
+                    QueuedPromptsTray(
+                        items: thread.queued,
+                        state: trayState,
+                        canSendNow: activeMachine?.isReached == true,
+                        edit: editQueued,
+                        sendNow: { item in
+                            leaveComposer()
+                            thread.sendNow(
+                                item.id, using: luned, announcements: announcements,
+                                surface: surface
+                            )
+                        },
+                        remove: { item in thread.removeQueued(item.id) }
+                    )
+                }
+                AskComposer(
+                    outbox: thread.outbox, dictation: dictation,
+                    prompt: "Message \(thread.harness.title)",
+                    access: access, typing: $typing,
+                    send: {
+                        guard access.canSubmit else { return }
+                        leaveComposer()
+                        thread.send(using: luned, announcements: announcements, surface: surface)
+                    },
+                    toggleDictation: {
+                        typing = false
+                        dictation.toggle(
+                            into: thread.outbox, announcements: announcements, surface: surface)
+                    },
+                    stop: thread.busy ? { thread.cancel(on: surface) } : nil
+                )
+            }
         }
         .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
+        .draftReplaceAlert(pending: $pendingQueuedEdit, typing: $typing) { item in
+            thread.editQueued(item.id, replacingDraft: true)
+        }
         .announce(
             thread.waitingAnnouncement,
             surface: surface
@@ -295,7 +320,12 @@ private struct ChatTranscript: View {
     }
 
     private var access: ComposerAccess {
-        ComposerAccess(busy: thread.busy, reach: activeMachine)
+        ComposerAccess(busy: thread.busy, reach: activeMachine, queue: thread.composerQueue)
+    }
+
+    private var trayState: QueuedPromptsTray.State {
+        guard thread.busy else { return .paused }
+        return thread.canQueue ? .sending : .full
     }
 
     private var switchAction: HostSwitchAction? {
@@ -309,19 +339,16 @@ private struct ChatTranscript: View {
         }
     }
 
-    private var welcomeColumns: [GridItem] {
-        if dynamicTypeSize.isAccessibilitySize {
-            return [GridItem(.flexible(), spacing: 10)]
-        }
-        return [GridItem(.adaptive(minimum: 128), spacing: 10)]
+    private func leaveComposer() {
+        dictation.stop()
+        dictation.clearNotice()
+        if GCKeyboard.coalesced == nil { typing = false }
     }
 
     private func retry(_ turn: AskTurn) {
         guard access.canSend else { return }
-        dictation.stop()
-        dictation.clearNotice()
-        if GCKeyboard.coalesced == nil { typing = false }
-        thread.retry(turn, using: luned)
+        leaveComposer()
+        thread.retry(turn, using: luned, announcements: announcements, surface: surface)
     }
 
     private func edit(_ words: String) {
@@ -335,54 +362,14 @@ private struct ChatTranscript: View {
         }
     }
 
-    private var welcome: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                Text("Who would you like to chat with?")
-                    .font(.title2.bold())
-                    .multilineTextAlignment(.center)
-                    .accessibilityAddTraits(.isHeader)
-                LazyVGrid(columns: welcomeColumns, spacing: 10) {
-                    ForEach(Harness.choices, id: \.self) { agent in
-                        let selected = agent == thread.harness
-                        Button {
-                            pick(thread.machine, agent)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image("harness-\(agent.program)")
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: harnessIconSize, height: harnessIconSize)
-                                    .accessibilityHidden(true)
-                                Text(agent.title).font(.body.weight(.medium))
-                                Spacer(minLength: 0)
-                                if selected {
-                                    Image(systemName: "checkmark").font(.caption.bold())
-                                        .foregroundStyle(Palette.accent).accessibilityHidden(true)
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .touchTarget()
-                            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
-                            .controlBorder(cornerRadius: 16, selected: selected)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(activeMachine == nil)
-                        .accessibilitySelected(selected)
-                    }
-                }
-                Text("Chat uses messages only. Start an agent in Work to edit files.")
-                    .font(.footnote).foregroundStyle(Palette.mute)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(24)
+    private func editQueued(_ item: QueuedPrompt) {
+        guard !thread.outbox.locked else { return }
+        dictation.stop()
+        dictation.clearNotice()
+        if thread.editQueued(item.id) {
+            typing = true
+        } else {
+            pendingQueuedEdit = item
         }
-        .defaultScrollAnchor(.center, for: .alignment)
-        .scrollDismissesKeyboard(.interactively)
-        .simultaneousGesture(
-            TapGesture().onEnded { _ in typing = false },
-            including: typing ? .all : .subviews
-        )
     }
 }
