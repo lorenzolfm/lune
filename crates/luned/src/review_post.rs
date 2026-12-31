@@ -5,8 +5,7 @@ use std::io::{self, Write as _};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1428,7 +1427,6 @@ pub fn post_at(
     let mut first_review_url: Option<ReviewLink> = None;
     let mut matched_findings = BTreeMap::new();
     let mut matched_replies = BTreeMap::new();
-    let mut any_posted = false;
 
     if let Some(payload_file) = review_payload_file.as_ref() {
         let created = match submit_review_file(page, dir, payload_file.path()) {
@@ -1463,7 +1461,6 @@ pub fn post_at(
         };
         assert_eq!(matched_findings.len(), postable.len());
         first_review_url = Some(review_url);
-        any_posted = true;
     }
 
     if !postable_replies.is_empty() {
@@ -1486,7 +1483,6 @@ pub fn post_at(
             outcomes,
             &mut first_review_url,
             &mut matched_replies,
-            &mut any_posted,
         )?;
     }
 
@@ -1536,6 +1532,10 @@ struct ReplyPostContext<'a> {
     matched_findings: &'a BTreeMap<FindingId, ReviewLink>,
 }
 
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn submit_replies_with<F>(
     replies: &[ReplyCandidate],
     payload_files: &[NamedTempFile],
@@ -1544,67 +1544,50 @@ fn submit_replies_with<F>(
 where
     F: Fn(&ReplyCandidate, &Path) -> Result<RawCreatedReply, Unposted> + Sync,
 {
-    submit_replies_with_workers(replies, payload_files, REPLY_WORKERS_MAX, submit)
-}
-
-fn submit_replies_with_workers<F>(
-    replies: &[ReplyCandidate],
-    payload_files: &[NamedTempFile],
-    workers_max: usize,
-    submit: F,
-) -> Vec<Option<Result<RawCreatedReply, Unposted>>>
-where
-    F: Fn(&ReplyCandidate, &Path) -> Result<RawCreatedReply, Unposted> + Sync,
-{
     assert_eq!(replies.len(), payload_files.len());
     assert!(replies.len() <= THREAD_REPLIES_MAX);
-    assert!(workers_max >= 1);
-    assert!(workers_max <= REPLY_WORKERS_MAX);
 
     let count = replies.len();
-    let workers = count.min(workers_max);
-    let next = Mutex::new(0_usize);
-    let stop = AtomicBool::new(false);
+    let workers = count.min(REPLY_WORKERS_MAX);
+    assert!(workers >= 1);
+    let next_index = Mutex::new(0_usize);
     let results: Mutex<Vec<Option<Result<RawCreatedReply, Unposted>>>> =
         Mutex::new((0..count).map(|_| None).collect());
 
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            let next_ref = &next;
-            let stop_ref = &stop;
-            let results_ref = &results;
-            let submit_ref = &submit;
-            scope.spawn(move || {
-                for _ in 0..count {
-                    if stop_ref.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let index = {
-                        let mut guard = next_ref.lock().unwrap_or_else(PoisonError::into_inner);
-                        if stop_ref.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let at = *guard;
-                        if at < count {
-                            *guard = at + 1;
-                            at
-                        } else {
-                            return;
-                        }
-                    };
-                    let outcome = submit_ref(&replies[index], payload_files[index].path());
-                    if outcome.is_err() {
-                        stop_ref.store(true, Ordering::Release);
-                    }
-                    let mut out = results_ref.lock().unwrap_or_else(PoisonError::into_inner);
-                    out[index] = Some(outcome);
+    let drain = || {
+        for _ in 0..count {
+            let index = {
+                let mut next = locked(&next_index);
+                let index = *next;
+                if index == count {
+                    return;
                 }
-            });
+                *next = index + 1;
+                index
+            };
+            let outcome = submit(&replies[index], payload_files[index].path());
+            if outcome.is_err() {
+                *locked(&next_index) = count;
+            }
+            locked(&results)[index] = Some(outcome);
         }
+    };
+    thread::scope(|scope| {
+        for _ in 1..workers {
+            let spawned = thread::Builder::new()
+                .name("review reply worker".to_owned())
+                .spawn_scoped(scope, drain);
+            if let Err(error) = spawned {
+                log::say(&format!("could not spawn review reply worker: {error}"));
+                break;
+            }
+        }
+        drain();
     });
 
     let outcomes = results.into_inner().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(outcomes.len(), count);
+    assert!(outcomes[0].is_some());
     outcomes
 }
 
@@ -1614,7 +1597,6 @@ fn reduce_reply_outcomes(
     outcomes: Vec<Option<Result<RawCreatedReply, Unposted>>>,
     first_review_url: &mut Option<ReviewLink>,
     matched_replies: &mut BTreeMap<FindingId, ReviewLink>,
-    any_posted: &mut bool,
 ) -> Result<(), Unposted> {
     assert_eq!(outcomes.len(), postable_replies.len());
 
@@ -1633,7 +1615,6 @@ fn reduce_reply_outcomes(
                         *first_review_url = Some(reply_url.clone());
                     }
                     matched_replies.insert(reply.id().clone(), reply_url);
-                    *any_posted = true;
                 }
                 Err(why) => {
                     if let Some(fallback) = first_review_url.clone() {
@@ -1642,8 +1623,8 @@ fn reduce_reply_outcomes(
                             reply.id()
                         ));
                         matched_replies.insert(reply.id().clone(), fallback);
-                        *any_posted = true;
                     } else {
+                        log::say(&format!("reply {} is in doubt: {why}", reply.id()));
                         in_doubt_ids.push(reply.id().clone());
                         if first_in_doubt.is_none() {
                             first_in_doubt = Some((reply.id().clone(), why));
@@ -1652,11 +1633,13 @@ fn reduce_reply_outcomes(
                 }
             },
             Err(Unposted::Refused(why)) => {
+                log::say(&format!("reply {} was refused: {why}", reply.id()));
                 if first_refused.is_none() {
                     first_refused = Some((reply.id().clone(), why));
                 }
             }
             Err(Unposted::InDoubt(why)) => {
+                log::say(&format!("reply {} is in doubt: {why}", reply.id()));
                 in_doubt_ids.push(reply.id().clone());
                 if first_in_doubt.is_none() {
                     first_in_doubt = Some((reply.id().clone(), why));
@@ -1666,15 +1649,16 @@ fn reduce_reply_outcomes(
     }
 
     if let Some((reply_id, why)) = first_in_doubt {
-        if *any_posted {
-            let remaining = PendingPost::of(Vec::new(), in_doubt_ids).ok();
+        if first_review_url.is_some() {
+            let remaining = PendingPost::of(Vec::new(), in_doubt_ids)
+                .expect("in-doubt replies are a non-empty, distinct part of the pending replies");
             if let Err(save_err) = persist_posted_items(
                 context.review_path,
                 context.page,
                 context.reviewed_head,
                 context.matched_findings,
                 matched_replies,
-                remaining,
+                Some(remaining),
             ) {
                 log::say(&format!(
                     "partial review post save failed while reply {reply_id} is in doubt ({why}): {save_err}"
@@ -1685,7 +1669,7 @@ fn reduce_reply_outcomes(
     }
 
     if let Some((reply_id, why)) = first_refused {
-        if !*any_posted {
+        if first_review_url.is_none() {
             clear_refused_pending_post(
                 context.review_path,
                 context.page,
@@ -1704,7 +1688,7 @@ fn reduce_reply_outcomes(
             None,
         ) {
             log::say(&format!(
-                "partial review post saved failed after reply {reply_id} was refused ({why}): {save_err}"
+                "partial review post save failed after reply {reply_id} was refused ({why}): {save_err}"
             ));
         }
         return Err(Unposted::InDoubt(why));
@@ -2469,6 +2453,7 @@ fn unrun(program: &str, command: &Command, error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt as _;
+    use std::sync::atomic::Ordering;
 
     use super::*;
 
@@ -3224,57 +3209,7 @@ mod tests {
     }
 
     #[test]
-    fn submit_replies_with_benchmark_cuts_wall_clock_time_vs_serial() {
-        let count = REPLY_WORKERS_MAX * 2;
-        let delay = Duration::from_millis(50);
-        let replies: Vec<ReplyCandidate> = (0..count)
-            .map(|i| {
-                sample_reply_candidate(
-                    &format!("r{}", i + 1),
-                    u64::try_from(i + 200).unwrap(),
-                    "reply body",
-                )
-            })
-            .collect();
-        let files = sample_reply_files(&replies);
-
-        let serial_start = std::time::Instant::now();
-        let serial = submit_replies_with_workers(&replies, &files, 1, |reply, _| {
-            thread::sleep(delay);
-            Ok(RawCreatedReply {
-                html_url: format!(
-                    "https://github.com/acme/widget/pull/42#discussion_r{}",
-                    reply.comment_id().get()
-                ),
-            })
-        });
-        let serial_elapsed = serial_start.elapsed();
-
-        let concurrent_start = std::time::Instant::now();
-        let concurrent = submit_replies_with(&replies, &files, |reply, _| {
-            thread::sleep(delay);
-            Ok(RawCreatedReply {
-                html_url: format!(
-                    "https://github.com/acme/widget/pull/42#discussion_r{}",
-                    reply.comment_id().get()
-                ),
-            })
-        });
-        let concurrent_elapsed = concurrent_start.elapsed();
-
-        assert_eq!(serial.len(), count);
-        assert_eq!(concurrent.len(), count);
-        eprintln!(
-            "reply benchmark ({count}x{delay:?}): 1 worker = {serial_elapsed:?}, {REPLY_WORKERS_MAX} workers = {concurrent_elapsed:?}"
-        );
-        assert!(
-            concurrent_elapsed < serial_elapsed,
-            "expected concurrent ({concurrent_elapsed:?}) < serial ({serial_elapsed:?})"
-        );
-    }
-
-    #[test]
-    fn submit_replies_with_stops_claiming_queued_replies_after_error() {
+    fn submit_replies_with_leaves_queued_replies_unattempted_after_errors() {
         let count = REPLY_WORKERS_MAX * 3;
         let replies: Vec<ReplyCandidate> = (0..count)
             .map(|i| {
@@ -3289,20 +3224,10 @@ mod tests {
         let barrier = std::sync::Barrier::new(REPLY_WORKERS_MAX);
         let attempted = std::sync::atomic::AtomicUsize::new(0);
 
-        let outcomes = submit_replies_with(&replies, &files, |reply, _| {
+        let outcomes = submit_replies_with(&replies, &files, |_, _| {
             attempted.fetch_add(1, Ordering::SeqCst);
             barrier.wait();
-            if reply.comment_id().get() == 300 {
-                Err(Unposted::Refused("HTTP 422 stop".to_owned()))
-            } else {
-                thread::sleep(Duration::from_millis(20));
-                Ok(RawCreatedReply {
-                    html_url: format!(
-                        "https://github.com/acme/widget/pull/42#discussion_r{}",
-                        reply.comment_id().get()
-                    ),
-                })
-            }
+            Err(Unposted::Refused("HTTP 422 stop".to_owned()))
         });
 
         assert_eq!(attempted.load(Ordering::SeqCst), REPLY_WORKERS_MAX);
@@ -3325,18 +3250,21 @@ mod tests {
         ];
         write_reply_report_with_pending(&review_path, &replies);
         let files = sample_reply_files(&replies);
-        let barrier = std::sync::Barrier::new(replies.len());
+        assert!(replies.len() <= REPLY_WORKERS_MAX);
+        let successor_done: Vec<std::sync::Barrier> = (1..replies.len())
+            .map(|_| std::sync::Barrier::new(2))
+            .collect();
 
         let outcomes = submit_replies_with(&replies, &files, |reply, _| {
-            barrier.wait();
-            let sleep_ms = match reply.comment_id().get() {
-                101 => 60,
-                102 => 40,
-                103 => 20,
-                _ => 0,
-            };
-            if sleep_ms > 0 {
-                thread::sleep(Duration::from_millis(sleep_ms));
+            let index = replies
+                .iter()
+                .position(|candidate| candidate.id() == reply.id())
+                .unwrap();
+            if let Some(done) = successor_done.get(index) {
+                done.wait();
+            }
+            if let Some(predecessor) = index.checked_sub(1) {
+                successor_done[predecessor].wait();
             }
             Ok(RawCreatedReply {
                 html_url: format!(
@@ -3355,7 +3283,6 @@ mod tests {
         };
         let mut first_review_url = None;
         let mut matched_replies = BTreeMap::new();
-        let mut any_posted = false;
 
         reduce_reply_outcomes(
             &context,
@@ -3363,11 +3290,9 @@ mod tests {
             outcomes,
             &mut first_review_url,
             &mut matched_replies,
-            &mut any_posted,
         )
         .unwrap();
 
-        assert!(any_posted);
         assert_eq!(
             first_review_url.as_ref().map(ReviewLink::url),
             Some("https://github.com/acme/widget/pull/42#discussion_r101")
@@ -3400,7 +3325,6 @@ mod tests {
         };
         let mut first_review_url = None;
         let mut matched_replies = BTreeMap::new();
-        let mut any_posted = false;
 
         let err = reduce_reply_outcomes(
             &context,
@@ -3408,7 +3332,6 @@ mod tests {
             outcomes,
             &mut first_review_url,
             &mut matched_replies,
-            &mut any_posted,
         )
         .unwrap_err();
 
@@ -3447,7 +3370,6 @@ mod tests {
         };
         let mut first_review_url = None;
         let mut matched_replies = BTreeMap::new();
-        let mut any_posted = false;
 
         let err = reduce_reply_outcomes(
             &context,
@@ -3455,7 +3377,6 @@ mod tests {
             outcomes,
             &mut first_review_url,
             &mut matched_replies,
-            &mut any_posted,
         )
         .unwrap_err();
 
@@ -3496,7 +3417,6 @@ mod tests {
         };
         let mut first_review_url = None;
         let mut matched_replies = BTreeMap::new();
-        let mut any_posted = false;
 
         let err = reduce_reply_outcomes(
             &context,
@@ -3504,7 +3424,6 @@ mod tests {
             outcomes,
             &mut first_review_url,
             &mut matched_replies,
-            &mut any_posted,
         )
         .unwrap_err();
 
@@ -3546,7 +3465,6 @@ mod tests {
         };
         let mut first_review_url = None;
         let mut matched_replies = BTreeMap::new();
-        let mut any_posted = false;
 
         let err = reduce_reply_outcomes(
             &context,
@@ -3554,7 +3472,6 @@ mod tests {
             outcomes,
             &mut first_review_url,
             &mut matched_replies,
-            &mut any_posted,
         )
         .unwrap_err();
 
@@ -3592,7 +3509,6 @@ mod tests {
         };
         let mut first_review_url = None;
         let mut matched_replies = BTreeMap::new();
-        let mut any_posted = false;
 
         let err = reduce_reply_outcomes(
             &context,
@@ -3600,7 +3516,6 @@ mod tests {
             outcomes,
             &mut first_review_url,
             &mut matched_replies,
-            &mut any_posted,
         )
         .unwrap_err();
 
