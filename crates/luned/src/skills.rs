@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lune_domain::agent::Harness;
@@ -31,7 +31,9 @@ const WORKFLOW_LINES: usize = 64;
 
 const CLAUDE_CACHE_TTL: Duration = Duration::from_secs(30);
 
-const CLAUDE_CACHE_MAX: usize = 64;
+const CLAUDE_CACHE_ENTRIES_MAX: usize = 64;
+
+const CLAUDE_CACHE_WAITS_MAX: usize = 64;
 
 const _: () = assert!(CLAUDE_PLUGIN_DEPTH > 0);
 const _: () = assert!(CLAUDE_PLUGINS_MAX > 0);
@@ -40,7 +42,8 @@ const _: () = assert!(CLAUDE_PLUGIN_DIRS_MAX > 0);
 const _: () = assert!(CLAUDE_DIR_ENTRIES_MAX > 0);
 const _: () = assert!(CLAUDE_SKILL_FILES_MAX > 0);
 const _: () = assert!(!CLAUDE_CACHE_TTL.is_zero());
-const _: () = assert!(CLAUDE_CACHE_MAX > 0);
+const _: () = assert!(CLAUDE_CACHE_ENTRIES_MAX > 0);
+const _: () = assert!(CLAUDE_CACHE_WAITS_MAX > 0);
 
 const MANIFEST: &str = ".claude-plugin/plugin.json";
 
@@ -187,127 +190,245 @@ fn canonical_dir(path: &Path) -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-type ClaudeCacheKey = (PathBuf, Option<PathBuf>);
-
-struct ClaudeCacheEntry {
-    skills: Vec<Skill>,
-    fetched_at: Instant,
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ClaudeCacheKey {
+    dir: PathBuf,
+    config: Option<PathBuf>,
 }
 
-struct ClaudeCacheState {
-    entries: BTreeMap<ClaudeCacheKey, ClaudeCacheEntry>,
-    in_flight: BTreeSet<ClaudeCacheKey>,
-}
-
-struct ClaudeCache {
-    state: Mutex<ClaudeCacheState>,
-    ready: Condvar,
-}
-
-struct InFlightGuard<'a> {
-    cache: &'a ClaudeCache,
-    key: ClaudeCacheKey,
-    active: bool,
-}
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
+impl ClaudeCacheKey {
+    fn new(dir: PathBuf, config: Option<PathBuf>) -> Self {
+        assert!(dir.is_absolute(), "a cache key dir is absolute");
+        if let Some(config) = &config {
+            assert!(config.is_absolute(), "a cache key config is absolute");
         }
-        let mut state = self
-            .cache
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.in_flight.remove(&self.key);
-        self.cache.ready.notify_all();
+        Self { dir, config }
     }
 }
 
-impl ClaudeCache {
-    const fn new() -> Self {
+struct ClaudeCacheEntry {
+    skills: Arc<[Skill]>,
+    fetched_at: Instant,
+}
+
+enum FlightState {
+    Loading,
+    Loaded(Arc<[Skill]>),
+    Aborted,
+}
+
+struct ClaudeFlight {
+    state: Mutex<FlightState>,
+    ready: Condvar,
+}
+
+impl ClaudeFlight {
+    fn new() -> Self {
         Self {
-            state: Mutex::new(ClaudeCacheState {
-                entries: BTreeMap::new(),
-                in_flight: BTreeSet::new(),
-            }),
+            state: Mutex::new(FlightState::Loading),
             ready: Condvar::new(),
         }
     }
 
-    fn get_or_load(
-        &self,
-        key: ClaudeCacheKey,
-        now: Instant,
-        ttl: Duration,
-        load: impl FnOnce() -> Vec<Skill>,
-    ) -> Vec<Skill> {
-        assert!(!ttl.is_zero(), "a cache ttl is non-zero");
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(entry) = state.entries.get(&key)
-                && now.saturating_duration_since(entry.fetched_at) < ttl
-            {
-                return entry.skills.clone();
-            }
-            if !state.in_flight.contains(&key) {
-                state.in_flight.insert(key.clone());
-                break;
-            }
-            state = self
-                .ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+    fn wait(&self) -> Option<Arc<[Skill]>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self
+            .ready
+            .wait_while(state, |flight| matches!(flight, FlightState::Loading))
+            .unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            FlightState::Loaded(skills) => Some(Arc::clone(skills)),
+            FlightState::Aborted => None,
+            FlightState::Loading => unreachable!("wait_while exits only once flight resolves"),
         }
-        drop(state);
+    }
 
-        let mut guard = InFlightGuard {
-            cache: self,
-            key,
-            active: true,
-        };
-        let skills = load();
-
+    fn resolve(&self, next: FlightState) {
+        assert!(
+            !matches!(next, FlightState::Loading),
+            "a flight resolves to a terminal state"
+        );
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.entries.contains_key(&guard.key) && state.entries.len() >= CLAUDE_CACHE_MAX {
+        assert!(
+            matches!(*state, FlightState::Loading),
+            "a flight resolves once"
+        );
+        *state = next;
+        self.ready.notify_all();
+    }
+}
+
+struct ClaudeCacheState {
+    entries: BTreeMap<ClaudeCacheKey, ClaudeCacheEntry>,
+    in_flight: BTreeMap<ClaudeCacheKey, Arc<ClaudeFlight>>,
+}
+
+struct ClaudeCache {
+    ttl: Duration,
+    max_entries: usize,
+    state: Mutex<ClaudeCacheState>,
+}
+
+enum LookupOutcome {
+    Hit(Arc<[Skill]>),
+    Join(Arc<ClaudeFlight>),
+    Load(Arc<ClaudeFlight>),
+}
+
+struct PendingFlight {
+    key: ClaudeCacheKey,
+    flight: Arc<ClaudeFlight>,
+}
+
+struct FlightGuard<'a> {
+    cache: &'a ClaudeCache,
+    pending: Option<PendingFlight>,
+}
+
+impl FlightGuard<'_> {
+    fn complete(mut self, skills: Arc<[Skill]>, completed_at: Instant) {
+        let pending = self.pending.take().expect("a flight guard completes once");
+        self.cache
+            .finish_flight(&pending.key, &pending.flight, &skills, completed_at);
+        pending.flight.resolve(FlightState::Loaded(skills));
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        self.cache.abort_flight(&pending.key, &pending.flight);
+        pending.flight.resolve(FlightState::Aborted);
+    }
+}
+
+impl ClaudeCache {
+    const fn new(ttl: Duration, max_entries: usize) -> Self {
+        assert!(!ttl.is_zero(), "a cache ttl is non-zero");
+        assert!(max_entries > 0, "a cache holds at least one entry");
+        Self {
+            ttl,
+            max_entries,
+            state: Mutex::new(ClaudeCacheState {
+                entries: BTreeMap::new(),
+                in_flight: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn is_fresh(&self, fetched_at: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(fetched_at) < self.ttl
+    }
+
+    fn lookup_or_join(&self, key: &ClaudeCacheKey, now: Instant) -> LookupOutcome {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(state.entries.len() <= self.max_entries);
+        if let Some(entry) = state.entries.get(key)
+            && self.is_fresh(entry.fetched_at, now)
+        {
+            return LookupOutcome::Hit(Arc::clone(&entry.skills));
+        }
+        if let Some(flight) = state.in_flight.get(key) {
+            return LookupOutcome::Join(Arc::clone(flight));
+        }
+        let flight = Arc::new(ClaudeFlight::new());
+        let previous = state.in_flight.insert(key.clone(), Arc::clone(&flight));
+        assert!(
+            previous.is_none(),
+            "a new flight does not replace an active one"
+        );
+        LookupOutcome::Load(flight)
+    }
+
+    fn finish_flight(
+        &self,
+        key: &ClaudeCacheKey,
+        flight: &Arc<ClaudeFlight>,
+        skills: &Arc<[Skill]>,
+        completed_at: Instant,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(state.entries.len() <= self.max_entries);
+        if !state.entries.contains_key(key) && state.entries.len() >= self.max_entries {
             state
                 .entries
-                .retain(|_, entry| now.saturating_duration_since(entry.fetched_at) < ttl);
-            if state.entries.len() >= CLAUDE_CACHE_MAX
+                .retain(|_, entry| self.is_fresh(entry.fetched_at, completed_at));
+            if state.entries.len() >= self.max_entries
                 && let Some(oldest_key) = state
                     .entries
                     .iter()
                     .min_by_key(|(_, entry)| entry.fetched_at)
                     .map(|(entry_key, _)| entry_key.clone())
             {
-                state.entries.remove(&oldest_key);
+                let evicted = state.entries.remove(&oldest_key);
+                assert!(evicted.is_some(), "the selected oldest entry exists");
             }
+            assert!(state.entries.len() < self.max_entries);
         }
         state.entries.insert(
-            guard.key.clone(),
+            key.clone(),
             ClaudeCacheEntry {
-                skills: skills.clone(),
-                fetched_at: now,
+                skills: Arc::clone(skills),
+                fetched_at: completed_at,
             },
         );
-        assert!(state.entries.len() <= CLAUDE_CACHE_MAX);
-        state.in_flight.remove(&guard.key);
-        guard.active = false;
-        self.ready.notify_all();
-        skills
+        assert!(state.entries.len() <= self.max_entries);
+        let removed = state.in_flight.remove(key);
+        assert!(
+            removed.is_some_and(|existing| Arc::ptr_eq(&existing, flight)),
+            "finishing flight matches the registered in-flight slot"
+        );
+    }
+
+    fn abort_flight(&self, key: &ClaudeCacheKey, flight: &Arc<ClaudeFlight>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let removed = state.in_flight.remove(key);
+        assert!(
+            removed.is_some_and(|existing| Arc::ptr_eq(&existing, flight)),
+            "aborting flight matches the registered in-flight slot"
+        );
+    }
+
+    fn get_or_load(
+        &self,
+        key: ClaudeCacheKey,
+        now: impl Fn() -> Instant,
+        load: impl FnOnce() -> Vec<Skill>,
+    ) -> Vec<Skill> {
+        for _ in 0..CLAUDE_CACHE_WAITS_MAX {
+            match self.lookup_or_join(&key, now()) {
+                LookupOutcome::Hit(skills) => return skills.to_vec(),
+                LookupOutcome::Join(flight) => {
+                    if let Some(skills) = flight.wait() {
+                        return skills.to_vec();
+                    }
+                }
+                LookupOutcome::Load(flight) => {
+                    let guard = FlightGuard {
+                        cache: self,
+                        pending: Some(PendingFlight { key, flight }),
+                    };
+                    let skills: Arc<[Skill]> = Arc::from(load());
+                    guard.complete(Arc::clone(&skills), now());
+                    return skills.to_vec();
+                }
+            }
+        }
+        load()
     }
 }
 
-static CLAUDE_CACHE: ClaudeCache = ClaudeCache::new();
+static CLAUDE_CACHE: ClaudeCache = ClaudeCache::new(CLAUDE_CACHE_TTL, CLAUDE_CACHE_ENTRIES_MAX);
 
 fn claude_found_at(cwd: &Path) -> Vec<Skill> {
     let Some(dir) = canonical_dir(cwd) else {
         return Vec::new();
     };
     let config = claude_config_dir(env_dir("CLAUDE_CONFIG_DIR"), env_dir("HOME"));
-    let key = (dir.clone(), config.clone());
-    CLAUDE_CACHE.get_or_load(key, Instant::now(), CLAUDE_CACHE_TTL, || {
+    let key = ClaudeCacheKey::new(dir.clone(), config.clone());
+    CLAUDE_CACHE.get_or_load(key, Instant::now, || {
         let plugins = claude_plugins(&dir);
         claude_found_in_dir(&dir, config.as_deref(), &plugins)
     })
@@ -1906,22 +2027,26 @@ mod tests {
     fn claude_cache_reuses_fresh_entry_and_refreshes_at_ttl() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = ClaudeCache::new();
-        let key = (PathBuf::from("/proj/a"), Some(PathBuf::from("/cfg/a")));
+        let cache = ClaudeCache::new(CLAUDE_CACHE_TTL, CLAUDE_CACHE_ENTRIES_MAX);
+        let key = ClaudeCacheKey::new(PathBuf::from("/proj/a"), Some(PathBuf::from("/cfg/a")));
         let now = Instant::now();
         let calls = AtomicUsize::new(0);
 
-        let first = cache.get_or_load(key.clone(), now, CLAUDE_CACHE_TTL, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            vec![skill("alpha", "First.")]
-        });
+        let first = cache.get_or_load(
+            key.clone(),
+            || now,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                vec![skill("alpha", "First.")]
+            },
+        );
         assert_eq!(first, [skill("alpha", "First.")]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
+        let before_expiry = now + CLAUDE_CACHE_TTL.saturating_sub(Duration::from_secs(1));
         let hit = cache.get_or_load(
             key.clone(),
-            now + CLAUDE_CACHE_TTL.saturating_sub(Duration::from_secs(1)),
-            CLAUDE_CACHE_TTL,
+            || before_expiry,
             || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 vec![skill("beta", "Should not load.")]
@@ -1930,10 +2055,15 @@ mod tests {
         assert_eq!(hit, [skill("alpha", "First.")]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        let refreshed = cache.get_or_load(key, now + CLAUDE_CACHE_TTL, CLAUDE_CACHE_TTL, || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            vec![skill("beta", "Refreshed.")]
-        });
+        let at_expiry = now + CLAUDE_CACHE_TTL;
+        let refreshed = cache.get_or_load(
+            key,
+            || at_expiry,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                vec![skill("beta", "Refreshed.")]
+            },
+        );
         assert_eq!(refreshed, [skill("beta", "Refreshed.")]);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
@@ -1942,14 +2072,17 @@ mod tests {
     fn claude_cache_separates_entries_by_dir_and_config() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = ClaudeCache::new();
+        let cache = ClaudeCache::new(CLAUDE_CACHE_TTL, CLAUDE_CACHE_ENTRIES_MAX);
         let now = Instant::now();
         let calls = AtomicUsize::new(0);
 
-        let alpha_none = (PathBuf::from("/proj/a"), None);
-        let alpha_first = (PathBuf::from("/proj/a"), Some(PathBuf::from("/cfg/one")));
-        let alpha_second = (PathBuf::from("/proj/a"), Some(PathBuf::from("/cfg/two")));
-        let beta_first = (PathBuf::from("/proj/b"), Some(PathBuf::from("/cfg/one")));
+        let alpha_none = ClaudeCacheKey::new(PathBuf::from("/proj/a"), None);
+        let alpha_first =
+            ClaudeCacheKey::new(PathBuf::from("/proj/a"), Some(PathBuf::from("/cfg/one")));
+        let alpha_second =
+            ClaudeCacheKey::new(PathBuf::from("/proj/a"), Some(PathBuf::from("/cfg/two")));
+        let beta_first =
+            ClaudeCacheKey::new(PathBuf::from("/proj/b"), Some(PathBuf::from("/cfg/one")));
 
         let load_named = |name: &str| {
             let calls = &calls;
@@ -1961,57 +2094,37 @@ mod tests {
         };
 
         assert_eq!(
-            cache.get_or_load(
-                alpha_none.clone(),
-                now,
-                CLAUDE_CACHE_TTL,
-                load_named("a-none")
-            ),
+            cache.get_or_load(alpha_none.clone(), || now, load_named("a-none")),
             [skill("a-none", "")]
         );
         assert_eq!(
-            cache.get_or_load(
-                alpha_first.clone(),
-                now,
-                CLAUDE_CACHE_TTL,
-                load_named("a-cfg1")
-            ),
+            cache.get_or_load(alpha_first.clone(), || now, load_named("a-cfg1")),
             [skill("a-cfg1", "")]
         );
         assert_eq!(
-            cache.get_or_load(
-                alpha_second.clone(),
-                now,
-                CLAUDE_CACHE_TTL,
-                load_named("a-cfg2")
-            ),
+            cache.get_or_load(alpha_second.clone(), || now, load_named("a-cfg2")),
             [skill("a-cfg2", "")]
         );
         assert_eq!(
-            cache.get_or_load(
-                beta_first.clone(),
-                now,
-                CLAUDE_CACHE_TTL,
-                load_named("b-cfg1")
-            ),
+            cache.get_or_load(beta_first.clone(), || now, load_named("b-cfg1")),
             [skill("b-cfg1", "")]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 4);
 
         assert_eq!(
-            cache.get_or_load(alpha_none, now, CLAUDE_CACHE_TTL, load_named("miss")),
+            cache.get_or_load(alpha_none, || now, load_named("miss")),
             [skill("a-none", "")]
         );
         assert_eq!(
-            cache.get_or_load(alpha_first, now, CLAUDE_CACHE_TTL, load_named("miss")),
+            cache.get_or_load(alpha_first, || now, load_named("miss")),
             [skill("a-cfg1", "")]
         );
         assert_eq!(
-            cache.get_or_load(alpha_second, now, CLAUDE_CACHE_TTL, load_named("miss")),
+            cache.get_or_load(alpha_second, || now, load_named("miss")),
             [skill("a-cfg2", "")]
         );
         assert_eq!(
-            cache.get_or_load(beta_first, now, CLAUDE_CACHE_TTL, load_named("miss")),
+            cache.get_or_load(beta_first, || now, load_named("miss")),
             [skill("b-cfg1", "")]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 4);
@@ -2019,72 +2132,183 @@ mod tests {
 
     #[test]
     fn claude_cache_evicts_expired_before_oldest_at_capacity() {
-        let cache = ClaudeCache::new();
         let base = Instant::now();
         let ttl = Duration::from_secs(100);
+        let cache = ClaudeCache::new(ttl, CLAUDE_CACHE_ENTRIES_MAX);
 
-        let expired_key = (PathBuf::from("/proj/expired"), None);
-        cache.get_or_load(expired_key.clone(), base, ttl, || {
-            vec![skill("expired", "")]
-        });
+        let expired_key = ClaudeCacheKey::new(PathBuf::from("/proj/expired"), None);
+        cache.get_or_load(expired_key.clone(), || base, || vec![skill("expired", "")]);
 
         let fresh_start = base + Duration::from_secs(50);
-        for i in 1..CLAUDE_CACHE_MAX {
-            let key = (PathBuf::from(format!("/proj/p-{i}")), None);
-            let at = fresh_start + Duration::from_millis(u64::try_from(i).unwrap());
-            cache.get_or_load(key, at, ttl, || vec![skill(&format!("s-{i}"), "")]);
+        for i in 1..CLAUDE_CACHE_ENTRIES_MAX {
+            let key = ClaudeCacheKey::new(PathBuf::from(format!("/proj/p-{i}")), None);
+            let at = fresh_start + Duration::from_millis(u64::try_from(i).expect("index fits u64"));
+            cache.get_or_load(key, || at, || vec![skill(&format!("s-{i}"), "")]);
         }
 
         let insert_at = base + ttl;
-        let extra_key = (PathBuf::from("/proj/extra"), None);
-        cache.get_or_load(extra_key.clone(), insert_at, ttl, || {
-            vec![skill("extra", "")]
-        });
+        let extra_key = ClaudeCacheKey::new(PathBuf::from("/proj/extra"), None);
+        cache.get_or_load(extra_key.clone(), || insert_at, || vec![skill("extra", "")]);
 
+        let first_fresh_key = ClaudeCacheKey::new(PathBuf::from("/proj/p-1"), None);
+        let second_fresh_key = ClaudeCacheKey::new(PathBuf::from("/proj/p-2"), None);
         {
             let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-            assert_eq!(state.entries.len(), CLAUDE_CACHE_MAX);
+            assert_eq!(state.entries.len(), CLAUDE_CACHE_ENTRIES_MAX);
             assert!(!state.entries.contains_key(&expired_key));
-            assert!(
-                state
-                    .entries
-                    .contains_key(&(PathBuf::from("/proj/p-1"), None))
-            );
+            assert!(state.entries.contains_key(&first_fresh_key));
             assert!(state.entries.contains_key(&extra_key));
+            assert!(state.in_flight.is_empty());
         }
 
-        let overflow_key = (PathBuf::from("/proj/overflow"), None);
+        let overflow_key = ClaudeCacheKey::new(PathBuf::from("/proj/overflow"), None);
+        let overflow_at = insert_at + Duration::from_secs(1);
         cache.get_or_load(
             overflow_key.clone(),
-            insert_at + Duration::from_secs(1),
-            ttl,
+            || overflow_at,
             || vec![skill("overflow", "")],
         );
 
         let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(state.entries.len(), CLAUDE_CACHE_MAX);
-        assert!(
-            !state
-                .entries
-                .contains_key(&(PathBuf::from("/proj/p-1"), None))
-        );
-        assert!(
-            state
-                .entries
-                .contains_key(&(PathBuf::from("/proj/p-2"), None))
-        );
+        assert_eq!(state.entries.len(), CLAUDE_CACHE_ENTRIES_MAX);
+        assert!(!state.entries.contains_key(&first_fresh_key));
+        assert!(state.entries.contains_key(&second_fresh_key));
         assert!(state.entries.contains_key(&overflow_key));
+        assert!(state.in_flight.is_empty());
+    }
+
+    #[test]
+    fn claude_cache_records_completion_time_and_evicts_expired_at_completion() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let base = Instant::now();
+        let ttl = Duration::from_secs(30);
+        let cache = ClaudeCache::new(ttl, 3);
+        let elapsed_secs = AtomicU64::new(0);
+        let now = || base + Duration::from_secs(elapsed_secs.load(Ordering::SeqCst));
+        let calls = AtomicUsize::new(0);
+
+        let expired_one = ClaudeCacheKey::new(PathBuf::from("/proj/e1"), None);
+        let expired_two = ClaudeCacheKey::new(PathBuf::from("/proj/e2"), None);
+        let fresh = ClaudeCacheKey::new(PathBuf::from("/proj/fresh"), None);
+        let slow = ClaudeCacheKey::new(PathBuf::from("/proj/slow"), None);
+
+        cache.get_or_load(expired_one.clone(), now, || vec![skill("e1", "")]);
+        elapsed_secs.store(5, Ordering::SeqCst);
+        cache.get_or_load(expired_two.clone(), now, || vec![skill("e2", "")]);
+        elapsed_secs.store(15, Ordering::SeqCst);
+        cache.get_or_load(fresh.clone(), now, || vec![skill("fresh", "")]);
+
+        elapsed_secs.store(20, Ordering::SeqCst);
+        let loaded = cache.get_or_load(slow.clone(), now, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            elapsed_secs.store(40, Ordering::SeqCst);
+            vec![skill("slow", "Finished at 40s.")]
+        });
+        assert_eq!(loaded, [skill("slow", "Finished at 40s.")]);
+
+        {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(state.entries.len(), 2);
+            assert!(!state.entries.contains_key(&expired_one));
+            assert!(!state.entries.contains_key(&expired_two));
+            assert!(state.entries.contains_key(&fresh));
+            assert!(state.entries.contains_key(&slow));
+            assert!(state.in_flight.is_empty());
+        }
+
+        elapsed_secs.store(69, Ordering::SeqCst);
+        let hit = cache.get_or_load(slow.clone(), now, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec![skill("unexpected", "Should still be fresh.")]
+        });
+        assert_eq!(hit, [skill("slow", "Finished at 40s.")]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        elapsed_secs.store(70, Ordering::SeqCst);
+        let refreshed = cache.get_or_load(slow, now, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec![skill("slow", "Refreshed at 70s.")]
+        });
+        assert_eq!(refreshed, [skill("slow", "Refreshed at 70s.")]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn claude_cache_waiter_reuses_slow_flight_exceeding_ttl_without_reloading() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Barrier, mpsc};
+        use std::thread;
+
+        let base = Instant::now();
+        let ttl = Duration::from_secs(30);
+        let cache = Arc::new(ClaudeCache::new(ttl, 1));
+        let elapsed_secs = Arc::new(AtomicU64::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key = ClaudeCacheKey::new(PathBuf::from("/proj/slow-shared"), None);
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let elapsed_secs = Arc::clone(&elapsed_secs);
+            let calls = Arc::clone(&calls);
+            let key = key.clone();
+            thread::spawn(move || {
+                let now = || base + Duration::from_secs(elapsed_secs.load(Ordering::SeqCst));
+                cache.get_or_load(key, now, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(()).expect("signal leader started");
+                    release_rx.recv().expect("wait for release");
+                    vec![skill("shared", "Slow load.")]
+                })
+            })
+        };
+
+        let () = lune_waits::Patience::begun().heard("leader started loading", &started_rx);
+
+        elapsed_secs.store(35, Ordering::SeqCst);
+        let ready = Arc::new(Barrier::new(2));
+        let waiter = {
+            let cache = Arc::clone(&cache);
+            let elapsed_secs = Arc::clone(&elapsed_secs);
+            let calls = Arc::clone(&calls);
+            let key = key.clone();
+            let ready = Arc::clone(&ready);
+            thread::spawn(move || {
+                let now = || base + Duration::from_secs(elapsed_secs.load(Ordering::SeqCst));
+                ready.wait();
+                cache.get_or_load(key, now, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    vec![skill("unexpected", "Duplicate load.")]
+                })
+            })
+        };
+
+        ready.wait();
+        elapsed_secs.store(40, Ordering::SeqCst);
+        release_tx.send(()).expect("release leader");
+
+        let expected = [skill("shared", "Slow load.")];
+        assert_eq!(leader.join().expect("leader thread"), expected);
+        assert_eq!(waiter.join().expect("waiter thread"), expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(state.in_flight.is_empty());
+        assert_eq!(state.entries.len(), 1);
     }
 
     #[test]
     fn claude_cache_deduplicates_concurrent_loads_for_same_key() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Barrier, mpsc};
+        use std::sync::{Barrier, mpsc};
         use std::thread;
 
-        let cache = Arc::new(ClaudeCache::new());
+        let cache = Arc::new(ClaudeCache::new(CLAUDE_CACHE_TTL, CLAUDE_CACHE_ENTRIES_MAX));
         let calls = Arc::new(AtomicUsize::new(0));
-        let key = (PathBuf::from("/proj/shared"), None);
+        let key = ClaudeCacheKey::new(PathBuf::from("/proj/shared"), None);
         let now = Instant::now();
 
         let (started_tx, started_rx) = mpsc::channel();
@@ -2095,12 +2319,16 @@ mod tests {
             let calls = Arc::clone(&calls);
             let key = key.clone();
             thread::spawn(move || {
-                cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    started_tx.send(()).expect("signal leader started");
-                    release_rx.recv().expect("wait for release");
-                    vec![skill("shared", "Loaded once.")]
-                })
+                cache.get_or_load(
+                    key,
+                    || now,
+                    || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        started_tx.send(()).expect("signal leader started");
+                        release_rx.recv().expect("wait for release");
+                        vec![skill("shared", "Loaded once.")]
+                    },
+                )
             })
         };
 
@@ -2116,10 +2344,14 @@ mod tests {
             let ready = Arc::clone(&ready);
             handles.push(thread::spawn(move || {
                 ready.wait();
-                cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    vec![skill("unexpected", "Duplicate load.")]
-                })
+                cache.get_or_load(
+                    key,
+                    || now,
+                    || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        vec![skill("unexpected", "Duplicate load.")]
+                    },
+                )
             }));
         }
 
@@ -2136,11 +2368,11 @@ mod tests {
 
     #[test]
     fn claude_cache_recovers_after_loader_panic() {
-        use std::sync::{Arc, Barrier, mpsc};
+        use std::sync::{Barrier, mpsc};
         use std::thread;
 
-        let cache = Arc::new(ClaudeCache::new());
-        let key = (PathBuf::from("/proj/panic"), None);
+        let cache = Arc::new(ClaudeCache::new(CLAUDE_CACHE_TTL, CLAUDE_CACHE_ENTRIES_MAX));
+        let key = ClaudeCacheKey::new(PathBuf::from("/proj/panic"), None);
         let now = Instant::now();
 
         let (started_tx, started_rx) = mpsc::channel();
@@ -2150,11 +2382,15 @@ mod tests {
             let cache = Arc::clone(&cache);
             let key = key.clone();
             thread::spawn(move || {
-                cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
-                    started_tx.send(()).expect("signal panicker started");
-                    release_rx.recv().expect("wait to panic");
-                    panic!("loader failed");
-                })
+                cache.get_or_load(
+                    key,
+                    || now,
+                    || {
+                        started_tx.send(()).expect("signal panicker started");
+                        release_rx.recv().expect("wait to panic");
+                        panic!("loader failed");
+                    },
+                )
             })
         };
 
@@ -2167,9 +2403,7 @@ mod tests {
             let ready = Arc::clone(&ready);
             thread::spawn(move || {
                 ready.wait();
-                cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
-                    vec![skill("recovered", "After panic.")]
-                })
+                cache.get_or_load(key, || now, || vec![skill("recovered", "After panic.")])
             })
         };
 
@@ -2182,11 +2416,15 @@ mod tests {
             [skill("recovered", "After panic.")]
         );
         assert_eq!(
-            cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
-                vec![skill("stale", "Should hit cache.")]
-            }),
+            cache.get_or_load(
+                key,
+                || now,
+                || { vec![skill("stale", "Should hit cache.")] }
+            ),
             [skill("recovered", "After panic.")]
         );
+        let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(state.in_flight.is_empty());
     }
 
     #[test]
@@ -2211,16 +2449,20 @@ mod tests {
         let plugins = plugins_json(&[("review@market", true, &plugin_dir)]);
         let dir = canonical_dir(&cwd).expect("canonical dir");
 
-        let cache = ClaudeCache::new();
+        let cache = ClaudeCache::new(CLAUDE_CACHE_TTL, CLAUDE_CACHE_ENTRIES_MAX);
         let calls = AtomicUsize::new(0);
         let now = Instant::now();
-        let key = (dir.clone(), None);
+        let key = ClaudeCacheKey::new(dir.clone(), None);
 
         let discover = |at: Instant| {
-            cache.get_or_load(key.clone(), at, CLAUDE_CACHE_TTL, || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                claude_found_in_dir(&dir, None, &plugins)
-            })
+            cache.get_or_load(
+                key.clone(),
+                || at,
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    claude_found_in_dir(&dir, None, &plugins)
+                },
+            )
         };
 
         let first = discover(now);
@@ -2255,7 +2497,6 @@ mod tests {
     #[test]
     fn claude_cache_avoids_repeated_plugin_cli_and_tree_walks_on_fifty_file_fixture() {
         use std::os::unix::fs::PermissionsExt as _;
-        use std::sync::Arc;
         use std::thread;
 
         let scratch = tempfile::tempdir().expect("scratch dir");
@@ -2315,10 +2556,11 @@ mod tests {
 
         let count_path = root.join("invocations.log");
         let mock_cli = root.join("mock-claude");
+        let escape_sh = |path: &Path| path.display().to_string().replace('\'', "'\\''");
         let script = format!(
             "#!/bin/sh\nprintf '1\\n' >> '{}'\nprintf '%s' \"$(cat '{}')\"\n",
-            count_path.display(),
-            payload_path.display(),
+            escape_sh(&count_path),
+            escape_sh(&payload_path),
         );
         fs::write(&mock_cli, script).expect("write mock cli");
         fs::set_permissions(&mock_cli, fs::Permissions::from_mode(0o755)).expect("chmod mock cli");
@@ -2334,23 +2576,27 @@ mod tests {
 
         fs::write(&count_path, "").expect("reset count log");
 
-        let cache = Arc::new(ClaudeCache::new());
+        let cache = Arc::new(ClaudeCache::new(CLAUDE_CACHE_TTL, CLAUDE_CACHE_ENTRIES_MAX));
         let now = Instant::now();
-        let key = (dir.clone(), None);
+        let key = ClaudeCacheKey::new(dir.clone(), None);
 
         let cold_begin = lune_waits::Began::now();
-        let cold_found = cache.get_or_load(key.clone(), now, CLAUDE_CACHE_TTL, || {
-            let plugins = claude_plugins_with(&mock_program, &dir);
-            claude_found_in_dir(&dir, None, &plugins)
-        });
+        let cold_found = cache.get_or_load(
+            key.clone(),
+            || now,
+            || {
+                let plugins = claude_plugins_with(&mock_program, &dir);
+                claude_found_in_dir(&dir, None, &plugins)
+            },
+        );
         let cold_lasted = cold_begin.lasted();
         assert_eq!(cold_found, uncached_found);
 
         let cached_begin = lune_waits::Began::now();
+        let warm_at = now + Duration::from_secs(1);
         let cached_found = cache.get_or_load(
             key.clone(),
-            now + Duration::from_secs(1),
-            CLAUDE_CACHE_TTL,
+            || warm_at,
             || {
                 let plugins = claude_plugins_with(&mock_program, &dir);
                 claude_found_in_dir(&dir, None, &plugins)
@@ -2359,7 +2605,8 @@ mod tests {
         let cached_lasted = cached_begin.lasted();
         assert_eq!(cached_found, uncached_found);
 
-        let concurrent_cache = Arc::new(ClaudeCache::new());
+        let concurrent_cache =
+            Arc::new(ClaudeCache::new(CLAUDE_CACHE_TTL, CLAUDE_CACHE_ENTRIES_MAX));
         let concurrent_begin = lune_waits::Began::now();
         let mut handles = Vec::new();
         for _ in 0..4 {
@@ -2368,10 +2615,14 @@ mod tests {
             let dir = dir.clone();
             let mock_program = mock_program.clone();
             handles.push(thread::spawn(move || {
-                cache.get_or_load(key, now, CLAUDE_CACHE_TTL, || {
-                    let plugins = claude_plugins_with(&mock_program, &dir);
-                    claude_found_in_dir(&dir, None, &plugins)
-                })
+                cache.get_or_load(
+                    key,
+                    || now,
+                    || {
+                        let plugins = claude_plugins_with(&mock_program, &dir);
+                        claude_found_in_dir(&dir, None, &plugins)
+                    },
+                )
             }));
         }
         for handle in handles {
