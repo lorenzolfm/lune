@@ -3,7 +3,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_domain::reviews::{FindingId, IssueLink};
@@ -26,7 +26,7 @@ use crate::cursor::Field;
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
-use crate::menu::{self, Hint, PaneKey};
+use crate::menu::{self, DiscardGuard, DiscardOutcome, Hint, PaneKey};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::review_findings::ReviewSource;
@@ -652,7 +652,7 @@ enum FoundStep {
     Picking,
     Typing {
         error: Option<String>,
-        confirm_discard: bool,
+        discard: DiscardGuard,
     },
     Writing {
         attempt: DraftId,
@@ -665,7 +665,7 @@ impl FoundStep {
     const fn typing(error: Option<String>) -> FoundStep {
         FoundStep::Typing {
             error,
-            confirm_discard: false,
+            discard: DiscardGuard::new(),
         }
     }
 }
@@ -928,21 +928,14 @@ impl Issue {
                         }
                         Keyed::Nothing
                     }
-                    FoundStep::Typing {
-                        error,
-                        confirm_discard,
-                    } => {
+                    FoundStep::Typing { error, discard } => {
                         if key.code == KeyCode::Esc && shift_or_bare {
-                            if key.kind == KeyEventKind::Repeat {
-                                return Keyed::Nothing;
-                            }
-                            if self.typed.is_empty() || *confirm_discard {
-                                return Keyed::Close;
-                            }
-                            *confirm_discard = true;
-                            return Keyed::Nothing;
+                            return match discard.on_esc(key.kind, !self.typed.is_empty()) {
+                                DiscardOutcome::Close => Keyed::Close,
+                                DiscardOutcome::Ignore | DiscardOutcome::Armed => Keyed::Nothing,
+                            };
                         }
-                        *confirm_discard = false;
+                        discard.on_non_esc(key.kind);
                         let ready = !self.typed.as_str().trim().is_empty();
                         match key.code {
                             KeyCode::Enter if shift_or_bare && ready => return Keyed::Draft,
@@ -1263,10 +1256,7 @@ impl Issue {
                             (Hint::Esc, "Close"),
                         ]
                     }
-                    FoundStep::Typing {
-                        error,
-                        confirm_discard,
-                    } => {
+                    FoundStep::Typing { error, discard } => {
                         let on = remotes.selected();
                         let multiple = remotes.multiple();
                         let header = target_header(machine, gh_user.as_ref(), on, inner);
@@ -1294,8 +1284,8 @@ impl Issue {
                         if !lines.is_empty() {
                             text_cursor = Some((cursor_row.min(lines.len() - 1), caret.column));
                         }
-                        if *confirm_discard {
-                            vec![(Hint::Esc, "Press again to discard")]
+                        if discard.is_armed() {
+                            vec![DiscardGuard::hint()]
                         } else {
                             let mut keys =
                                 vec![(Hint::Enter, "Draft"), (Hint::Alt('r'), "Dictate")];
@@ -2632,7 +2622,11 @@ mod tests {
 
     #[test]
     fn a_held_esc_asks_before_it_discards_and_shift_esc_does_as_esc() {
-        let held = KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let held = KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Repeat,
+        );
         let mut issue = open(
             1,
             &repository(Machine::Local),
