@@ -76,10 +76,73 @@ pub(super) enum RowKind {
     Unfold(Section),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EnterHint {
+    Open,
+    Details,
+    Expand,
+}
+
+impl EnterHint {
+    #[must_use]
+    const fn label(self) -> &'static str {
+        match self {
+            EnterHint::Open => " open",
+            EnterHint::Details => " details",
+            EnterHint::Expand => " expand",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Offered {
     Need(NeedTarget),
     Automation(AutomationTarget),
+}
+
+impl Offered {
+    #[must_use]
+    const fn enter_hint(&self) -> EnterHint {
+        match self {
+            Offered::Need(_) => EnterHint::Open,
+            Offered::Automation(_) => EnterHint::Details,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum DrawnSelection {
+    #[default]
+    None,
+    EnterOnly(EnterHint),
+    Offered(Offered),
+}
+
+impl DrawnSelection {
+    #[must_use]
+    const fn enter_only(hint: Option<EnterHint>) -> DrawnSelection {
+        match hint {
+            Some(hint) => DrawnSelection::EnterOnly(hint),
+            None => DrawnSelection::None,
+        }
+    }
+
+    #[must_use]
+    const fn enter_hint(&self) -> Option<EnterHint> {
+        match self {
+            DrawnSelection::None => None,
+            DrawnSelection::EnterOnly(hint) => Some(*hint),
+            DrawnSelection::Offered(offered) => Some(offered.enter_hint()),
+        }
+    }
+
+    #[must_use]
+    pub(super) fn into_offered(self) -> Option<Offered> {
+        match self {
+            DrawnSelection::Offered(offered) => Some(offered),
+            DrawnSelection::None | DrawnSelection::EnterOnly(_) => None,
+        }
+    }
 }
 
 impl RowKind {
@@ -106,11 +169,11 @@ impl RowKind {
     }
 
     #[must_use]
-    pub(super) const fn enter_label(&self) -> Option<&'static str> {
+    pub(super) const fn enter_hint(&self) -> Option<EnterHint> {
         match self {
-            RowKind::Jump(_) | RowKind::Need { .. } => Some(" open"),
-            RowKind::Automation(_) => Some(" details"),
-            RowKind::Unfold(_) => Some(" expand"),
+            RowKind::Jump(_) | RowKind::Need { .. } => Some(EnterHint::Open),
+            RowKind::Automation(_) => Some(EnterHint::Details),
+            RowKind::Unfold(_) => Some(EnterHint::Expand),
             RowKind::Decorative | RowKind::Passive => None,
         }
     }
@@ -710,9 +773,8 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
 
 #[derive(Default)]
 pub(super) struct DrawnFrame {
-    pub(super) offered: Option<Offered>,
+    pub(super) selection: DrawnSelection,
     pub(super) focused_row: Option<Rect>,
-    enter_label: Option<&'static str>,
 }
 
 pub(super) fn draw_frame(
@@ -744,7 +806,7 @@ pub(super) fn draw_frame(
         return DrawnFrame::default();
     }
     if area.height == 2 {
-        draw_footer(buffer, area, None, None, shortcuts);
+        draw_footer(buffer, area, &DrawnSelection::None, shortcuts);
         return DrawnFrame::default();
     }
 
@@ -760,13 +822,7 @@ pub(super) fn draw_frame(
             pane_focused,
         ),
     };
-    draw_footer(
-        buffer,
-        area,
-        drawn.offered.as_ref(),
-        drawn.enter_label,
-        shortcuts,
-    );
+    draw_footer(buffer, area, &drawn.selection, shortcuts);
     drawn
 }
 
@@ -847,72 +903,132 @@ enum FooterTier {
 
 impl FooterTier {
     const ALL: [Self; 4] = [Self::Full, Self::Compact, Self::NoMove, Self::ActionsOnly];
+
+    #[must_use]
+    const fn is_full(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    #[must_use]
+    const fn show_tab(self) -> bool {
+        match self {
+            Self::Full | Self::Compact | Self::NoMove => true,
+            Self::ActionsOnly => false,
+        }
+    }
+
+    #[must_use]
+    const fn show_move(self) -> bool {
+        match self {
+            Self::Full | Self::Compact => true,
+            Self::NoMove | Self::ActionsOnly => false,
+        }
+    }
+}
+
+const FOOTER_ITEMS_MAX: usize = 8;
+
+const _: () = assert!(!FooterTier::ALL.is_empty());
+const _: () = assert!(FOOTER_ITEMS_MAX > 0);
+
+enum OfferedKeys {
+    None,
+    Need {
+        resolve: String,
+    },
+    Automation {
+        pause: String,
+        pause_desc: &'static str,
+        run: String,
+    },
+}
+
+impl OfferedKeys {
+    #[must_use]
+    fn of(selection: &DrawnSelection, shortcuts: SingleKeyShortcuts) -> OfferedKeys {
+        match selection {
+            DrawnSelection::None | DrawnSelection::EnterOnly(_) => OfferedKeys::None,
+            DrawnSelection::Offered(Offered::Need(_)) => OfferedKeys::Need {
+                resolve: menu::pane_keys("r", shortcuts).unwrap_or_else(|| {
+                    menu::space_keys(crate::actions::Action::DashboardResolveNeed)
+                }),
+            },
+            DrawnSelection::Offered(Offered::Automation(target)) => OfferedKeys::Automation {
+                pause: menu::pane_keys("p", shortcuts).unwrap_or_else(|| {
+                    menu::space_keys(crate::actions::Action::DashboardToggleAutomationPause)
+                }),
+                pause_desc: if target.paused { " resume" } else { " pause" },
+                run: menu::pane_keys("x", shortcuts).unwrap_or_else(|| {
+                    menu::space_keys(crate::actions::Action::DashboardRunAutomationNow)
+                }),
+            },
+        }
+    }
 }
 
 fn draw_footer(
     buffer: &mut Buffer,
     area: Rect,
-    offered: Option<&Offered>,
-    enter_label: Option<&'static str>,
+    selection: &DrawnSelection,
     shortcuts: SingleKeyShortcuts,
 ) {
-    let automation = match offered {
-        Some(Offered::Automation(target)) => Some(target),
-        Some(Offered::Need(_)) | None => None,
-    };
-    let resolve_keys = menu::pane_keys("r", shortcuts)
-        .unwrap_or_else(|| menu::space_keys(crate::actions::Action::DashboardResolveNeed));
-    let pause_keys = menu::pane_keys("p", shortcuts).unwrap_or_else(|| {
-        menu::space_keys(crate::actions::Action::DashboardToggleAutomationPause)
-    });
-    let run_keys = menu::pane_keys("x", shortcuts)
-        .unwrap_or_else(|| menu::space_keys(crate::actions::Action::DashboardRunAutomationNow));
-    let pause_desc = if automation.is_some_and(|item| item.paused) {
-        " resume"
-    } else {
-        " pause"
-    };
-    let max_width = usize::from(area.width);
-    let mut chosen = Vec::new();
+    assert!(!area.is_empty());
+    let offered_keys = OfferedKeys::of(selection, shortcuts);
+    let enter_hint = selection.enter_hint();
+    let width_max = usize::from(area.width);
+    let mut chosen = Line::default();
     for tier in FooterTier::ALL {
-        let wide = matches!(tier, FooterTier::Full);
-        let show_tab = !matches!(tier, FooterTier::ActionsOnly);
-        let show_move = matches!(tier, FooterTier::Full | FooterTier::Compact);
-        let items = [
-            (
+        let mut items = Vec::with_capacity(FOOTER_ITEMS_MAX);
+        if tier.show_tab() {
+            items.push((
                 FooterKeys::Pane("Tab"),
-                if wide { " next section" } else { " section" },
-                show_tab,
-            ),
-            (FooterKeys::Pane("Shift-Tab"), " back", wide),
-            (FooterKeys::Pane("j/k"), " move", show_move),
-            (
-                FooterKeys::Pane("Enter"),
-                enter_label.unwrap_or(""),
-                enter_label.is_some(),
-            ),
-            (
-                FooterKeys::Fixed(&resolve_keys),
-                " resolve",
-                matches!(offered, Some(Offered::Need(_))),
-            ),
-            (
-                FooterKeys::Fixed(&pause_keys),
+                if tier.is_full() {
+                    " next section"
+                } else {
+                    " section"
+                },
+            ));
+        }
+        if tier.is_full() {
+            items.push((FooterKeys::Pane("Shift-Tab"), " back"));
+        }
+        if tier.show_move() {
+            items.push((FooterKeys::Pane("j/k"), " move"));
+        }
+        if let Some(hint) = enter_hint {
+            items.push((FooterKeys::Pane("Enter"), hint.label()));
+        }
+        match &offered_keys {
+            OfferedKeys::None => {}
+            OfferedKeys::Need { resolve } => {
+                items.push((FooterKeys::Fixed(resolve), " resolve"));
+            }
+            OfferedKeys::Automation {
+                pause,
                 pause_desc,
-                automation.is_some(),
-            ),
-            (FooterKeys::Fixed(&run_keys), " run", automation.is_some()),
-            (FooterKeys::Pane("g/G"), " first/last", wide),
-            (FooterKeys::Pane("?"), " keys", true),
-        ];
-        let resolved = resolve_footer_hints(&items, shortcuts);
-        if footer_hints_width(&resolved) <= max_width {
-            chosen = resolved;
+                run,
+            } => {
+                items.push((FooterKeys::Fixed(pause), *pause_desc));
+                items.push((FooterKeys::Fixed(run), " run"));
+            }
+        }
+        if tier.is_full() {
+            items.push((FooterKeys::Pane("g/G"), " first/last"));
+        }
+        items.push((FooterKeys::Pane("?"), " keys"));
+        assert!(items.len() <= FOOTER_ITEMS_MAX);
+
+        let line = footer_hints_line(items, shortcuts);
+        if line.spans.is_empty() && !chosen.spans.is_empty() {
+            continue;
+        }
+        let fits = line.width() <= width_max;
+        chosen = line;
+        if fits {
             break;
         }
-        chosen = resolved;
     }
-    write_footer_hints(buffer, area, &chosen);
+    write_footer_line(buffer, area, &chosen);
 }
 
 #[derive(Clone, Copy)]
@@ -921,63 +1037,45 @@ enum FooterKeys<'a> {
     Fixed(&'a str),
 }
 
-fn resolve_footer_hints(
-    items: &[(FooterKeys<'_>, &'static str, bool)],
+#[must_use]
+fn footer_hints_line<'a>(
+    items: impl IntoIterator<Item = (FooterKeys<'a>, &'static str)>,
     shortcuts: SingleKeyShortcuts,
-) -> Vec<(String, &'static str)> {
-    items
-        .iter()
-        .filter_map(|&(keys, desc, show)| {
-            if !show {
-                return None;
+) -> Line<'a> {
+    let mut spans = Vec::new();
+    for (keys, desc) in items {
+        assert_ne!(desc, "");
+        let keys = match keys {
+            FooterKeys::Pane(raw) => {
+                assert_ne!(raw, "");
+                let Some(resolved) = menu::pane_keys(raw, shortcuts) else {
+                    continue;
+                };
+                Cow::Owned(resolved)
             }
-            let keys = match keys {
-                FooterKeys::Pane(raw) => menu::pane_keys(raw, shortcuts)?,
-                FooterKeys::Fixed(fixed) => fixed.to_owned(),
-            };
-            Some((keys, desc))
-        })
-        .collect()
-}
-
-fn footer_hints_width(hints: &[(String, &'static str)]) -> usize {
-    if hints.is_empty() {
-        return 0;
+            FooterKeys::Fixed(fixed) => Cow::Borrowed(fixed),
+        };
+        assert_ne!(keys.as_ref(), "");
+        if spans.is_empty() {
+            spans.push(Span::raw(" "));
+        } else {
+            spans.push(Span::styled(" · ", mute()));
+        }
+        spans.push(Span::styled(keys, text()));
+        spans.push(Span::styled(desc, mute()));
     }
-    let sep_w = " · ".width();
-    1 + hints
-        .iter()
-        .enumerate()
-        .map(|(idx, (keys, desc))| {
-            let sep = if idx > 0 { sep_w } else { 0 };
-            sep + keys.width() + desc.width()
-        })
-        .sum::<usize>()
+    let line = Line::from(spans);
+    if !line.spans.is_empty() {
+        assert!(line.width() > 1);
+    }
+    line
 }
 
-fn write_footer_hints(buffer: &mut Buffer, area: Rect, hints: &[(String, &'static str)]) {
+fn write_footer_line(buffer: &mut Buffer, area: Rect, line: &Line<'_>) {
     assert!(!area.is_empty());
     let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
     blank(buffer, row);
-    let mut spans = vec![Span::raw(" ")];
-    for (idx, (keys, desc)) in hints.iter().enumerate() {
-        if idx > 0 {
-            spans.push(Span::styled(" · ", mute()));
-        }
-        spans.push(Span::styled(keys.clone(), text()));
-        spans.push(Span::styled(*desc, mute()));
-    }
-    buffer.set_line(row.x, row.y, &Line::from(spans), row.width);
-}
-
-fn draw_footer_hints(
-    buffer: &mut Buffer,
-    area: Rect,
-    items: &[(FooterKeys<'_>, &'static str, bool)],
-    shortcuts: SingleKeyShortcuts,
-) {
-    let hints = resolve_footer_hints(items, shortcuts);
-    write_footer_hints(buffer, area, &hints);
+    buffer.set_line(row.x, row.y, line, row.width);
 }
 
 fn draw_key_hints(
@@ -986,11 +1084,13 @@ fn draw_key_hints(
     items: &[(&'static str, &'static str, bool)],
     shortcuts: SingleKeyShortcuts,
 ) {
-    let items: Vec<(FooterKeys<'_>, &'static str, bool)> = items
-        .iter()
-        .map(|&(keys, desc, show)| (FooterKeys::Pane(keys), desc, show))
-        .collect();
-    draw_footer_hints(buffer, area, &items, shortcuts);
+    let line = footer_hints_line(
+        items
+            .iter()
+            .filter_map(|&(keys, desc, show)| show.then_some((FooterKeys::Pane(keys), desc))),
+        shortcuts,
+    );
+    write_footer_line(buffer, area, &line);
 }
 
 fn blank(buffer: &mut Buffer, rect: Rect) {
@@ -1036,7 +1136,7 @@ fn draw_wide(
         rows[idx] = rows[idx].min(max_row);
         let selected = rows[idx];
         if pane_focused && section == focused {
-            drawn.enter_label = section_rows[selected].kind.enter_label();
+            drawn.selection = DrawnSelection::enter_only(section_rows[selected].kind.enter_hint());
         }
 
         box_scroll[idx] = box_scroll[idx].cursor_seen(selected, inner_h, section_rows.len());
@@ -1049,8 +1149,12 @@ fn draw_wide(
                 drawn.focused_row = Some(Rect::new(rect.x + 1, y, inner_w, 1));
             }
             let active = section == focused && offset == selected && row.kind.is_selectable();
-            if active && pane_focused {
-                drawn.offered = row.kind.offered();
+            if active
+                && pane_focused
+                && let Some(offered) = row.kind.offered()
+            {
+                assert_eq!(row.kind.enter_hint(), Some(offered.enter_hint()));
+                drawn.selection = DrawnSelection::Offered(offered);
             }
             draw_content_row(buffer, rect.x + 1, y, inner_w, row, active, pane_focused);
         }
@@ -1154,7 +1258,7 @@ fn draw_narrow(
         rows[idx] = rows[idx].min(max_row);
         let selected = rows[idx];
         if pane_focused && section == focused {
-            drawn.enter_label = section_rows[selected].kind.enter_label();
+            drawn.selection = DrawnSelection::enter_only(section_rows[selected].kind.enter_hint());
         }
 
         for (offset, row) in section_rows.iter().enumerate() {
@@ -1196,8 +1300,12 @@ fn draw_narrow(
                 );
             }
             NarrowLine::Row { row, active } => {
-                if *active && pane_focused {
-                    drawn.offered = row.kind.offered();
+                if *active
+                    && pane_focused
+                    && let Some(offered) = row.kind.offered()
+                {
+                    assert_eq!(row.kind.enter_hint(), Some(offered.enter_hint()));
+                    drawn.selection = DrawnSelection::Offered(offered);
                 }
                 draw_content_row(buffer, area.x, y, area.width, row, *active, pane_focused);
             }
@@ -3028,13 +3136,12 @@ mod tests {
 
     fn render_footer_line(
         width: u16,
-        offered: Option<&Offered>,
-        enter_label: Option<&'static str>,
+        selection: &DrawnSelection,
         shortcuts: SingleKeyShortcuts,
     ) -> String {
         let area = Rect::new(0, 0, width, 1);
         let mut buffer = Buffer::empty(area);
-        draw_footer(&mut buffer, area, offered, enter_label, shortcuts);
+        draw_footer(&mut buffer, area, selection, shortcuts);
         (0..width)
             .map(|x| buffer[(x, 0)].symbol())
             .collect::<String>()
@@ -3045,13 +3152,10 @@ mod tests {
     #[test]
     fn footer_omits_enter_on_passive_and_decorative_rows() {
         for kind in [RowKind::Passive, RowKind::Decorative] {
-            assert_eq!(kind.enter_label(), None);
-            let line = render_footer_line(
-                80,
-                kind.offered().as_ref(),
-                kind.enter_label(),
-                SingleKeyShortcuts::Enabled,
-            );
+            assert_eq!(kind.enter_hint(), None);
+            assert_eq!(kind.offered(), None);
+            let selection = DrawnSelection::enter_only(kind.enter_hint());
+            let line = render_footer_line(80, &selection, SingleKeyShortcuts::Enabled);
             assert!(!line.contains("Enter"), "unexpected Enter in: {line}");
             assert_eq!(
                 line,
@@ -3063,13 +3167,9 @@ mod tests {
     #[test]
     fn footer_shows_enter_expand_on_unfold_rows() {
         let kind = RowKind::Unfold(Section::Agents);
-        assert_eq!(kind.enter_label(), Some(" expand"));
-        let line = render_footer_line(
-            200,
-            kind.offered().as_ref(),
-            kind.enter_label(),
-            SingleKeyShortcuts::Enabled,
-        );
+        assert_eq!(kind.enter_hint(), Some(EnterHint::Expand));
+        let selection = DrawnSelection::enter_only(kind.enter_hint());
+        let line = render_footer_line(200, &selection, SingleKeyShortcuts::Enabled);
         assert_eq!(
             line,
             " Tab next section · Shift-Tab back · j/k move · Enter expand · g/G first/last · ? keys"
@@ -3078,17 +3178,12 @@ mod tests {
 
     #[test]
     fn footer_keeps_keys_hint_intact_on_need_rows_at_80_and_90_columns() {
-        let need = Offered::Need(NeedTarget {
+        let selection = DrawnSelection::Offered(Offered::Need(NeedTarget {
             on: Machine::Local,
             id: NonZeroU32::new(1).unwrap(),
-        });
+        }));
         for width in [80, 90] {
-            let line = render_footer_line(
-                width,
-                Some(&need),
-                Some(" open"),
-                SingleKeyShortcuts::Enabled,
-            );
+            let line = render_footer_line(width, &selection, SingleKeyShortcuts::Enabled);
             assert!(line.ends_with("? keys"), "clipped at {width} cols: {line}");
             assert!(
                 line.contains("Enter open"),
@@ -3107,18 +3202,13 @@ mod tests {
 
     #[test]
     fn footer_keeps_alt_keys_intact_on_automation_rows_at_120_and_200_columns() {
-        let automation = Offered::Automation(AutomationTarget {
+        let selection = DrawnSelection::Offered(Offered::Automation(AutomationTarget {
             on: Machine::Local,
             id: "auto-1".to_owned(),
             name: "nightly".to_owned(),
             paused: false,
-        });
-        let at_120 = render_footer_line(
-            120,
-            Some(&automation),
-            Some(" details"),
-            SingleKeyShortcuts::Alt,
-        );
+        }));
+        let at_120 = render_footer_line(120, &selection, SingleKeyShortcuts::Alt);
         assert!(at_120.ends_with("Alt ? keys"), "clipped at 120: {at_120}");
         assert!(
             at_120.contains("Tab section"),
@@ -3132,12 +3222,7 @@ mod tests {
         assert!(at_120.contains("run"), "missing run at 120: {at_120}");
         assert!(at_120.width() <= 120, "exceeded 120 cols: {at_120}");
 
-        let at_200 = render_footer_line(
-            200,
-            Some(&automation),
-            Some(" details"),
-            SingleKeyShortcuts::Alt,
-        );
+        let at_200 = render_footer_line(200, &selection, SingleKeyShortcuts::Alt);
         assert!(at_200.ends_with("Alt ? keys"), "clipped at 200: {at_200}");
         assert!(
             at_200.contains("Tab next section · Shift-Tab back"),
@@ -3152,18 +3237,13 @@ mod tests {
 
     #[test]
     fn footer_drops_navigation_before_clipping_actions_or_keys() {
-        let automation = Offered::Automation(AutomationTarget {
+        let selection = DrawnSelection::Offered(Offered::Automation(AutomationTarget {
             on: Machine::Local,
             id: "auto-1".to_owned(),
             name: "nightly".to_owned(),
             paused: true,
-        });
-        let at_58 = render_footer_line(
-            58,
-            Some(&automation),
-            Some(" details"),
-            SingleKeyShortcuts::Enabled,
-        );
+        }));
+        let at_58 = render_footer_line(58, &selection, SingleKeyShortcuts::Enabled);
         assert!(at_58.ends_with("? keys"), "clipped at 58: {at_58}");
         assert!(
             !at_58.contains("j/k move"),
@@ -3174,12 +3254,7 @@ mod tests {
             "expected Tab kept at 58: {at_58}"
         );
 
-        let at_46 = render_footer_line(
-            46,
-            Some(&automation),
-            Some(" details"),
-            SingleKeyShortcuts::Enabled,
-        );
+        let at_46 = render_footer_line(46, &selection, SingleKeyShortcuts::Enabled);
         assert!(at_46.ends_with("? keys"), "clipped at 46: {at_46}");
         assert!(
             !at_46.contains("Tab section"),
@@ -3191,21 +3266,22 @@ mod tests {
 
     #[test]
     fn footer_measures_disabled_shortcut_space_chords() {
-        let automation = Offered::Automation(AutomationTarget {
+        let selection = DrawnSelection::Offered(Offered::Automation(AutomationTarget {
             on: Machine::Local,
             id: "auto-1".to_owned(),
             name: "nightly".to_owned(),
             paused: false,
-        });
-        let line = render_footer_line(
-            80,
-            Some(&automation),
-            Some(" details"),
-            SingleKeyShortcuts::Disabled,
-        );
+        }));
+        let line = render_footer_line(80, &selection, SingleKeyShortcuts::Disabled);
         assert!(line.contains("Enter details"), "missing Enter: {line}");
         assert!(line.contains("pause"), "missing pause: {line}");
         assert!(line.contains("run"), "missing run: {line}");
         assert!(line.width() <= 80, "exceeded 80 cols: {line}");
+    }
+
+    #[test]
+    fn footer_does_not_blank_out_in_disabled_mode_when_narrow_and_passive() {
+        let line = render_footer_line(10, &DrawnSelection::None, SingleKeyShortcuts::Disabled);
+        assert!(line.contains("Tab"), "blanked out narrow footer: {line:?}");
     }
 }

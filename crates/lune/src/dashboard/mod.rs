@@ -753,7 +753,7 @@ impl DashboardPane {
             focused,
             shortcuts,
         );
-        self.nav.offered = drawn.offered;
+        self.nav.offered = drawn.selection.into_offered();
         let idx = self.nav.focused.index();
         self.nav.chosen = chosen_at(
             self.nav.focused,
