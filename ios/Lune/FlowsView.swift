@@ -245,7 +245,8 @@ struct FlowsView: View {
                             on: machine,
                             reached: luned.isMachineReached(machine),
                             in: luned,
-                            announcements: announcements
+                            announcements: announcements,
+                            onSensory: { sensory.fire($0) }
                         )
                     }
                 )

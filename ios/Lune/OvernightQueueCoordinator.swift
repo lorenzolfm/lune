@@ -7,6 +7,16 @@ protocol OvernightQueueFetching: Sendable {
     func overnightQueue(on machine: String) async throws -> OvernightQueue?
 }
 
+extension Spoken {
+    static func retryingOvernightQueue(on machine: String) -> Spoken {
+        Spoken("Retrying overnight queue on \(machine)…", .low)
+    }
+
+    static func loadedOvernightQueue(on machine: String) -> Spoken {
+        Spoken("Loaded overnight queue on \(machine)")
+    }
+}
+
 extension OvernightQueueFailure {
     var spoken: Spoken {
         precondition(!machine.isEmpty, "machine name must not be empty")
@@ -92,8 +102,11 @@ final class OvernightQueueCoordinator {
 
     @discardableResult
     func retry(
-        on machine: String, reached: Bool, in luned: some OvernightQueueFetching,
-        announcements: AnnouncementBus
+        on machine: String,
+        reached: Bool,
+        in luned: some OvernightQueueFetching,
+        announcements: AnnouncementBus,
+        onSensory: @escaping (SensoryFeedback) -> Void = { _ in }
     ) -> Task<Void, Never>? {
         guard
             OvernightQueueSection.retryStatus(
@@ -103,72 +116,15 @@ final class OvernightQueueCoordinator {
         else { return nil }
         let inserted = loading.insert(machine).inserted
         assert(inserted)
+        onSensory(.impact(weight: .light))
         return Task {
-            await runLoad(on: machine, in: luned, announcements: announcements)
-        }
-    }
-
-    private func runLoad(
-        on machine: String, in luned: some OvernightQueueFetching, announcements: AnnouncementBus
-    ) async {
-        defer {
-            loading.remove(machine)
-            let reloadAsked = reloading.remove(machine) != nil
-            if reloadAsked, Task.isCancelled {
-                Task { await load(on: machine, in: luned, announcements: announcements) }
-            }
-        }
-        for _ in 0..<Self.reloadPassesMax {
-            reloading.remove(machine)
-            let version = changes[machine]
-            do {
-                let queue = try await luned.overnightQueue(on: machine)
-                guard !Task.isCancelled else { return }
-                if changes[machine] == version {
-                    loadErrors.removeValue(forKey: machine)
-                    if let queue {
-                        let previous = queues[machine]
-                        queues[machine] = queue
-                        announceChanges(
-                            on: machine, from: previous, to: queue, announcements: announcements)
-                    } else {
-                        queues.removeValue(forKey: machine)
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                if changes[machine] == version {
-                    recordLoadFailure(
-                        on: machine, reason: reason(error), announcements: announcements)
-                }
-            }
-            guard reloading.contains(machine) else { return }
-        }
-    }
-
-    private enum Mutation {
-        case remove(OvernightOrder)
-        case clearNeedingYou
-
-        var change: OvernightChange {
-            switch self {
-            case .remove(let order): .remove(issueUrl: order.issueUrl)
-            case .clearNeedingYou: .clearNeedingYou
-            }
-        }
-
-        func busy(on machine: String) -> Spoken {
-            switch self {
-            case .remove(let order): Spoken.removingOvernightOrder(order)
-            case .clearNeedingYou: Spoken.clearingOvernightOrders(on: machine)
-            }
-        }
-
-        func completed(on machine: String) -> Spoken {
-            switch self {
-            case .remove(let order): Spoken.removedOvernightOrder(order)
-            case .clearNeedingYou: Spoken.clearedOvernightOrders(on: machine)
-            }
+            await runLoad(
+                on: machine,
+                in: luned,
+                announcements: announcements,
+                manualRetry: true,
+                onSensory: onSensory
+            )
         }
     }
 
@@ -199,6 +155,137 @@ final class OvernightQueueCoordinator {
     ) async {
         guard luned.isMachineReached(machine) else { return }
         await load(on: machine, in: luned, announcements: announcements)
+    }
+}
+
+extension OvernightQueueCoordinator {
+    private enum Mutation {
+        case remove(OvernightOrder)
+        case clearNeedingYou
+
+        var change: OvernightChange {
+            switch self {
+            case .remove(let order): .remove(issueUrl: order.issueUrl)
+            case .clearNeedingYou: .clearNeedingYou
+            }
+        }
+
+        func busy(on machine: String) -> Spoken {
+            switch self {
+            case .remove(let order): Spoken.removingOvernightOrder(order)
+            case .clearNeedingYou: Spoken.clearingOvernightOrders(on: machine)
+            }
+        }
+
+        func completed(on machine: String) -> Spoken {
+            switch self {
+            case .remove(let order): Spoken.removedOvernightOrder(order)
+            case .clearNeedingYou: Spoken.clearedOvernightOrders(on: machine)
+            }
+        }
+    }
+
+    private func runLoad(
+        on machine: String,
+        in luned: some OvernightQueueFetching,
+        announcements: AnnouncementBus,
+        manualRetry: Bool = false,
+        onSensory: @escaping (SensoryFeedback) -> Void = { _ in }
+    ) async {
+        defer {
+            loading.remove(machine)
+            let reloadAsked = reloading.remove(machine) != nil
+            if reloadAsked, Task.isCancelled {
+                Task { await load(on: machine, in: luned, announcements: announcements) }
+            }
+        }
+        for pass in 0..<Self.reloadPassesMax {
+            reloading.remove(machine)
+            let completed = await runLoadPass(
+                on: machine,
+                in: luned,
+                announcements: announcements,
+                manualRetry: manualRetry && pass == 0,
+                onSensory: onSensory
+            )
+            guard completed, reloading.contains(machine) else { return }
+        }
+    }
+
+    private func runLoadPass(
+        on machine: String,
+        in luned: some OvernightQueueFetching,
+        announcements: AnnouncementBus,
+        manualRetry: Bool,
+        onSensory: (SensoryFeedback) -> Void
+    ) async -> Bool {
+        let version = changes[machine]
+        let pendingBusy: PendingAnnouncement? =
+            if manualRetry, canAnnounce(in: announcements) {
+                announcements.post(
+                    .retryingOvernightQueue(on: machine),
+                    settles: AnnouncementBus.busySettle,
+                    on: surface
+                )
+            } else {
+                nil
+            }
+        defer {
+            if let pendingBusy {
+                announcements.cancel(pendingBusy)
+            }
+        }
+        do {
+            let queue = try await luned.overnightQueue(on: machine)
+            guard !Task.isCancelled else { return false }
+            if changes[machine] == version {
+                finishLoadSuccess(
+                    on: machine,
+                    queue: queue,
+                    announcements: announcements,
+                    manualRetry: manualRetry,
+                    onSensory: onSensory
+                )
+            }
+        } catch {
+            guard !Task.isCancelled else { return false }
+            if changes[machine] == version {
+                recordLoadFailure(
+                    on: machine,
+                    reason: reason(error),
+                    announcements: announcements,
+                    forceAnnounce: manualRetry
+                )
+                if manualRetry {
+                    onSensory(.error)
+                }
+            }
+        }
+        return true
+    }
+
+    private func finishLoadSuccess(
+        on machine: String,
+        queue: OvernightQueue?,
+        announcements: AnnouncementBus,
+        manualRetry: Bool,
+        onSensory: (SensoryFeedback) -> Void
+    ) {
+        let hadLoadError = loadErrors.removeValue(forKey: machine) != nil
+        if manualRetry, hadLoadError, canAnnounce(in: announcements) {
+            announcements.post(.loadedOvernightQueue(on: machine), on: surface)
+        }
+        if let queue {
+            let previous = queues[machine]
+            queues[machine] = queue
+            announceChanges(
+                on: machine, from: previous, to: queue, announcements: announcements)
+        } else {
+            queues.removeValue(forKey: machine)
+        }
+        if manualRetry {
+            onSensory(.success)
+        }
     }
 
     private func apply(
@@ -243,18 +330,22 @@ final class OvernightQueueCoordinator {
     }
 
     private func recordLoadFailure(
-        on machine: String, reason message: String, announcements: AnnouncementBus
+        on machine: String,
+        reason message: String,
+        announcements: AnnouncementBus,
+        forceAnnounce: Bool = false
     ) {
         let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines)
         let alreadyAnnounced =
             loadErrors[machine].map { $0.normalized == normalized && $0.announced } ?? false
-        guard canAnnounce(in: announcements), !alreadyAnnounced else {
+        guard canAnnounce(in: announcements), forceAnnounce || !alreadyAnnounced else {
             loadErrors[machine] = LoadError(
                 message: message, normalized: normalized, announced: alreadyAnnounced)
             return
         }
         loadErrors[machine] = LoadError(
             message: message, normalized: normalized, announced: true)
-        announcements.post(OvernightQueueFailure(machine: machine, message: message).spoken)
+        announcements.post(
+            OvernightQueueFailure(machine: machine, message: message).spoken, on: surface)
     }
 }
