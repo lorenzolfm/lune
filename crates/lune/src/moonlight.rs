@@ -1,5 +1,6 @@
 use std::env;
 
+use lune_diff::ribbon::{Rgb as RibbonRgb, RibbonPalette};
 use lune_protocol::moonlight::{self, ColorScheme, Contrast, Hue, Rgb, Theme};
 use luned::theme::Chosen;
 use ratatui::buffer::{Buffer, Cell};
@@ -451,6 +452,25 @@ pub const fn foreign(red: u8, green: u8, blue: u8) -> Color {
 pub enum Look {
     Moonlight(ColorScheme, Contrast),
     Colourless,
+}
+
+const RIBBON_FILL_ALPHA: u8 = 225;
+
+const fn ribbon_rgb(Rgb { red, green, blue }: Rgb) -> RibbonRgb {
+    RibbonRgb::new(red, green, blue)
+}
+
+#[must_use]
+pub const fn ribbon_palette(scheme: ColorScheme, contrast: Contrast) -> RibbonPalette {
+    let theme = Theme::of(scheme, contrast);
+    let tints = Tints::of(scheme, contrast);
+    RibbonPalette {
+        red_fill: ribbon_rgb(tints.deleted_emphasis),
+        green_fill: ribbon_rgb(tints.added_emphasis),
+        red_edge: ribbon_rgb(theme.red),
+        green_edge: ribbon_rgb(theme.green),
+        fill_alpha: RIBBON_FILL_ALPHA,
+    }
 }
 
 impl Look {
@@ -1293,6 +1313,53 @@ mod tests {
             assert!(!buffer[(0, 0)].modifier.contains(Modifier::DIM));
             assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
             assert_buffer_contrast(&buffer, "muted moonlight ground cell");
+        }
+    }
+
+    #[test]
+    fn ribbon_palette_uses_theme_and_tint_tokens() {
+        let dark = ribbon_palette(ColorScheme::Dark, Contrast::Standard);
+        assert_eq!(
+            Color::Rgb(dark.red_fill.r, dark.red_fill.g, dark.red_fill.b),
+            DELETED_EMPHASIS
+        );
+        assert_eq!(
+            Color::Rgb(dark.green_fill.r, dark.green_fill.g, dark.green_fill.b),
+            ADDED_EMPHASIS
+        );
+        assert_eq!(
+            Color::Rgb(dark.red_edge.r, dark.red_edge.g, dark.red_edge.b),
+            RED
+        );
+        assert_eq!(
+            Color::Rgb(dark.green_edge.r, dark.green_edge.g, dark.green_edge.b),
+            GREEN
+        );
+
+        for scheme in [ColorScheme::Dark, ColorScheme::Light] {
+            for contrast in [Contrast::Standard, Contrast::High] {
+                let look = Look::Moonlight(scheme, contrast);
+                let pal = ribbon_palette(scheme, contrast);
+                let theme = Theme::of(scheme, contrast);
+                let tints = Tints::of(scheme, contrast);
+                assert_eq!(pal.red_fill, ribbon_rgb(tints.deleted_emphasis));
+                assert_eq!(pal.green_fill, ribbon_rgb(tints.added_emphasis));
+                assert_eq!(pal.red_edge, ribbon_rgb(theme.red));
+                assert_eq!(pal.green_edge, ribbon_rgb(theme.green));
+
+                let mut buf = Buffer::empty(Rect::new(0, 0, 2, 1));
+                buf[(0, 0)].set_style(Style::new().fg(DELETED_EMPHASIS));
+                buf[(1, 0)].set_style(Style::new().fg(ADDED_EMPHASIS));
+                look.recolour(&mut buf);
+                assert_eq!(
+                    buf[(0, 0)].fg,
+                    Color::Rgb(pal.red_fill.r, pal.red_fill.g, pal.red_fill.b)
+                );
+                assert_eq!(
+                    buf[(1, 0)].fg,
+                    Color::Rgb(pal.green_fill.r, pal.green_fill.g, pal.green_fill.b)
+                );
+            }
         }
     }
 }

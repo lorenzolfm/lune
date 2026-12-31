@@ -13,7 +13,7 @@ use lune_diff::highlight::{SyntaxRole, TokenSpan};
 use lune_diff::layout::{ContextRef, LeftRow, Ribbon, RightRow, SplitLine, UnifiedRow};
 use lune_diff::patch::{FilePath, PATCH_BYTES_MAX, Patch};
 use lune_diff::ribbon::{
-    GUTTER_COLS, Rgb, RibbonCell, RibbonImage, RibbonPalette, rasterize_cells, rasterize_rgba,
+    GUTTER_COLS, RibbonCell, RibbonImage, RibbonPalette, rasterize_cells, rasterize_rgba,
 };
 use lune_diff::tree::TreeNode;
 use lune_diff::viewer::{
@@ -25,6 +25,7 @@ use lune_diff::words::ByteSpan;
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{DiffSide, FINDINGS_MAX, FindingId, ReviewFinding, ReviewReport};
 use lune_protocol::diff::{ReadDiff, RelativePath};
+use lune_protocol::moonlight::{ColorScheme, Contrast};
 use lune_protocol::said::Said;
 use luned::api::ReadDiffResponse;
 use luned::flows::review_store::UpdateOutcome;
@@ -69,13 +70,8 @@ const CURSOR_BG: Color = moonlight::CURSOR;
 const SELECT_BG: Color = moonlight::SELECTED;
 const SEARCH_BG: Color = moonlight::FOUND;
 
-const RIBBON_PALETTE: RibbonPalette = RibbonPalette {
-    red_fill: Rgb::new(0x4f, 0x29, 0x39),
-    green_fill: Rgb::new(0x28, 0x4a, 0x3d),
-    red_edge: Rgb::new(0x8c, 0x48, 0x60),
-    green_edge: Rgb::new(0x4c, 0x85, 0x6c),
-    fill_alpha: 225,
-};
+const RIBBON_CELL_PALETTE: RibbonPalette =
+    moonlight::ribbon_palette(ColorScheme::Dark, Contrast::Standard);
 
 #[derive(Clone, Debug)]
 pub struct LoadedDiff {
@@ -320,8 +316,14 @@ impl RibbonRect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KittyTarget {
+pub struct KittyCanvas {
     pub cell_px: (NonZeroU16, NonZeroU16),
+    pub palette: RibbonPalette,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KittyTarget {
+    pub canvas: KittyCanvas,
     pub image_id: NonZeroU32,
 }
 
@@ -330,7 +332,7 @@ pub struct RibbonCacheKey {
     pub rect: RibbonRect,
     pub scroll: usize,
     pub revision: NonZeroU64,
-    pub cell_px: (NonZeroU16, NonZeroU16),
+    pub canvas: KittyCanvas,
 }
 
 #[derive(Clone, Debug)]
@@ -3439,7 +3441,13 @@ impl RibbonBatch {
             .as_ref()
             .is_some_and(|(cached_key, _)| *cached_key == key);
         if !hit {
-            let rows = rasterize_cells(ribbons, first_row, span_rows, GUTTER_COLS, RIBBON_PALETTE);
+            let rows = rasterize_cells(
+                ribbons,
+                first_row,
+                span_rows,
+                GUTTER_COLS,
+                RIBBON_CELL_PALETTE,
+            );
             assert_eq!(
                 rows.len(),
                 span_rows,
@@ -4131,7 +4139,7 @@ fn draw_split(
         rect: gutter_rect,
         scroll: viewer.scroll(),
         revision,
-        cell_px: kitty.cell_px,
+        canvas: kitty.canvas,
     };
     let image = match cached_ribbon {
         Some((cached_key, cached_image)) if *cached_key == key => cached_image.clone(),
@@ -4141,8 +4149,8 @@ fn draw_split(
                 viewer.scroll(),
                 visible_rows,
                 GUTTER_COLS,
-                kitty.cell_px,
-                RIBBON_PALETTE,
+                kitty.canvas.cell_px,
+                kitty.canvas.palette,
             )
             .map(Arc::new);
             *cached_ribbon = Some((key, built.clone()));
@@ -4640,11 +4648,22 @@ diff --git a/src/lib.rs b/src/lib.rs
         NonZeroU64::new(n).unwrap()
     }
 
-    fn kitty() -> KittyTarget {
-        KittyTarget {
+    fn canvas_of(scheme: ColorScheme) -> KittyCanvas {
+        KittyCanvas {
             cell_px: (NonZeroU16::new(8).unwrap(), NonZeroU16::new(16).unwrap()),
+            palette: moonlight::ribbon_palette(scheme, Contrast::Standard),
+        }
+    }
+
+    fn kitty_of(scheme: ColorScheme) -> KittyTarget {
+        KittyTarget {
+            canvas: canvas_of(scheme),
             image_id: KITTY_BASE_ID,
         }
+    }
+
+    fn kitty() -> KittyTarget {
+        kitty_of(ColorScheme::Dark)
     }
 
     fn loaded_diff(patch: &str) -> Arc<LoadedDiff> {
@@ -5533,7 +5552,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                     row_index,
                     1,
                     GUTTER_COLS,
-                    RIBBON_PALETTE,
+                    RIBBON_CELL_PALETTE,
                 );
                 let y = diff_area.y + u16::try_from(offset).unwrap();
                 for (col, expected_cell) in expected[0].iter().enumerate() {
@@ -6275,7 +6294,7 @@ rename to new/name.rs
             rect: RibbonRect::from_rect(Rect::new(0, 0, 3, 10)).unwrap(),
             scroll: 0,
             revision: rev(1),
-            cell_px: (NonZeroU16::new(8).unwrap(), NonZeroU16::new(16).unwrap()),
+            canvas: canvas_of(ColorScheme::Dark),
         };
         pane.cached_ribbon = Some((dummy_kitty_key, None));
 
@@ -7516,6 +7535,115 @@ diff --git a/src/sample.rs b/src/sample.rs
             ),
             ReviewAction::Ask(_)
         ));
+    }
+
+    #[test]
+    fn split_diff_ribbon_cells_recolour_in_light_high_contrast_and_colourless() {
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+
+        let area = Rect::new(0, 0, 110, 10);
+        let mut dark_buf = Buffer::empty(area);
+        let (overlay, _) = pane.draw(&mut dark_buf, area, true, None);
+        assert!(overlay.is_none());
+
+        let ribbon_positions: Vec<(u16, u16)> = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| matches!(dark_buf[(x, y)].symbol(), "▀" | "▄" | "█"))
+            .collect();
+        assert!(
+            !ribbon_positions.is_empty(),
+            "expected split diff ribbon glyphs in cell fallback"
+        );
+
+        let dark_palette = RIBBON_CELL_PALETTE;
+        let dark_red = Color::Rgb(
+            dark_palette.red_fill.r,
+            dark_palette.red_fill.g,
+            dark_palette.red_fill.b,
+        );
+        let dark_green = Color::Rgb(
+            dark_palette.green_fill.r,
+            dark_palette.green_fill.g,
+            dark_palette.green_fill.b,
+        );
+        for &(x, y) in &ribbon_positions {
+            let cell = &dark_buf[(x, y)];
+            assert!(
+                cell.fg == dark_red || cell.fg == dark_green,
+                "dark ribbon cell fg {:?} must be a moonlight token",
+                cell.fg
+            );
+            assert!(
+                cell.bg == Color::Reset || cell.bg == dark_red || cell.bg == dark_green,
+                "dark ribbon cell bg {:?} must be reset or a moonlight token",
+                cell.bg
+            );
+        }
+
+        for (scheme, contrast) in [
+            (ColorScheme::Light, Contrast::Standard),
+            (ColorScheme::Dark, Contrast::High),
+            (ColorScheme::Light, Contrast::High),
+        ] {
+            let look = moonlight::Look::Moonlight(scheme, contrast);
+            let expected = moonlight::ribbon_palette(scheme, contrast);
+            let expected_red = Color::Rgb(
+                expected.red_fill.r,
+                expected.red_fill.g,
+                expected.red_fill.b,
+            );
+            let expected_green = Color::Rgb(
+                expected.green_fill.r,
+                expected.green_fill.g,
+                expected.green_fill.b,
+            );
+            let mut themed = dark_buf.clone();
+            look.recolour(&mut themed);
+            for &(x, y) in &ribbon_positions {
+                let cell = &themed[(x, y)];
+                assert!(
+                    cell.fg == expected_red || cell.fg == expected_green,
+                    "{look:?} ribbon cell fg {:?} must match themed moonlight token",
+                    cell.fg
+                );
+                assert!(
+                    cell.bg == Color::Reset || cell.bg == expected_red || cell.bg == expected_green,
+                    "{look:?} ribbon cell bg {:?} must match themed moonlight token",
+                    cell.bg
+                );
+            }
+        }
+
+        let mut colourless = dark_buf.clone();
+        moonlight::Look::Colourless.recolour(&mut colourless);
+        for &(x, y) in &ribbon_positions {
+            let cell = &colourless[(x, y)];
+            assert_eq!(cell.fg, Color::Reset);
+            assert_eq!(cell.bg, Color::Reset);
+        }
+    }
+
+    #[test]
+    fn split_diff_kitty_ribbon_is_redrawn_when_the_palette_changes() {
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        let area = Rect::new(0, 0, 110, 10);
+        let mut overlay_of = |scheme| {
+            let mut buffer = Buffer::empty(area);
+            pane.draw(&mut buffer, area, true, Some(kitty_of(scheme)))
+                .0
+                .expect("split review emits kitty ribbon overlay")
+        };
+
+        let dark = overlay_of(ColorScheme::Dark);
+        let light = overlay_of(ColorScheme::Light);
+        assert_ne!(dark.key, light.key);
+        assert_ne!(dark.image.rgba(), light.image.rgba());
+
+        let light_again = overlay_of(ColorScheme::Light);
+        assert_eq!(light.key, light_again.key);
+        assert!(Arc::ptr_eq(&light.image, &light_again.image));
     }
 
     #[test]

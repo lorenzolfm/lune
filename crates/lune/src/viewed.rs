@@ -61,8 +61,8 @@ use crate::machines::Machine;
 use crate::menu::{self, ActivePane, PaneKey};
 use crate::moonlight;
 use crate::review::{
-    self, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewDiffCommand, ReviewPane,
-    RibbonOverlay,
+    self, KittyCanvas, KittyTarget, LoadedDiff, ReviewAction, ReviewCommand, ReviewDiffCommand,
+    ReviewPane, RibbonOverlay,
 };
 use crate::review_findings::{
     self, FindingsAction, FindingsPane, FindingsSyncTarget, FindingsUnavailableReason, LoadOutcome,
@@ -2703,16 +2703,16 @@ impl Layout {
         &mut self,
         clean: Clean<'_>,
         hover: Option<Spot>,
-        kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
+        canvas: Option<KittyCanvas>,
     ) -> (Option<crate::cursor::CursorPlacement>, Vec<RibbonOverlay>) {
-        self.draw_with_shortcuts(clean, hover, kitty_cell_px, SingleKeyShortcuts::Enabled)
+        self.draw_with_shortcuts(clean, hover, canvas, SingleKeyShortcuts::Enabled)
     }
 
     fn draw_with_shortcuts(
         &mut self,
         clean: Clean<'_>,
         hover: Option<Spot>,
-        kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
+        canvas: Option<KittyCanvas>,
         shortcuts: SingleKeyShortcuts,
     ) -> (Option<crate::cursor::CursorPlacement>, Vec<RibbonOverlay>) {
         let (buffer, area) = clean.into_buffer();
@@ -2949,12 +2949,12 @@ impl Layout {
                     continue;
                 }
                 Found::Review => {
-                    let kitty = kitty_cell_px.map(|cell_px| {
+                    let kitty = canvas.map(|canvas| {
                         let image_id = review::KITTY_BASE_ID
                             .checked_add(review_slot)
                             .unwrap_or(NonZeroU32::MAX);
                         review_slot = review_slot.saturating_add(1);
-                        KittyTarget { cell_px, image_id }
+                        KittyTarget { canvas, image_id }
                     });
                     if let Some(pane) = self.reviews.get_mut(&view_id) {
                         let (overlay, review_cursor) =
@@ -5635,11 +5635,11 @@ impl Viewed {
         &mut self,
         clean: Clean<'_>,
         hover: Option<Spot>,
-        kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
+        canvas: Option<KittyCanvas>,
         shortcuts: SingleKeyShortcuts,
     ) -> (Option<crate::cursor::CursorPlacement>, Vec<RibbonOverlay>) {
         self.layout
-            .draw_with_shortcuts(clean, hover, kitty_cell_px, shortcuts)
+            .draw_with_shortcuts(clean, hover, canvas, shortcuts)
     }
 
     #[must_use]
@@ -7625,7 +7625,13 @@ diff --git a/src/lib.rs b/src/lib.rs
         let (_, overlays_kitty) = layout.draw(
             Clean::of_empty(&mut buf_kitty, area),
             None,
-            Some((NonZeroU16::new(8).unwrap(), NonZeroU16::new(16).unwrap())),
+            Some(KittyCanvas {
+                cell_px: (NonZeroU16::new(8).unwrap(), NonZeroU16::new(16).unwrap()),
+                palette: moonlight::ribbon_palette(
+                    lune_protocol::moonlight::ColorScheme::Dark,
+                    lune_protocol::moonlight::Contrast::Standard,
+                ),
+            }),
         );
         assert_eq!(overlays_kitty.len(), 1);
         assert_eq!(overlays_kitty[0].image_id, review::KITTY_BASE_ID);
