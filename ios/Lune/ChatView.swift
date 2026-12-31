@@ -65,7 +65,7 @@ struct ChatView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(
-                "All recent chats have drafts or pending replies. Clear a draft or wait for a reply to make room."
+                "All recent chats have drafts, queued prompts or pending replies. Clear a draft or a queue, or wait for a reply, to make room."
             )
         }
         .sheet(item: $brief) { place in
@@ -151,8 +151,6 @@ private struct ChatTranscript: View {
     @Environment(Luned.self) private var luned
     @Environment(AnnouncementBus.self) private var announcements
     @Environment(\.scenePhase) private var phase
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var harnessIconSize: CGFloat = 20
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
     @State private var awayFromEnd = false
@@ -218,7 +216,13 @@ private struct ChatTranscript: View {
             }
             .overlay {
                 if thread.turns.isEmpty && !thread.busy {
-                    welcome
+                    ChatWelcome(harness: thread.harness, reachable: activeMachine != nil) {
+                        pick(thread.machine, $0)
+                    }
+                    .simultaneousGesture(
+                        TapGesture().onEnded { _ in typing = false },
+                        including: typing ? .all : .subviews
+                    )
                 }
             }
         }
@@ -253,21 +257,17 @@ private struct ChatTranscript: View {
                 if !thread.queued.isEmpty {
                     QueuedPromptsTray(
                         items: thread.queued,
-                        paused: !thread.busy,
+                        state: trayState,
                         canSendNow: activeMachine?.isReached == true,
                         edit: editQueued,
                         sendNow: { item in
-                            dictation.stop()
-                            dictation.clearNotice()
-                            if GCKeyboard.coalesced == nil { typing = false }
+                            leaveComposer()
                             thread.sendNow(
                                 item.id, using: luned, announcements: announcements,
                                 surface: surface
                             )
                         },
-                        remove: { item in
-                            _ = thread.removeQueued(item.id)
-                        }
+                        remove: { item in thread.removeQueued(item.id) }
                     )
                 }
                 AskComposer(
@@ -276,9 +276,7 @@ private struct ChatTranscript: View {
                     access: access, typing: $typing,
                     send: {
                         guard access.canSubmit else { return }
-                        dictation.stop()
-                        dictation.clearNotice()
-                        if GCKeyboard.coalesced == nil { typing = false }
+                        leaveComposer()
                         thread.send(using: luned, announcements: announcements, surface: surface)
                     },
                     toggleDictation: {
@@ -291,22 +289,8 @@ private struct ChatTranscript: View {
             }
         }
         .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
-        .alert(
-            "Replace current draft?",
-            isPresented: Binding(
-                get: { pendingQueuedEdit != nil },
-                set: { if !$0 { pendingQueuedEdit = nil } }
-            ),
-            presenting: pendingQueuedEdit
-        ) { item in
-            Button("Replace", role: .destructive) {
-                if thread.editQueued(item.id, replacingDraft: true) {
-                    typing = true
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("Replacing your draft will discard the unsent text in the composer.")
+        .draftReplaceAlert(pending: $pendingQueuedEdit, typing: $typing) { item in
+            thread.editQueued(item.id, replacingDraft: true)
         }
         .announce(
             thread.waitingAnnouncement,
@@ -336,7 +320,12 @@ private struct ChatTranscript: View {
     }
 
     private var access: ComposerAccess {
-        ComposerAccess(busy: thread.busy, reach: activeMachine, allowsQueue: true)
+        ComposerAccess(busy: thread.busy, reach: activeMachine, queue: thread.composerQueue)
+    }
+
+    private var trayState: QueuedPromptsTray.State {
+        guard thread.busy else { return .paused }
+        return thread.canQueue ? .sending : .full
     }
 
     private var switchAction: HostSwitchAction? {
@@ -350,19 +339,16 @@ private struct ChatTranscript: View {
         }
     }
 
-    private var welcomeColumns: [GridItem] {
-        if dynamicTypeSize.isAccessibilitySize {
-            return [GridItem(.flexible(), spacing: 10)]
-        }
-        return [GridItem(.adaptive(minimum: 128), spacing: 10)]
+    private func leaveComposer() {
+        dictation.stop()
+        dictation.clearNotice()
+        if GCKeyboard.coalesced == nil { typing = false }
     }
 
     private func retry(_ turn: AskTurn) {
         guard access.canSend else { return }
-        dictation.stop()
-        dictation.clearNotice()
-        if GCKeyboard.coalesced == nil { typing = false }
-        thread.retry(turn, using: luned)
+        leaveComposer()
+        thread.retry(turn, using: luned, announcements: announcements, surface: surface)
     }
 
     private func edit(_ words: String) {
@@ -384,136 +370,6 @@ private struct ChatTranscript: View {
             typing = true
         } else {
             pendingQueuedEdit = item
-        }
-    }
-
-    private var welcome: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                Text("Who would you like to chat with?")
-                    .font(.title2.bold())
-                    .multilineTextAlignment(.center)
-                    .accessibilityAddTraits(.isHeader)
-                LazyVGrid(columns: welcomeColumns, spacing: 10) {
-                    ForEach(Harness.choices, id: \.self) { agent in
-                        let selected = agent == thread.harness
-                        Button {
-                            pick(thread.machine, agent)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image("harness-\(agent.program)")
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: harnessIconSize, height: harnessIconSize)
-                                    .accessibilityHidden(true)
-                                Text(agent.title).font(.body.weight(.medium))
-                                Spacer(minLength: 0)
-                                if selected {
-                                    Image(systemName: "checkmark").font(.caption.bold())
-                                        .foregroundStyle(Palette.accent).accessibilityHidden(true)
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .touchTarget()
-                            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
-                            .controlBorder(cornerRadius: 16, selected: selected)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(activeMachine == nil)
-                        .accessibilitySelected(selected)
-                    }
-                }
-                Text("Chat uses messages only. Start an agent in Work to edit files.")
-                    .font(.footnote).foregroundStyle(Palette.mute)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(24)
-        }
-        .defaultScrollAnchor(.center, for: .alignment)
-        .scrollDismissesKeyboard(.interactively)
-        .simultaneousGesture(
-            TapGesture().onEnded { _ in typing = false },
-            including: typing ? .all : .subviews
-        )
-    }
-}
-
-private struct QueuedPromptsTray: View {
-    let items: [QueuedPrompt]
-    let paused: Bool
-    let canSendNow: Bool
-    let edit: (QueuedPrompt) -> Void
-    let sendNow: (QueuedPrompt) -> Void
-    let remove: (QueuedPrompt) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(
-                paused
-                    ? "Queued (\(items.count)) · Paused"
-                    : "Queued (\(items.count))"
-            )
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(Palette.mute)
-            if items.count > 3 {
-                ScrollView {
-                    rows
-                }
-                .frame(maxHeight: 168)
-            } else {
-                rows
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-        .background(Palette.ink)
-    }
-
-    private var rows: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                HStack(spacing: 8) {
-                    Text("\(index + 1).")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(Palette.mute)
-                    Text(item.words)
-                        .font(.subheadline)
-                        .foregroundStyle(Palette.text)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
-                        edit(item)
-                    } label: {
-                        Label("Edit", systemImage: "pencil")
-                            .labelStyle(.iconOnly)
-                            .font(.subheadline)
-                            .touchTarget()
-                    }
-                    Button {
-                        sendNow(item)
-                    } label: {
-                        Label("Send now", systemImage: "arrow.up.circle")
-                            .labelStyle(.iconOnly)
-                            .font(.subheadline)
-                            .touchTarget()
-                    }
-                    .disabled(!canSendNow)
-                    Button {
-                        remove(item)
-                    } label: {
-                        Label("Remove", systemImage: "xmark.circle")
-                            .labelStyle(.iconOnly)
-                            .font(.subheadline)
-                            .foregroundStyle(Palette.mute)
-                            .touchTarget()
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-            }
         }
     }
 }

@@ -730,6 +730,21 @@ palette. Both share the same domain-first commands: `Terminal`, `Worktree`,
 `Forward`, `Update`, `Git`, `Voice`, `Layout`, `Log`, and `Quit`. `Super j`, `Super o` and
 `Super p` jump directly to worktrees, projects and files, and `Space c s` switches agents.
 
+### Follow-up prompts
+
+While an Ask answers, you can keep typing, pasting and dictating. `Enter` queues
+the prompt, up to 16, and lune sends the next one each time an answer ends. A
+prompt queued on a project's home keeps the issues and pull requests that were
+marked when you queued it. If an answer fails or you stop it, the queue pauses
+until you send again.
+
+| Key | What it does |
+| --- | --- |
+| `Alt Enter` | Send the next queued prompt now, ending the current answer |
+| `Alt Up` | Edit the newest queued prompt. A draft takes its place in the queue |
+| `Alt Backspace` | Remove the newest queued prompt |
+| `Alt x` | Clear the queue |
+
 ### Quick commands
 
 Save shell commands and agent prompts you repeat as `[[quick_commands]]`, and run

@@ -9986,49 +9986,28 @@ impl App {
                 heard,
             } => {
                 let picked = self.sidebar.kept_harness();
-                let ended_ok = matches!(heard, ask::Heard::Ended(Ok(())));
-                let active_ask = match &mut self.over {
+                let turns = &mut self.ask_turns;
+                let floating = match &mut self.over {
                     Some(Over::Ask(ask)) => Some(ask),
                     Some(Over::Dictation(_, Where::Ask(ask))) => Some(ask.as_mut()),
                     _ => None,
                 };
-                let (read, next, dirty) = if let Some(ask) = active_ask
+                let ((read, next), dirty) = if let Some(ask) = floating
                     && ask.number() == number
                 {
-                    let drain = ended_ok && ask.turning_turn() == Some(turn);
-                    let read = ask.heard(turn, heard);
-                    let next = drain
-                        .then(|| {
-                            ask.prepare_queued_turn(&mut self.ask_turns, Marked::default(), picked)
-                        })
-                        .flatten();
-                    (read, next, true)
+                    (ask.heard_then_next(turn, heard, turns, picked), true)
                 } else if let Some(Right::Home(shown)) = self.pane.right()
-                    && let Some(home) = Some(self.homes.shown_mut(shown))
-                    && let Some(ask) = home.ask_numbered(number)
+                    && let Some(ask) = self.homes.shown_mut(shown).ask_numbered(number)
                 {
-                    let drain = ended_ok && ask.turning_turn() == Some(turn);
-                    let read = ask.heard(turn, heard);
-                    let next = drain
-                        .then(|| home.drain_ask_queue(number, &mut self.ask_turns, picked))
-                        .flatten();
-                    (read, next, true)
-                } else if let Some(home) = self
+                    (ask.heard_then_next(turn, heard, turns, picked), true)
+                } else if let Some(ask) = self
                     .homes
                     .iter_mut()
-                    .find(|home| home.has_ask_numbered(number))
+                    .find_map(|home| home.ask_numbered(number))
                 {
-                    let ask = home
-                        .ask_numbered(number)
-                        .expect("matched home holds ask with number");
-                    let drain = ended_ok && ask.turning_turn() == Some(turn);
-                    let read = ask.heard(turn, heard);
-                    let next = drain
-                        .then(|| home.drain_ask_queue(number, &mut self.ask_turns, picked))
-                        .flatten();
-                    (read, next, false)
+                    (ask.heard_then_next(turn, heard, turns, picked), false)
                 } else {
-                    (None, None, false)
+                    ((None, None), false)
                 };
                 if let Some(pending) = next {
                     self.queue_effect(Effect::Ask(pending));
@@ -12786,9 +12765,7 @@ impl App {
                 true
             }
             home::Keyed::SendNow { cancel, send } => {
-                if let Some(turn) = cancel {
-                    self.effects.cancel_ask(turn);
-                }
+                self.effects.cancel_ask(cancel);
                 self.queue_effect(Effect::Ask(*send));
                 true
             }
@@ -17416,18 +17393,10 @@ impl App {
 
     fn converse_queued_now(&mut self) {
         let picked = self.sidebar.kept_harness();
-        let (cancel, pending) = if let Some(Over::Ask(ask)) = &mut self.over {
-            let cancel = ask.turning_turn();
-            if cancel.is_some() {
-                let next = ask::AskId::next(self.asks);
-                self.asks = Some(next);
-                ask.stop(next);
-            }
-            let pending = ask.prepare_queued_turn(&mut self.ask_turns, Marked::default(), picked);
-            (cancel, pending)
-        } else {
-            (None, None)
+        let Some(Over::Ask(ask)) = &mut self.over else {
+            return;
         };
+        let (cancel, pending) = ask.send_now(&mut self.asks, &mut self.ask_turns, picked);
         if let Some(turn) = cancel {
             self.effects.cancel_ask(turn);
         }
@@ -19362,6 +19331,11 @@ impl App {
             }
             Some(Over::Dictation(_, Where::Issue(issue))) => {
                 issue.close(&mut self.unfiled);
+            }
+            Some(Over::Dictation(_, Where::Ask(ask))) => {
+                if let Some(turn) = ask.turning_turn() {
+                    self.effects.cancel_ask(turn);
+                }
             }
             Some(Over::Pairing(modal)) => {
                 self.queue_effect(Effect::CancelPairing { id: modal.id() });
@@ -45587,6 +45561,68 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         assert!(
             matches!(&app.over, Some(Over::Ask(ask)) if ask.turning() && ask.queued_len() == 0)
+        );
+    }
+
+    #[test]
+    fn a_turning_ask_under_dictation_drains_and_is_cancelled_when_its_box_closes() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let context = menu::Context::of_machine(Machine::Local, Origin::Views);
+        app.follow(Asked::Ask(Box::new(context)), now);
+        let _ = app.take_effects();
+        for words in ["first", "second"] {
+            app.handle_at(Event::Input(Input::Paste(words.to_owned())), now);
+            app.handle_at(
+                Event::Input(Input::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                ))),
+                now,
+            );
+        }
+        let (number, first) = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => (pending.number(), pending.turn()),
+            other => panic!("expected one Effect::Ask, got {other:?}"),
+        };
+
+        let Some(Where::Ask(ask)) = app.take_dictation_target() else {
+            panic!("a turning ask takes dictation");
+        };
+        app.give(
+            app.pane.side(),
+            Some(Over::Dictation(
+                Dictation::wrong(NonZeroU64::MIN, "no mic"),
+                Where::Ask(ask),
+            )),
+            now.system,
+        );
+        assert!(
+            app.take_effects().is_empty(),
+            "opening dictation leaves the turn running"
+        );
+
+        app.handle_at(
+            Event::Heard {
+                number,
+                turn: first,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            now,
+        );
+        let second = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => pending.turn(),
+            other => panic!("expected the queued prompt to be sent, got {other:?}"),
+        };
+
+        app.give(app.pane.side(), None, now.system);
+        assert!(
+            matches!(
+                app.take_effects().as_slice(),
+                [Effect::CancelAsk(cancelled)] if *cancelled == second
+            ),
+            "closing the box ends the turn it covers"
         );
     }
 

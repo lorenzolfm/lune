@@ -323,9 +323,15 @@ impl Typed {
     }
 }
 
+#[derive(Debug)]
+struct Prompt {
+    words: String,
+    marked: Marked,
+}
+
 #[derive(Debug, Default)]
 struct Queue {
-    items: VecDeque<String>,
+    items: VecDeque<Prompt>,
     version: u64,
 }
 
@@ -353,46 +359,42 @@ impl Queue {
         self.version
     }
 
-    fn iter(&self) -> std::collections::vec_deque::Iter<'_, String> {
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, Prompt> {
         self.items.iter()
     }
 
-    fn enqueue(&mut self, text: &str) -> bool {
+    fn enqueue(&mut self, text: &str, marked: &Marked) -> bool {
         assert!(self.items.len() <= QUEUE_MAX, "queued prompts stay bounded");
         let trimmed = text.trim();
         if trimmed.is_empty() || self.is_full() {
             return false;
         }
-        self.items.push_back(trimmed.to_owned());
+        self.items.push_back(Prompt {
+            words: trimmed.to_owned(),
+            marked: marked.clone(),
+        });
         self.bump();
         assert!(self.items.len() <= QUEUE_MAX, "queued prompts stay bounded");
         true
     }
 
-    fn push_front(&mut self, text: String) {
+    fn push_front(&mut self, prompt: Prompt) {
         assert!(
             self.items.len() < QUEUE_MAX,
             "restored prompt fits in queue"
         );
-        self.items.push_front(text);
+        self.items.push_front(prompt);
         self.bump();
     }
 
-    fn pop_front(&mut self) -> Option<String> {
+    fn pop_front(&mut self) -> Option<Prompt> {
         let item = self.items.pop_front()?;
         self.bump();
         Some(item)
     }
 
-    fn pop_back(&mut self) -> Option<String> {
+    fn pop_back(&mut self) -> Option<Prompt> {
         let item = self.items.pop_back()?;
-        self.bump();
-        Some(item)
-    }
-
-    #[cfg(test)]
-    fn remove(&mut self, index: usize) -> Option<String> {
-        let item = self.items.remove(index)?;
         self.bump();
         Some(item)
     }
@@ -1100,6 +1102,11 @@ impl Pending {
     pub fn turn(&self) -> TurnId {
         self.turn
     }
+
+    #[cfg(test)]
+    pub fn asked(&self) -> &Asked {
+        &self.asked
+    }
 }
 
 pub fn start(pending: Pending, luned: &Path, events: &Events) -> Result<Asking, jobs::Busy> {
@@ -1433,15 +1440,7 @@ impl Ask {
         self.queue.len()
     }
 
-    #[cfg(test)]
-    pub fn remove_queued(&mut self, index: usize) -> Option<String> {
-        let removed = self.queue.remove(index)?;
-        self.reset_scroll();
-        self.clear_selection();
-        Some(removed)
-    }
-
-    pub fn clear_queue(&mut self) -> bool {
+    fn clear_queue(&mut self) -> bool {
         if !self.queue.clear() {
             return false;
         }
@@ -1450,35 +1449,35 @@ impl Ask {
         true
     }
 
-    fn edit_newest_queued(&mut self) -> bool {
+    fn edit_newest_queued(&mut self, marked: &Marked) -> bool {
         let Some(newest) = self.queue.pop_back() else {
             return false;
         };
         let current = self.typed.take();
         let trimmed = current.trim();
         if !trimmed.is_empty() {
-            let queued = self.queue.enqueue(trimmed);
+            let queued = self.queue.enqueue(trimmed, marked);
             assert!(queued, "swapping draft into queue fits after pop");
         }
-        self.typed.restore(newest);
+        self.typed.restore(newest.words);
         self.reset_scroll();
         self.clear_selection();
         true
     }
 
-    fn enqueue_draft(&mut self) -> bool {
+    fn enqueue_draft(&mut self, marked: &Marked) -> bool {
         if self.typed.as_str().trim().is_empty() || self.queue.is_full() {
             return false;
         }
         let words = self.typed.take();
-        let queued = self.queue.enqueue(&words);
+        let queued = self.queue.enqueue(&words, marked);
         assert!(queued, "non-empty draft enqueues when queue has room");
         self.reset_scroll();
         self.clear_selection();
         true
     }
 
-    fn edit_key(&mut self, key: &PressedKey) -> Edited {
+    fn edit_key(&mut self, key: &PressedKey, marked: &Marked) -> Edited {
         if key.is_press() && key.chord() == COPY_KEY {
             return self.latest_reply().map_or(Edited::Ignored, Edited::Copy);
         }
@@ -1488,7 +1487,7 @@ impl Ask {
         let alt = key.modifiers() == KeyModifiers::ALT;
         if key.is_press() && alt {
             match key.code() {
-                KeyCode::Up if self.edit_newest_queued() => return Edited::Changed,
+                KeyCode::Up if self.edit_newest_queued(marked) => return Edited::Changed,
                 KeyCode::Backspace | KeyCode::Delete if self.queue.pop_back().is_some() => {
                     self.reset_scroll();
                     self.clear_selection();
@@ -1508,7 +1507,7 @@ impl Ask {
                 if shift_or_bare && key.is_press() && !self.typed.as_str().trim().is_empty() =>
             {
                 if self.turning() {
-                    if self.enqueue_draft() {
+                    if self.enqueue_draft(marked) {
                         Edited::Changed
                     } else {
                         Edited::Ignored
@@ -1643,7 +1642,7 @@ impl Ask {
             self.clear_selection();
             return Keyed::SwitchAgent;
         }
-        match self.edit_key(key) {
+        match self.edit_key(key, &Marked::default()) {
             Edited::Send => Keyed::Send,
             Edited::SendNow => Keyed::SendNow,
             Edited::Copy(excerpt) => Keyed::Copy(excerpt),
@@ -1651,7 +1650,7 @@ impl Ask {
         }
     }
 
-    pub fn key_docked(&mut self, key: &PressedKey) -> DockedKeyed {
+    pub fn key_docked(&mut self, key: &PressedKey, marked: &Marked) -> DockedKeyed {
         if key.is_press()
             && key.code() == KeyCode::Char('c')
             && key.modifiers() == KeyModifiers::CONTROL
@@ -1681,7 +1680,7 @@ impl Ask {
             }
             _ => {}
         }
-        match self.edit_key(key) {
+        match self.edit_key(key, marked) {
             Edited::Ignored => DockedKeyed::Ignored,
             Edited::Changed => DockedKeyed::Changed,
             Edited::Send => DockedKeyed::Send,
@@ -1712,38 +1711,60 @@ impl Ask {
     ) -> Option<Pending> {
         self.discard.disarm();
         if self.turning() {
-            let _ = self.enqueue_draft();
+            let _ = self.enqueue_draft(&marked);
             return None;
         }
         let words = self.typed.take().trim().to_owned();
         if words.is_empty() {
             return None;
         }
-        self.start_turn(words, turns, marked, picked, false)
+        match self.start_turn(Prompt { words, marked }, turns, picked) {
+            Ok(pending) => pending,
+            Err(unsent) => {
+                self.typed.restore(unsent.words);
+                None
+            }
+        }
     }
 
     pub fn prepare_queued_turn(
         &mut self,
         turns: &mut Option<TurnId>,
-        marked: Marked,
         picked: Harness,
     ) -> Option<Pending> {
         if self.turning() {
             return None;
         }
-        let words = self.queue.pop_front()?;
+        let prompt = self.queue.pop_front()?;
         self.discard.disarm();
-        self.start_turn(words, turns, marked, picked, true)
+        match self.start_turn(prompt, turns, picked) {
+            Ok(pending) => pending,
+            Err(unsent) => {
+                self.queue.push_front(unsent);
+                None
+            }
+        }
+    }
+
+    pub fn send_now(
+        &mut self,
+        asks: &mut Option<AskId>,
+        turns: &mut Option<TurnId>,
+        picked: Harness,
+    ) -> (Option<TurnId>, Option<Pending>) {
+        let cancel = self.stop_turn(asks);
+        assert!(!self.turning(), "sending now leaves no earlier turn");
+        (cancel, self.prepare_queued_turn(turns, picked))
     }
 
     fn start_turn(
         &mut self,
-        words: String,
+        prompt: Prompt,
         turns: &mut Option<TurnId>,
-        marked: Marked,
         picked: Harness,
-        from_queue: bool,
-    ) -> Option<Pending> {
+    ) -> Result<Option<Pending>, Prompt> {
+        assert!(!self.turning(), "one turn runs at a time");
+        assert!(!prompt.words.is_empty(), "a turn asks something");
         self.reset_scroll();
         self.clear_selection();
         let (on, cwd) = match &self.works {
@@ -1764,49 +1785,44 @@ impl Ask {
                     None => match CommandHarness::from_picked(picked) {
                         Ok(harness) => harness,
                         Err(why) => {
-                            if from_queue {
-                                self.queue.push_front(words);
-                            } else {
-                                self.typed.restore(words);
-                            }
                             let wrong = format!("ask: {why}");
                             self.talk.push(Said::Wrong(wrong.clone()));
                             self.set_unread(wrong);
-                            return None;
+                            return Err(prompt);
                         }
                     },
                 };
                 let turn = Turn::after(*turned);
                 let asked = Asked::general(
                     cwd,
-                    &words,
+                    &prompt.words,
                     pinned.as_ref().map(|pinned| pinned.session.clone()),
                     highlighted.clone(),
                     turn,
                     harness,
-                    marked,
+                    prompt.marked,
                 );
                 (asked, harness.harness(), Some(turn.key()))
             }
             AskMode::Review(ReviewSession::Unstarted { context }) => (
-                Asked::review_start(cwd, context, &words, picked),
+                Asked::review_start(cwd, context, &prompt.words, picked),
                 picked,
                 None,
             ),
             AskMode::Review(ReviewSession::Started { session, harness }) => (
-                Asked::review_follow_up(cwd, session.clone(), &words, *harness),
+                Asked::review_follow_up(cwd, session.clone(), &prompt.words, *harness),
                 *harness,
                 None,
             ),
         };
-        self.talk.push(Said::You(words));
+        self.talk.push(Said::You(prompt.words));
         let asked = match asked {
             Ok(asked) => asked,
             Err(why) => {
                 let wrong = format!("ask: {why}");
                 self.talk.push(Said::Wrong(wrong.clone()));
                 self.set_unread(wrong);
-                return None;
+                return Ok(None);
             }
         };
         let turn = TurnId::next(*turns);
@@ -1819,12 +1835,27 @@ impl Ask {
             said: None,
         });
         assert!(self.turning(), "preparing a turn marks the ask as turning");
-        Some(Pending {
+        Ok(Some(Pending {
             number: self.number,
             turn,
             on,
             asked,
-        })
+        }))
+    }
+
+    pub fn heard_then_next(
+        &mut self,
+        turn: TurnId,
+        heard: Heard,
+        turns: &mut Option<TurnId>,
+        picked: Harness,
+    ) -> (Option<String>, Option<Pending>) {
+        let drains = self.turning_turn() == Some(turn) && matches!(heard, Heard::Ended(Ok(())));
+        let read = self.heard(turn, heard);
+        let next = drains
+            .then(|| self.prepare_queued_turn(turns, picked))
+            .flatten();
+        (read, next)
     }
 
     pub fn heard(&mut self, turn: TurnId, heard: Heard) -> Option<String> {
@@ -1935,7 +1966,16 @@ impl Ask {
         id
     }
 
-    pub fn stop(&mut self, number: AskId) {
+    pub fn stop_turn(&mut self, asks: &mut Option<AskId>) -> Option<TurnId> {
+        let stopped = self.turning_turn()?;
+        let next = AskId::next(*asks);
+        *asks = Some(next);
+        self.stop(next);
+        assert!(!self.turning(), "stopping clears the active turn");
+        Some(stopped)
+    }
+
+    fn stop(&mut self, number: AskId) {
         assert!(
             number > self.number,
             "a stopped talk is numbered past its turn's"
@@ -2447,6 +2487,8 @@ fn queue_rows(queue: &Queue, paused: bool, inner: usize, dim: Style) -> Vec<Body
     let mut rows = Vec::with_capacity(queue.len() + 1);
     let header = if paused {
         format!("Queued ({}, paused)", queue.len())
+    } else if queue.is_full() {
+        format!("Queued ({}, full)", queue.len())
     } else {
         format!("Queued ({})", queue.len())
     };
@@ -2462,7 +2504,7 @@ fn queue_rows(queue: &Queue, paused: bool, inner: usize, dim: Style) -> Vec<Body
         spinner: false,
     });
     for (index, item) in queue.iter().enumerate() {
-        let entry = format!("{}. {}", index + 1, plain(item));
+        let entry = format!("{}. {}", index + 1, plain(&item.words));
         let line = if inner <= 1 {
             " ".to_owned()
         } else {
@@ -2814,6 +2856,10 @@ mod tests {
         .expect("test key is not a release")
     }
 
+    fn docked(ask: &mut Ask, key: &PressedKey) -> DockedKeyed {
+        ask.key_docked(key, &Marked::default())
+    }
+
     fn typed(ask: &mut Ask, text: &str) {
         for c in text.chars() {
             assert_eq!(ask.key(&key(KeyCode::Char(c))), Keyed::Nothing);
@@ -3064,10 +3110,10 @@ mod tests {
         assert_eq!(ask.key(&shift_esc), Keyed::Nothing);
         assert_eq!(ask.key(&repeat_esc), Keyed::Nothing);
         assert_eq!(ask.key(&repeat_interrupt), Keyed::Nothing);
-        assert_eq!(ask.key_docked(&key(KeyCode::Esc)), DockedKeyed::Ignored);
-        assert_eq!(ask.key_docked(&shift_esc), DockedKeyed::Ignored);
-        assert_eq!(ask.key_docked(&repeat_interrupt), DockedKeyed::Ignored);
-        assert_eq!(ask.key_docked(&interrupt), DockedKeyed::Interrupt);
+        assert_eq!(docked(&mut ask, &key(KeyCode::Esc)), DockedKeyed::Ignored);
+        assert_eq!(docked(&mut ask, &shift_esc), DockedKeyed::Ignored);
+        assert_eq!(docked(&mut ask, &repeat_interrupt), DockedKeyed::Ignored);
+        assert_eq!(docked(&mut ask, &interrupt), DockedKeyed::Interrupt);
     }
 
     #[test]
@@ -4038,7 +4084,7 @@ mod tests {
         assert!(!ask.has_reply());
         assert_eq!(ask.latest_reply(), None);
         assert_eq!(ask.key(&alt_y), Keyed::Nothing);
-        assert_eq!(ask.key_docked(&alt_y), DockedKeyed::Ignored);
+        assert_eq!(docked(&mut ask, &alt_y), DockedKeyed::Ignored);
 
         ask.talk.push(Said::You("check status".to_owned()));
         assert!(!ask.has_reply());
@@ -4055,11 +4101,11 @@ mod tests {
             Keyed::Copy(Excerpt::of("network timeout".to_owned()).unwrap())
         );
         assert_eq!(
-            ask.key_docked(&alt_y),
+            docked(&mut ask, &alt_y),
             DockedKeyed::Copy(Excerpt::of("network timeout".to_owned()).unwrap())
         );
         assert_eq!(ask.key(&alt_y_repeat), Keyed::Nothing);
-        assert_eq!(ask.key_docked(&alt_y_repeat), DockedKeyed::Ignored);
+        assert_eq!(docked(&mut ask, &alt_y_repeat), DockedKeyed::Ignored);
 
         ask.talk.push(Said::Agent("first answer".to_owned()));
         ask.talk.push(Said::Wrong("later warning".to_owned()));
@@ -4485,7 +4531,7 @@ mod tests {
             ask.draw_docked(&mut docked_buf, area, 8, "home", &[], true, t0);
         let docked_before = docked_before.expect("docked prompt reports cursor");
         let docked_rebuilds = ask.layout_stats().body_rebuilds;
-        assert_eq!(ask.key_docked(&key(KeyCode::Home)), DockedKeyed::Changed);
+        assert_eq!(docked(&mut ask, &key(KeyCode::Home)), DockedKeyed::Changed);
         let mut docked_after_buf = Buffer::empty(area);
         let (_, _, docked_after) =
             ask.draw_docked(&mut docked_after_buf, area, 8, "home", &[], true, t0);
@@ -4963,8 +5009,8 @@ mod tests {
                 .any(|row| row.contains("<Pg↑↓>") && row.contains("Scroll")),
             "docked footer shows scroll hint when overflowing: {initial:#?}"
         );
-        assert_eq!(ask.key_docked(&key(KeyCode::Up)), DockedKeyed::Ignored);
-        assert_eq!(ask.key_docked(&key(KeyCode::Down)), DockedKeyed::Ignored);
+        assert_eq!(docked(&mut ask, &key(KeyCode::Up)), DockedKeyed::Ignored);
+        assert_eq!(docked(&mut ask, &key(KeyCode::Down)), DockedKeyed::Ignored);
         assert_eq!(ask.scroll, 0);
 
         let shift_up = key_event(
@@ -4977,14 +5023,17 @@ mod tests {
             KeyModifiers::SHIFT,
             crossterm::event::KeyEventKind::Press,
         );
-        assert_eq!(ask.key_docked(&shift_up), DockedKeyed::Changed);
+        assert_eq!(docked(&mut ask, &shift_up), DockedKeyed::Changed);
         assert_eq!(ask.scroll, 1);
-        assert_eq!(ask.key_docked(&key(KeyCode::PageUp)), DockedKeyed::Changed);
+        assert_eq!(
+            docked(&mut ask, &key(KeyCode::PageUp)),
+            DockedKeyed::Changed
+        );
         assert!(ask.scroll > 1);
-        assert_eq!(ask.key_docked(&shift_down), DockedKeyed::Changed);
+        assert_eq!(docked(&mut ask, &shift_down), DockedKeyed::Changed);
         let after_shift_down = ask.scroll;
         assert_eq!(
-            ask.key_docked(&key(KeyCode::PageDown)),
+            docked(&mut ask, &key(KeyCode::PageDown)),
             DockedKeyed::Changed
         );
         assert!(ask.scroll < after_shift_down);
@@ -5319,6 +5368,11 @@ mod tests {
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
         assert_eq!(ask.queued_len(), QUEUE_MAX);
         assert_eq!(ask.typed.as_str(), "overflow draft");
+        let lines = shown(&mut ask, 56, 30);
+        assert!(
+            lines.iter().any(|row| row.contains("Queued (16, full)")),
+            "a full queue says why Enter keeps the draft: {lines:#?}"
+        );
     }
 
     #[test]
@@ -5358,9 +5412,10 @@ mod tests {
 
         let alt_enter = key_event(KeyCode::Enter, KeyModifiers::ALT, KeyEventKind::Press);
         assert_eq!(ask.key(&alt_enter), Keyed::SendNow);
-        assert_eq!(ask.key_docked(&alt_enter), DockedKeyed::SendNow);
+        assert_eq!(docked(&mut ask, &alt_enter), DockedKeyed::SendNow);
 
-        assert_eq!(ask.remove_queued(0).as_deref(), Some("third check edited"));
+        let alt_bs = key_event(KeyCode::Backspace, KeyModifiers::ALT, KeyEventKind::Press);
+        assert_eq!(ask.key(&alt_bs), Keyed::Nothing);
         assert_eq!(ask.queued_len(), 0);
 
         let _ = ask.typed.take();
@@ -5368,7 +5423,6 @@ mod tests {
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
         typed(&mut ask, "beta");
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
-        let alt_bs = key_event(KeyCode::Backspace, KeyModifiers::ALT, KeyEventKind::Press);
         assert_eq!(ask.key(&alt_bs), Keyed::Nothing);
         assert_eq!(ask.queued_len(), 1);
 
@@ -5407,7 +5461,7 @@ mod tests {
         assert_eq!(ask.queued_len(), 1);
 
         let mut turns = None;
-        let unsupported = ask.prepare_queued_turn(&mut turns, Marked::default(), Harness::Codex);
+        let unsupported = ask.prepare_queued_turn(&mut turns, Harness::Codex);
         assert!(unsupported.is_none());
         assert_eq!(
             ask.queued_len(),
@@ -5416,7 +5470,7 @@ mod tests {
         );
 
         let pending = ask
-            .prepare_queued_turn(&mut turns, Marked::default(), Harness::ClaudeCode)
+            .prepare_queued_turn(&mut turns, Harness::ClaudeCode)
             .expect("supported harness drains queued prompt");
         assert_eq!(pending.number(), AskId::of(2));
         assert_eq!(ask.queued_len(), 0);

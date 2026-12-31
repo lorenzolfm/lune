@@ -261,32 +261,6 @@ struct TalkHostMenu: View {
     }
 }
 
-enum ComposerAccess: Equatable {
-    case locked
-    case draftOnly
-    case queueOnly
-    case full
-
-    init(busy: Bool, reach: MachineReach?, allowsQueue: Bool = false) {
-        if busy {
-            if allowsQueue {
-                self = reach?.isReached == true ? .queueOnly : .draftOnly
-            } else {
-                self = .locked
-            }
-        } else if let reach, reach.isReached {
-            self = .full
-        } else {
-            self = .draftOnly
-        }
-    }
-
-    var canSend: Bool { self == .full }
-    var canQueue: Bool { self == .queueOnly }
-    var canSubmit: Bool { canSend || canQueue }
-    var canDictate: Bool { self != .locked }
-}
-
 struct AskComposer: View {
     static let promptGround: TextFieldPromptGround = .lifted
 

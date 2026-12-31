@@ -762,7 +762,7 @@ pub enum Keyed {
     Changed,
     Send(Box<ask::Pending>),
     SendNow {
-        cancel: Option<ask::TurnId>,
+        cancel: ask::TurnId,
         send: Box<ask::Pending>,
     },
     Copy(Excerpt),
@@ -797,10 +797,6 @@ impl Home {
             on: self.on.clone(),
             project: self.project,
         }
-    }
-
-    pub fn has_ask_numbered(&self, number: ask::AskId) -> bool {
-        matches!(&self.named, Named::As { ask, .. } if ask.number() == number)
     }
 
     pub fn ask_numbered(&mut self, number: ask::AskId) -> Option<&mut Ask> {
@@ -890,32 +886,10 @@ impl Home {
     }
 
     pub fn stop_turn(&mut self, asks: &mut Option<ask::AskId>) -> Option<ask::TurnId> {
-        let Named::As { ask, .. } = &mut self.named else {
-            return None;
-        };
-        let stopped_turn = ask.turning_turn()?;
-        let stopped = ask.number();
-        let next = ask::AskId::next(*asks);
-        *asks = Some(next);
-        ask.stop(next);
-        assert!(ask.number() > stopped, "stopping advances the ask number");
-        assert!(!ask.turning(), "stopping clears the active turn");
-        Some(stopped_turn)
-    }
-
-    pub fn drain_ask_queue(
-        &mut self,
-        number: ask::AskId,
-        turns: &mut Option<ask::TurnId>,
-        picked: Harness,
-    ) -> Option<ask::Pending> {
-        let Named::As { ask, .. } = &mut self.named else {
-            return None;
-        };
-        if ask.number() != number {
-            return None;
+        match &mut self.named {
+            Named::As { ask, .. } => ask.stop_turn(asks),
+            Named::Not { .. } => None,
         }
-        ask.prepare_queued_turn(turns, self.list.marked().clone(), picked)
     }
 
     fn prompt(
@@ -928,28 +902,24 @@ impl Home {
         let Named::As { ask, .. } = &mut self.named else {
             return Keyed::Ignored;
         };
-        match ask.key_docked(key) {
+        match ask.key_docked(key, self.list.marked()) {
             ask::DockedKeyed::Ignored => Keyed::Ignored,
             ask::DockedKeyed::Changed => Keyed::Changed,
             ask::DockedKeyed::Send => ask
                 .prepare_turn(turns, self.list.marked().clone(), picked)
                 .map_or(Keyed::Changed, |pending| Keyed::Send(Box::new(pending))),
-            ask::DockedKeyed::SendNow => {
-                let cancel = self.stop_turn(asks);
-                let Named::As { ask, .. } = &mut self.named else {
-                    unreachable!("named home remains named after stopping turn");
-                };
-                match ask.prepare_queued_turn(turns, self.list.marked().clone(), picked) {
-                    Some(pending) => Keyed::SendNow {
-                        cancel,
-                        send: Box::new(pending),
-                    },
-                    None => cancel.map_or(Keyed::Changed, Keyed::Cancel),
-                }
-            }
+            ask::DockedKeyed::SendNow => match ask.send_now(asks, turns, picked) {
+                (Some(cancel), Some(pending)) => Keyed::SendNow {
+                    cancel,
+                    send: Box::new(pending),
+                },
+                (None, Some(pending)) => Keyed::Send(Box::new(pending)),
+                (Some(cancel), None) => Keyed::Cancel(cancel),
+                (None, None) => Keyed::Changed,
+            },
             ask::DockedKeyed::Copy(excerpt) => Keyed::Copy(excerpt),
             ask::DockedKeyed::Interrupt => {
-                self.stop_turn(asks).map_or(Keyed::Ignored, Keyed::Cancel)
+                ask.stop_turn(asks).map_or(Keyed::Ignored, Keyed::Cancel)
             }
         }
     }
@@ -1353,7 +1323,7 @@ fn row(
 mod tests {
 
     use lune_protocol::github::Mergeability;
-    use luned::asks::Marked;
+    use luned::asks::{AskWire, Marked};
     use luned::work::{Issue, IssueNumber, Issues, Item, More, Pull, PullNumber, Work};
 
     use super::*;
@@ -1849,6 +1819,53 @@ mod tests {
             Keyed::Cancel(canceled) if canceled == second
         ));
         assert!(!home.turning());
+    }
+
+    #[test]
+    fn a_queued_prompt_is_sent_with_what_was_marked_when_it_was_queued() {
+        fn told(pending: &ask::Pending) -> (String, Vec<u32>, Vec<u32>) {
+            let AskWire::General(request) = pending.asked().to_wire(None) else {
+                panic!("a home asks in general: {pending:?}");
+            };
+            (request.words, request.marked_issues, request.marked_pulls)
+        }
+
+        let (mut home, now) = (home(), Instant::now());
+        home.listed(Ok(listed()), now);
+        let first = home
+            .ask_numbered(ask::AskId::of(1))
+            .expect("named home holds ask")
+            .in_a_turn(Harness::ClaudeCode, None);
+
+        press(&mut home, KeyCode::Tab);
+        home.paste("close these");
+        press(&mut home, KeyCode::Enter);
+        press(&mut home, KeyCode::Up);
+        press(&mut home, KeyCode::Tab);
+        press(&mut home, KeyCode::Tab);
+        home.paste("label these");
+        press(&mut home, KeyCode::Enter);
+        press(&mut home, KeyCode::Tab);
+
+        let mut turns = Some(first);
+        let mut turn = first;
+        for expected in [
+            ("close these".to_owned(), vec![], vec![524]),
+            ("label these".to_owned(), vec![507], vec![]),
+        ] {
+            let (_, next) = home
+                .ask_numbered(ask::AskId::of(1))
+                .expect("a clean end keeps the ask number")
+                .heard_then_next(
+                    turn,
+                    ask::Heard::Ended(Ok(())),
+                    &mut turns,
+                    Harness::ClaudeCode,
+                );
+            let next = next.expect("a clean end sends the next queued prompt");
+            assert_eq!(told(&next), expected);
+            turn = next.turn();
+        }
     }
 
     #[test]
