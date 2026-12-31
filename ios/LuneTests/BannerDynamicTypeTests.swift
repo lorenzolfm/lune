@@ -7,50 +7,79 @@ import UIKit
 
 @MainActor
 struct BannerDynamicTypeTests {
+    private static let narrow = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+    private static let accessibilitySizes: [DynamicTypeSize] = [.accessibility1, .accessibility5]
+
     @Test func errorBannerKeepsCloseButtonInlineAndFitsAtAccessibilityDynamicType() {
-        let text = "Could not connect to the terminal because the daemon rejected the request"
-        let notice = ErrorNotice(text).font(.caption).fixedSize(horizontal: false, vertical: true)
-        assertInlineBannerLayout(banner: ErrorBanner(text, dismiss: {}), content: notice)
+        assertInlineBannerLayout(
+            banner: { ErrorBanner($0, dismiss: {}) },
+            content: {
+                ErrorNotice($0).font(.caption).fixedSize(horizontal: false, vertical: true)
+            },
+            wrappingText:
+                "Could not connect to the terminal because the daemon rejected the request",
+            shortText: "Lost"
+        )
     }
 
     @Test func launchWarningRowKeepsCloseButtonInlineAndFitsAtAccessibilityDynamicType() {
-        let warning = LaunchWarning(
-            machine: "mac", pid: 42, number: 1,
-            text: "MCP server startup failed because the configured binary could not be executed")
-        let content = VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
-            MachineChip(name: warning.machine).font(Palette.Typography.metadata)
-            Label(warning.text, systemImage: "exclamationmark.triangle")
-                .font(Palette.Typography.rowSubtitle)
-                .fixedSize(horizontal: false, vertical: true)
-        }
         assertInlineBannerLayout(
-            banner: LaunchWarningRow(warning: warning, onDismiss: {}), content: content)
+            banner: { LaunchWarningRow(warning: Self.warning(text: $0), onDismiss: {}) },
+            content: { text in
+                VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                    MachineChip(name: Self.warning(text: text).machine)
+                        .font(Palette.Typography.metadata)
+                    Label(text, systemImage: "exclamationmark.triangle")
+                        .font(Palette.Typography.rowSubtitle)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            },
+            wrappingText:
+                "MCP server startup failed because the configured binary could not be executed",
+            shortText: "Off"
+        )
+    }
+
+    private static func warning(text: String) -> LaunchWarning {
+        LaunchWarning(machine: "mac", pid: 42, number: 1, text: text)
     }
 
     private func assertInlineBannerLayout<Banner: View, Content: View>(
-        banner: Banner, content: Content
+        banner: (String) -> Banner,
+        content: (String) -> Content,
+        wrappingText: String,
+        shortText: String
     ) {
-        let narrow = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
-        let standard = fittedSize(of: banner, at: .large, in: narrow)
-        let contentStandard = fittedSize(of: content, at: .large, in: narrow)
-        #expect(standard.width <= narrow.width)
+        precondition(wrappingText.count > shortText.count, "wrapping text must be the longer one")
+        let standard = fittedSize(of: banner(wrappingText), at: .large)
+        #expect(standard.width <= Self.narrow.width)
         #expect(standard.height >= Palette.Spacing.touchTarget)
-        #expect(standard.height < contentStandard.height + Palette.Spacing.touchTarget)
-        for size in [DynamicTypeSize.accessibility1, .accessibility5] {
-            let accessible = fittedSize(of: banner, at: size, in: narrow)
-            #expect(accessible.width <= narrow.width)
-            #expect(accessible.height > standard.height)
+        assertCloseButtonInline(
+            bannerHeight: standard.height,
+            contentHeight: fittedSize(of: content(wrappingText), at: .large).height)
+        for size in Self.accessibilitySizes {
+            let wrapped = fittedSize(of: banner(wrappingText), at: size)
+            #expect(wrapped.width <= Self.narrow.width)
+            #expect(wrapped.height > standard.height)
+            let short = fittedSize(of: banner(shortText), at: size)
+            #expect(short.width <= Self.narrow.width)
+            assertCloseButtonInline(
+                bannerHeight: short.height,
+                contentHeight: fittedSize(of: content(shortText), at: size).height)
         }
+    }
+
+    private func assertCloseButtonInline(bannerHeight: CGFloat, contentHeight: CGFloat) {
+        precondition(contentHeight > 0, "content height must be positive")
+        #expect(bannerHeight >= contentHeight)
+        #expect(bannerHeight < contentHeight + Palette.Spacing.touchTarget)
     }
 
     private func fittedSize<Content: View>(
         of content: Content,
-        at typeSize: DynamicTypeSize,
-        in bounds: CGSize
+        at typeSize: DynamicTypeSize
     ) -> CGSize {
-        precondition(bounds.width > 0, "bounds width must be positive")
-        precondition(bounds.height > 0, "bounds height must be positive")
-        return UIHostingController(rootView: content.dynamicTypeSize(typeSize))
-            .sizeThatFits(in: bounds)
+        UIHostingController(rootView: content.dynamicTypeSize(typeSize))
+            .sizeThatFits(in: Self.narrow)
     }
 }
