@@ -188,7 +188,10 @@ impl MuxHarness {
     fn matches_argv(&self, argv: &[String]) -> bool {
         match self {
             MuxHarness::Builtin(reads) => argv_matches_harness(argv, reads.harness()),
-            MuxHarness::Custom { program, .. } => argv_matches_program(argv, program),
+            MuxHarness::Custom { program, .. } => {
+                assert_ne!(program, "");
+                argv_matches_program(argv, program)
+            }
         }
     }
 }
@@ -1888,8 +1891,8 @@ impl Known {
     }
 
     fn reconcile_osc_statuses(&mut self) {
-        let mut by_terminal: HashMap<(TerminalKey, Harness), Vec<&SeenAgent>> = HashMap::new();
-        let mut custom_by_terminal: HashMap<(TerminalKey, &str), Vec<&CustomSeenAgent>> =
+        let mut by_terminal: HashMap<(TerminalKey, Harness), NonEmpty<&SeenAgent>> = HashMap::new();
+        let mut custom_by_terminal: HashMap<(TerminalKey, &str), NonEmpty<&CustomSeenAgent>> =
             HashMap::new();
         let mut known_pids: HashSet<AgentPid> = HashSet::new();
         for reported in standing(
@@ -1904,8 +1907,8 @@ impl Known {
             if let Some(terminal) = seen.terminal {
                 by_terminal
                     .entry((terminal, seen.harness))
-                    .or_default()
-                    .push(seen);
+                    .and_modify(|candidates| candidates.push(seen))
+                    .or_insert_with(|| NonEmpty::single(seen));
             }
         }
         let mut custom_pids: HashSet<AgentPid> = HashSet::new();
@@ -1914,8 +1917,8 @@ impl Known {
             if let Some(terminal) = custom.terminal {
                 custom_by_terminal
                     .entry((terminal, custom.custom_id.as_str()))
-                    .or_default()
-                    .push(custom);
+                    .and_modify(|candidates| candidates.push(custom))
+                    .or_insert_with(|| NonEmpty::single(custom));
             }
         }
         let mut osc_reports = Vec::new();
@@ -1924,12 +1927,13 @@ impl Known {
         let mut active_processes = HashSet::new();
         for (&key, terminal) in &self.mux_terminals {
             assert!(terminal.subagents.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
+            let front_pid = terminal.front.as_ref().map(|front| front.pid);
             match &terminal.harness {
                 MuxHarness::Builtin(reads) => {
                     if let Some(candidates) = by_terminal.get(&(key, reads.harness())) {
                         let matched = match_osc_candidate(
                             candidates,
-                            terminal,
+                            front_pid,
                             |seen| seen.id.pid(),
                             |seen| (!seen.at_a_prompt(), seen.started_at, seen.id.pid()),
                         );
@@ -1943,44 +1947,12 @@ impl Known {
                         }
                         continue;
                     }
-                    let Some((id, started_at, cwd)) = resolve_fresh_osc_process(
-                        &mut self.osc_processes,
-                        &mut self.osc_troubles,
-                        &mut known_pids,
-                        &mut active_processes,
-                        key,
-                        terminal,
-                    ) else {
-                        continue;
-                    };
-                    let entrypoint = reads
-                        .harness()
-                        .to_api()
-                        .prompt_word()
-                        .and_then(|word| Said::new(word.to_owned()));
-                    let thread = match reads.harness() {
-                        Harness::Codex => self.codex.get(&id),
-                        Harness::ClaudeCode | Harness::Pi | Harness::Antigravity => None,
-                    };
-                    osc_agents.push(SeenAgent {
-                        id: id.clone(),
-                        harness: reads.harness(),
-                        session_id: thread.map(|thread| thread.session.clone()),
-                        cwd,
-                        started_at,
-                        name: thread.and_then(|thread| thread.name.clone()),
-                        entrypoint,
-                        terminal: Some(key),
-                        telemetry: thread.and_then(|thread| thread.telemetry.clone()),
-                        transcript: None,
-                    });
-                    osc_reports.push(osc_report(*reads, id, terminal));
                 }
                 MuxHarness::Custom { id: custom_id, .. } => {
                     if let Some(candidates) = custom_by_terminal.get(&(key, custom_id.as_str())) {
                         let matched = match_osc_candidate(
                             candidates,
-                            terminal,
+                            front_pid,
                             CustomSeenAgent::pid,
                             |seen| (seen.started_at, seen.pid()),
                         );
@@ -1997,7 +1969,7 @@ impl Known {
                             _ => true,
                         };
                         if in_foreground && dated && !known_pids.contains(&matched.pid()) {
-                            known_pids.insert(matched.pid());
+                            assert!(known_pids.insert(matched.pid()));
                             custom_osc_agents.push(CustomOscAgent {
                                 id: matched.id.clone(),
                                 custom_id: custom_id.clone(),
@@ -2011,21 +1983,51 @@ impl Known {
                         }
                         continue;
                     }
-                    let Some((id, started_at, cwd)) = resolve_fresh_osc_process(
-                        &mut self.osc_processes,
-                        &mut self.osc_troubles,
-                        &mut known_pids,
-                        &mut active_processes,
-                        key,
-                        terminal,
-                    ) else {
-                        continue;
+                }
+            }
+            let Some(resolved) = resolve_fresh_osc_process(
+                &mut self.osc_processes,
+                &mut self.osc_troubles,
+                &known_pids,
+                key,
+                terminal,
+            ) else {
+                continue;
+            };
+            let pid = resolved.id.pid();
+            assert!(known_pids.insert(pid));
+            assert!(active_processes.insert((key, pid)));
+            match &terminal.harness {
+                MuxHarness::Builtin(reads) => {
+                    let entrypoint = reads
+                        .harness()
+                        .to_api()
+                        .prompt_word()
+                        .and_then(|word| Said::new(word.to_owned()));
+                    let thread = match reads.harness() {
+                        Harness::Codex => self.codex.get(&resolved.id),
+                        Harness::ClaudeCode | Harness::Pi | Harness::Antigravity => None,
                     };
+                    osc_agents.push(SeenAgent {
+                        id: resolved.id.clone(),
+                        harness: reads.harness(),
+                        session_id: thread.map(|thread| thread.session.clone()),
+                        cwd: resolved.cwd,
+                        started_at: resolved.started_at,
+                        name: thread.and_then(|thread| thread.name.clone()),
+                        entrypoint,
+                        terminal: Some(key),
+                        telemetry: thread.and_then(|thread| thread.telemetry.clone()),
+                        transcript: None,
+                    });
+                    osc_reports.push(osc_report(*reads, resolved.id, terminal));
+                }
+                MuxHarness::Custom { id: custom_id, .. } => {
                     custom_osc_agents.push(CustomOscAgent {
-                        id,
+                        id: resolved.id,
                         custom_id: custom_id.clone(),
-                        cwd,
-                        started_at,
+                        cwd: resolved.cwd,
+                        started_at: resolved.started_at,
                         terminal: key,
                         status: terminal.status.clone(),
                         at: terminal.at,
@@ -3289,28 +3291,61 @@ fn arg_matches_harness(arg: &str, harness: Harness) -> bool {
     })
 }
 
+struct NonEmpty<T> {
+    first: T,
+    rest: Vec<T>,
+}
+
+impl<T> NonEmpty<T> {
+    fn single(first: T) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, item: T) {
+        self.rest.push(item);
+    }
+}
+
+struct ResolvedOscProcess {
+    id: AgentId,
+    started_at: Option<SystemTime>,
+    cwd: Cwd,
+}
+
 fn match_osc_candidate<'a, T, K: Ord>(
-    candidates: &[&'a T],
-    terminal: &MuxTerminal,
+    candidates: &NonEmpty<&'a T>,
+    front_pid: Option<AgentPid>,
     pid_of: impl Fn(&T) -> AgentPid,
     fallback_key: impl Fn(&T) -> K,
 ) -> &'a T {
-    terminal
-        .front
-        .as_ref()
-        .and_then(|front| {
-            candidates
-                .iter()
-                .copied()
-                .find(|seen| pid_of(seen) == front.pid)
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .copied()
-                .min_by_key(|seen| fallback_key(seen))
-        })
-        .expect("terminal candidates entry is non-empty")
+    if let Some(front_pid) = front_pid {
+        if pid_of(candidates.first) == front_pid {
+            return candidates.first;
+        }
+        if let Some(&matched) = candidates
+            .rest
+            .iter()
+            .find(|&&seen| pid_of(seen) == front_pid)
+        {
+            return matched;
+        }
+    }
+    if candidates.rest.is_empty() {
+        return candidates.first;
+    }
+    let mut best = candidates.first;
+    let mut best_key = fallback_key(best);
+    for &candidate in &candidates.rest {
+        let key = fallback_key(candidate);
+        if key < best_key {
+            best = candidate;
+            best_key = key;
+        }
+    }
+    best
 }
 
 fn osc_candidate_in_foreground(
@@ -3319,6 +3354,7 @@ fn osc_candidate_in_foreground(
     known_pids: &HashSet<AgentPid>,
     custom_pids: &HashSet<AgentPid>,
 ) -> bool {
+    assert!(known_pids.contains(&pid) || custom_pids.contains(&pid));
     match &terminal.front {
         None => true,
         Some(front) if front.pid == pid => true,
@@ -3330,11 +3366,10 @@ fn osc_candidate_in_foreground(
 fn resolve_fresh_osc_process(
     cache: &mut HashMap<(TerminalKey, AgentPid), CachedProcess>,
     troubles: &mut Troubles,
-    known_pids: &mut HashSet<AgentPid>,
-    active_processes: &mut HashSet<(TerminalKey, AgentPid)>,
+    known_pids: &HashSet<AgentPid>,
     key: TerminalKey,
     terminal: &MuxTerminal,
-) -> Option<(AgentId, Option<SystemTime>, Cwd)> {
+) -> Option<ResolvedOscProcess> {
     if terminal.shell_idle {
         return None;
     }
@@ -3347,14 +3382,18 @@ fn resolve_fresh_osc_process(
         return None;
     }
     let (id, started_at, cwd) = resolve_osc_process(cache, troubles, key, terminal, pid)?;
+    assert_eq!(id.pid(), pid);
+    assert!(!known_pids.contains(&id.pid()));
     if let (Some(recorded_at), Some(started_at)) = (terminal.at, started_at)
         && !osc_dated_since(recorded_at, started_at)
     {
         return None;
     }
-    known_pids.insert(pid);
-    active_processes.insert((key, pid));
-    Some((id, started_at, cwd))
+    Some(ResolvedOscProcess {
+        id,
+        started_at,
+        cwd,
+    })
 }
 
 fn resolve_osc_process(
@@ -5519,8 +5558,26 @@ osc_7501_app = "opencode"
             "duplicate custom OSC terminals sharing a pid must deduplicate via known_pids"
         );
         assert_eq!(active[0].pid, pid.get());
+        assert_eq!(active[0].terminal, Some(key(12).into()));
         assert_eq!(active[0].custom_harness.as_deref(), Some("opencode"));
         assert_eq!(active[0].status_rung, Some(api::StatusRung::Osc7501.into()));
+
+        let mut cache = HashMap::new();
+        let mut troubles = Troubles::default();
+        let mut known_pids = HashSet::new();
+        let terminal = custom_terminal(now);
+        let resolved =
+            resolve_fresh_osc_process(&mut cache, &mut troubles, &known_pids, key(12), &terminal)
+                .expect("fresh custom OSC process resolves when pid is not yet known");
+        assert_eq!(resolved.id.pid(), pid);
+        assert!(cache.contains_key(&(key(12), pid)));
+        known_pids.insert(pid);
+        assert!(
+            resolve_fresh_osc_process(&mut cache, &mut troubles, &known_pids, key(13), &terminal)
+                .is_none(),
+            "known pid must be skipped before populating cache for a second terminal"
+        );
+        assert!(!cache.contains_key(&(key(13), pid)));
 
         let sighting = Sighting {
             session_id: Said::new("s-known".to_owned()),
@@ -5555,6 +5612,79 @@ osc_7501_app = "opencode"
             with_standing[0].harness,
             Some(api::Harness::ClaudeCode.into())
         );
+    }
+
+    #[test]
+    fn osc_candidate_helpers_match_foreground_tiebreak_and_classify_front() {
+        let first_pid = AgentPid::new(201).unwrap();
+        let second_pid = AgentPid::new(202).unwrap();
+        let third_pid = AgentPid::new(203).unwrap();
+        let root_pid = AgentPid::new(200).unwrap();
+        let child_pid = AgentPid::new(204).unwrap();
+        let other_agent_pid = AgentPid::new(205).unwrap();
+
+        let first = (first_pid, 2_u8);
+        let second = (second_pid, 1_u8);
+        let third = (third_pid, 1_u8);
+        let mut candidates = NonEmpty::single(&first);
+        candidates.push(&second);
+        candidates.push(&third);
+
+        let by_front =
+            match_osc_candidate(&candidates, Some(third_pid), |item| item.0, |item| item.1);
+        assert_eq!(by_front.0, third_pid);
+        let by_fallback = match_osc_candidate(&candidates, None, |item| item.0, |item| item.1);
+        assert_eq!(by_fallback.0, second_pid);
+
+        let terminal_with_front = |root: AgentPid, front: Option<AgentPid>| MuxTerminal {
+            cwd: Some(Cwd::Root),
+            root,
+            front: front.map(|pid| server::Foreground {
+                pid,
+                argv: vec!["opencode".to_owned()],
+            }),
+            shell_idle: false,
+            harness: MuxHarness::Custom {
+                id: "opencode".to_owned(),
+                program: "opencode".to_owned(),
+            },
+            status: ActiveStatus::Working,
+            at: None,
+            subagents: Vec::new(),
+        };
+        let known_pids = HashSet::from([first_pid]);
+        let custom_pids = HashSet::from([other_agent_pid]);
+
+        assert!(osc_candidate_in_foreground(
+            &terminal_with_front(root_pid, None),
+            first_pid,
+            &known_pids,
+            &custom_pids,
+        ));
+        assert!(osc_candidate_in_foreground(
+            &terminal_with_front(first_pid, Some(first_pid)),
+            first_pid,
+            &known_pids,
+            &custom_pids,
+        ));
+        assert!(!osc_candidate_in_foreground(
+            &terminal_with_front(root_pid, Some(root_pid)),
+            first_pid,
+            &known_pids,
+            &custom_pids,
+        ));
+        assert!(!osc_candidate_in_foreground(
+            &terminal_with_front(root_pid, Some(other_agent_pid)),
+            first_pid,
+            &known_pids,
+            &custom_pids,
+        ));
+        assert!(osc_candidate_in_foreground(
+            &terminal_with_front(root_pid, Some(child_pid)),
+            first_pid,
+            &known_pids,
+            &custom_pids,
+        ));
     }
 
     #[test]
