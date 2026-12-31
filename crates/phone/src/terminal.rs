@@ -2849,6 +2849,75 @@ mod tests {
     }
 
     #[test]
+    fn terminal_input_is_refused_rather_than_dropped_when_queue_fills_or_stream_closes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_painter, _tell_seen, mut heard, view) = test_view(&runtime);
+
+        for _ in 0..SAID_HELD {
+            view.typed("a", false).unwrap();
+        }
+
+        let full = Unanswered::Refused {
+            why: crate::unanswered::Explained::plain(format!(
+                "{SAID_HELD} words to luned wait already"
+            )),
+        };
+        assert_eq!(view.typed("b", false), Err(full.clone()));
+        assert_eq!(view.pasted("prompt"), Err(full.clone()));
+        assert_eq!(view.pressed(KeyName::Enter, false), Err(full.clone()));
+        assert_eq!(view.scroll(1), Err(full));
+
+        let recv_typed = |heard: &mut mpsc::Receiver<api::FramesRequest>| match heard.try_recv() {
+            Ok(api::FramesRequest {
+                event:
+                    Some(frames_request::Event::Said(mux::FromViewer {
+                        event: Some(mux::from_viewer::Event::Typed(typed)),
+                    })),
+            }) => typed,
+            other => panic!("expected queued typed input, got {other:?}"),
+        };
+        let expected_a = mux::typed::Event::Key(mux::Key {
+            press: mux::Press::Down.into(),
+            modifiers: Some(mux::Modifiers {
+                shift: false,
+                alt: false,
+                ctrl: false,
+                super_key: false,
+            }),
+            key: Some(mux::key::Key::Character('a'.into())),
+            text: "a".to_owned(),
+        });
+        for _ in 0..SAID_HELD {
+            let typed = recv_typed(&mut heard);
+            assert_eq!(typed.terminal, Some(key_of()));
+            assert_eq!(typed.event.as_ref(), Some(&expected_a));
+        }
+        assert_eq!(heard.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        view.scroll(1).unwrap();
+        let scrolled = recv_typed(&mut heard);
+        assert_eq!(scrolled.terminal, Some(key_of()));
+        assert_eq!(
+            scrolled.event,
+            Some(mux::typed::Event::Scroll(mux::Scroll { back: 1 }))
+        );
+        assert_eq!(heard.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        drop(heard);
+
+        let closed = Unanswered::Refused {
+            why: crate::unanswered::Explained::plain("the terminal is shown no more"),
+        };
+        assert_eq!(view.typed("c", false), Err(closed.clone()));
+        assert_eq!(view.pasted("prompt"), Err(closed.clone()));
+        assert_eq!(view.pressed(KeyName::Enter, false), Err(closed.clone()));
+        assert_eq!(view.scroll(1), Err(closed));
+    }
+
+    #[test]
     fn size_hold_validates_deduplicates_resizes_and_reports_held_then_end() {
         assert!(TerminalSize::of(0, 24).is_err());
         assert!(TerminalSize::of(80, 0).is_err());
