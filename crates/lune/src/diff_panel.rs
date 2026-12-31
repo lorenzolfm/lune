@@ -309,9 +309,34 @@ mod address {
             })
         }
     }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum CodeRowAddress {
+        Context(ContextAddress),
+        Deleted(DeletedAddress),
+        Added(AddedAddress),
+    }
+
+    impl CodeRowAddress {
+        pub(super) const fn file(self) -> usize {
+            match self {
+                Self::Context(address) => address.file(),
+                Self::Deleted(address) => address.file(),
+                Self::Added(address) => address.file(),
+            }
+        }
+
+        pub(super) const fn label(self) -> &'static str {
+            match self {
+                Self::Context(_) => RowKind::Context.label(),
+                Self::Deleted(_) => RowKind::Deleted.label(),
+                Self::Added(_) => RowKind::Added.label(),
+            }
+        }
+    }
 }
 
-use address::{AddedAddress, ContextAddress, DeletedAddress};
+use address::{AddedAddress, CodeRowAddress, ContextAddress, DeletedAddress};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileRow {
@@ -322,38 +347,11 @@ enum FileRow {
         file_index: usize,
         hunk_index: usize,
     },
-    Context(ContextAddress),
-    Deleted(DeletedAddress),
-    Added(AddedAddress),
+    Code(CodeRowAddress),
     Notice {
         file_index: usize,
         kind: NoticeKind,
     },
-}
-
-#[derive(Clone, Copy)]
-enum CodeRowAddress {
-    Context(ContextAddress),
-    Deleted(DeletedAddress),
-    Added(AddedAddress),
-}
-
-impl CodeRowAddress {
-    const fn file(self) -> usize {
-        match self {
-            Self::Context(address) => address.file(),
-            Self::Deleted(address) => address.file(),
-            Self::Added(address) => address.file(),
-        }
-    }
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Context(_) => "context",
-            Self::Deleted(_) => "deleted",
-            Self::Added(_) => "added",
-        }
-    }
 }
 
 impl FileRow {
@@ -362,20 +360,7 @@ impl FileRow {
             FileRow::FileHeader { file_index }
             | FileRow::HunkHeader { file_index, .. }
             | FileRow::Notice { file_index, .. } => file_index,
-            FileRow::Context(address) => address.file(),
-            FileRow::Deleted(address) => address.file(),
-            FileRow::Added(address) => address.file(),
-        }
-    }
-
-    const fn code_row_address(self) -> Option<CodeRowAddress> {
-        match self {
-            FileRow::Context(address) => Some(CodeRowAddress::Context(address)),
-            FileRow::Deleted(address) => Some(CodeRowAddress::Deleted(address)),
-            FileRow::Added(address) => Some(CodeRowAddress::Added(address)),
-            FileRow::FileHeader { .. } | FileRow::HunkHeader { .. } | FileRow::Notice { .. } => {
-                None
-            }
+            FileRow::Code(address) => address.file(),
         }
     }
 }
@@ -467,7 +452,7 @@ mod populated {
     use ratatui::layout::Rect;
 
     use super::{
-        CommentCache, FileRow, PanelRow, build_rows, resolve_anchor, row_anchor,
+        CodeRowAddress, CommentCache, FileRow, PanelRow, build_rows, resolve_anchor, row_anchor,
         row_at_body_offset, row_visual_height,
     };
 
@@ -569,15 +554,15 @@ mod populated {
                     break;
                 }
                 let (prefix, text, lines, number) = match row {
-                    FileRow::Added(address) => {
+                    FileRow::Code(CodeRowAddress::Added(address)) => {
                         let line = address.get(file);
                         ('+', line.text.as_str(), &mut new_lines, line.line)
                     }
-                    FileRow::Deleted(address) => {
+                    FileRow::Code(CodeRowAddress::Deleted(address)) => {
                         let line = address.get(file);
                         ('-', line.text.as_str(), &mut old_lines, line.line)
                     }
-                    FileRow::Context(address) => {
+                    FileRow::Code(CodeRowAddress::Context(address)) => {
                         let line = address.get(file);
                         (' ', line.text.as_str(), &mut new_lines, line.new_line)
                     }
@@ -963,19 +948,19 @@ impl CommentCache {
             return RowComments::empty(&self.entries);
         };
         match file_row {
-            FileRow::Added(address) => {
+            FileRow::Code(CodeRowAddress::Added(address)) => {
                 let first = by_line
                     .get(&(CommentSide::Right, address.get(file).line))
                     .map_or(&[][..], Vec::as_slice);
                 RowComments::new(&self.entries, first, &[])
             }
-            FileRow::Deleted(address) => {
+            FileRow::Code(CodeRowAddress::Deleted(address)) => {
                 let first = by_line
                     .get(&(CommentSide::Left, address.get(file).line))
                     .map_or(&[][..], Vec::as_slice);
                 RowComments::new(&self.entries, first, &[])
             }
-            FileRow::Context(address) => {
+            FileRow::Code(CodeRowAddress::Context(address)) => {
                 let line = address.get(file);
                 let left = by_line
                     .get(&(CommentSide::Left, line.old_line))
@@ -1858,15 +1843,15 @@ impl DiffPanel {
         let file = &diff_patch.files[row.file_index()];
         let file_path = file.path().as_str().to_owned();
         match row {
-            FileRow::Context(address) => {
+            FileRow::Code(CodeRowAddress::Context(address)) => {
                 let line = address.get(file);
                 Some((file_path, Some(line.old_line), Some(line.new_line)))
             }
-            FileRow::Deleted(address) => {
+            FileRow::Code(CodeRowAddress::Deleted(address)) => {
                 let line = address.get(file);
                 Some((file_path, Some(line.line), None))
             }
-            FileRow::Added(address) => {
+            FileRow::Code(CodeRowAddress::Added(address)) => {
                 let line = address.get(file);
                 Some((file_path, None, Some(line.line)))
             }
@@ -2048,34 +2033,36 @@ fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
                         match block {
                             Block::Context(lines) => {
                                 for line_index in 0..lines.len() {
-                                    rows.push(PanelRow::File(FileRow::Context(
-                                        ContextAddress::new(
+                                    rows.push(PanelRow::File(FileRow::Code(
+                                        CodeRowAddress::Context(ContextAddress::new(
                                             file_index,
                                             hunk_index,
                                             block_index,
                                             line_index,
-                                        ),
+                                        )),
                                     )));
                                 }
                             }
                             Block::Changed(changed) => {
                                 for line_index in 0..changed.deleted().len() {
-                                    rows.push(PanelRow::File(FileRow::Deleted(
-                                        DeletedAddress::new(
+                                    rows.push(PanelRow::File(FileRow::Code(
+                                        CodeRowAddress::Deleted(DeletedAddress::new(
                                             file_index,
                                             hunk_index,
                                             block_index,
                                             line_index,
-                                        ),
+                                        )),
                                     )));
                                 }
                                 for line_index in 0..changed.added().len() {
-                                    rows.push(PanelRow::File(FileRow::Added(AddedAddress::new(
-                                        file_index,
-                                        hunk_index,
-                                        block_index,
-                                        line_index,
-                                    ))));
+                                    rows.push(PanelRow::File(FileRow::Code(
+                                        CodeRowAddress::Added(AddedAddress::new(
+                                            file_index,
+                                            hunk_index,
+                                            block_index,
+                                            line_index,
+                                        )),
+                                    )));
                                 }
                             }
                         }
@@ -2125,20 +2112,20 @@ fn row_anchor(row: PanelRow, patch: &Patch) -> RowAnchor {
                 new_start: hunk.new_start,
             }
         }
-        FileRow::Context(address) => {
+        FileRow::Code(CodeRowAddress::Context(address)) => {
             let line = address.get(file);
             FileAnchor::Line(LineAnchor::Context {
                 old_line: line.old_line,
                 new_line: line.new_line,
             })
         }
-        FileRow::Deleted(address) => {
+        FileRow::Code(CodeRowAddress::Deleted(address)) => {
             let line = address.get(file);
             FileAnchor::Line(LineAnchor::Deleted {
                 old_line: line.line,
             })
         }
-        FileRow::Added(address) => {
+        FileRow::Code(CodeRowAddress::Added(address)) => {
             let line = address.get(file);
             FileAnchor::Line(LineAnchor::Added {
                 new_line: line.line,
@@ -2251,20 +2238,20 @@ fn resolve_line_anchor(
             continue;
         }
         let candidate = match file_row {
-            FileRow::Context(address) => {
+            FileRow::Code(CodeRowAddress::Context(address)) => {
                 let line = address.get(file);
                 LineAnchor::Context {
                     old_line: line.old_line,
                     new_line: line.new_line,
                 }
             }
-            FileRow::Deleted(address) => {
+            FileRow::Code(CodeRowAddress::Deleted(address)) => {
                 let line = address.get(file);
                 LineAnchor::Deleted {
                     old_line: line.line,
                 }
             }
-            FileRow::Added(address) => {
+            FileRow::Code(CodeRowAddress::Added(address)) => {
                 let line = address.get(file);
                 LineAnchor::Added {
                     new_line: line.line,
@@ -2917,20 +2904,15 @@ fn draw_rows(
                 buffer.set_stringn(body.x, y, &text, width, style);
                 y += 1;
             }
-            PanelRow::File(
-                row @ (FileRow::Context(_) | FileRow::Deleted(_) | FileRow::Added(_)),
-            ) => {
-                if let Some(address) = row.code_row_address() {
-                    draw_addressed_code_row(
-                        buffer,
-                        Rect::new(body.x, y, body.width, 1),
-                        patch,
-                        address,
-                        active,
-                        selected,
-                    );
-                    y += 1;
-                }
+            PanelRow::File(FileRow::Code(address)) => {
+                draw_addressed_code_row(
+                    buffer,
+                    Rect::new(body.x, y, body.width, 1),
+                    patch,
+                    address,
+                    crate::indicators::DiffRowMark::of(active, selected),
+                );
+                y += 1;
             }
             PanelRow::File(FileRow::Notice { file_index, kind }) => {
                 assert!(
@@ -3450,8 +3432,7 @@ fn draw_addressed_code_row(
     area: Rect,
     patch: &Patch,
     address: CodeRowAddress,
-    active: bool,
-    selected: bool,
+    mark: crate::indicators::DiffRowMark,
 ) {
     let file_index = address.file();
     assert!(
@@ -3460,47 +3441,53 @@ fn draw_addressed_code_row(
         address.label()
     );
     let file = &patch.files[file_index];
-    let (line_number, text, sign, default_background, text_color, gutter_color) = match address {
+    let (line_number, sign, text, unmarked_style) = match address {
         CodeRowAddress::Context(address) => {
             let line = address.get(file);
             (
                 line.new_line,
-                line.text.as_str(),
                 ' ',
-                Color::Reset,
-                moonlight::TEXT,
-                moonlight::MUTE,
+                line.text.as_str(),
+                CodeRowStyle {
+                    text: moonlight::TEXT,
+                    gutter: moonlight::MUTE,
+                    background: Color::Reset,
+                },
             )
         }
         CodeRowAddress::Deleted(address) => {
             let line = address.get(file);
             (
                 line.line,
-                line.text.as_str(),
                 '-',
-                DELETED_BACKGROUND,
-                moonlight::RED,
-                moonlight::RED,
+                line.text.as_str(),
+                CodeRowStyle {
+                    text: moonlight::RED,
+                    gutter: moonlight::RED,
+                    background: DELETED_BACKGROUND,
+                },
             )
         }
         CodeRowAddress::Added(address) => {
             let line = address.get(file);
             (
                 line.line,
-                line.text.as_str(),
                 '+',
-                ADDED_BACKGROUND,
-                moonlight::GREEN,
-                moonlight::GREEN,
+                line.text.as_str(),
+                CodeRowStyle {
+                    text: moonlight::GREEN,
+                    gutter: moonlight::GREEN,
+                    background: ADDED_BACKGROUND,
+                },
             )
         }
     };
-    let background = if active {
-        CURSOR_BACKGROUND
-    } else if selected {
-        SELECT_BACKGROUND
-    } else {
-        default_background
+    let background = match mark {
+        crate::indicators::DiffRowMark::Cursor | crate::indicators::DiffRowMark::CursorSelected => {
+            CURSOR_BACKGROUND
+        }
+        crate::indicators::DiffRowMark::Selected => SELECT_BACKGROUND,
+        crate::indicators::DiffRowMark::None => unmarked_style.background,
     };
     draw_code_row(
         buffer,
@@ -3508,11 +3495,10 @@ fn draw_addressed_code_row(
         line_number,
         sign,
         text,
-        crate::indicators::DiffRowMark::of(active, selected),
+        mark,
         CodeRowStyle {
-            text: text_color,
-            gutter: gutter_color,
             background,
+            ..unmarked_style
         },
     );
 }
@@ -6833,7 +6819,10 @@ new mode 100755\n";
 
         let context = ContextAddress::new(0, 0, 0, 0);
         assert_eq!(context.file(), 0);
-        assert_eq!(FileRow::Context(context).file_index(), 0);
+        assert_eq!(
+            FileRow::Code(CodeRowAddress::Context(context)).file_index(),
+            0
+        );
         let context_line = context.get(file);
         assert_eq!(context_line.old_line, 1);
         assert_eq!(context_line.new_line, 1);
@@ -6841,14 +6830,17 @@ new mode 100755\n";
 
         let deleted = DeletedAddress::new(0, 0, 1, 0);
         assert_eq!(deleted.file(), 0);
-        assert_eq!(FileRow::Deleted(deleted).file_index(), 0);
+        assert_eq!(
+            FileRow::Code(CodeRowAddress::Deleted(deleted)).file_index(),
+            0
+        );
         let deleted_line = deleted.get(file);
         assert_eq!(deleted_line.line, 2);
         assert_eq!(deleted_line.text, "    let old = 1;");
 
         let added = AddedAddress::new(0, 0, 1, 1);
         assert_eq!(added.file(), 0);
-        assert_eq!(FileRow::Added(added).file_index(), 0);
+        assert_eq!(FileRow::Code(CodeRowAddress::Added(added)).file_index(), 0);
         let added_line = added.get(file);
         assert_eq!(added_line.line, 3);
         assert_eq!(added_line.text, "    let extra = 3;");
@@ -7235,8 +7227,7 @@ new mode 100755\n";
             area,
             loaded.patch(),
             CodeRowAddress::Context(ContextAddress::new(loaded.patch().files.len(), 0, 0, 0)),
-            false,
-            false,
+            crate::indicators::DiffRowMark::None,
         );
     }
 
@@ -7251,8 +7242,7 @@ new mode 100755\n";
             area,
             loaded.patch(),
             CodeRowAddress::Deleted(DeletedAddress::new(loaded.patch().files.len(), 0, 0, 0)),
-            false,
-            false,
+            crate::indicators::DiffRowMark::None,
         );
     }
 
@@ -7267,8 +7257,7 @@ new mode 100755\n";
             area,
             loaded.patch(),
             CodeRowAddress::Added(AddedAddress::new(loaded.patch().files.len(), 0, 0, 0)),
-            false,
-            false,
+            crate::indicators::DiffRowMark::None,
         );
     }
 }
