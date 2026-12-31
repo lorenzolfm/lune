@@ -663,6 +663,7 @@ pub fn start(
                     statuses_version: 0,
                     resumes: Resumes::new(ProgramResumes::new(token, pid.get(), pty_device)),
                     last_input_told: None,
+                    focus_told: false,
                     input_watermarks: InputWatermarks::default(),
                 };
                 let failed = match panics::contained(|| thread.run()) {
@@ -726,6 +727,7 @@ struct Watcher {
     back: usize,
     shown: Option<Shown>,
     owed: bool,
+    focused: bool,
     copied: Option<Arc<ClipboardText>>,
     pending_ack: Option<u64>,
     dropped_seq: Option<NonZeroU64>,
@@ -811,6 +813,7 @@ impl InputWatermarks {
 enum Does {
     Write(Vec<u8>),
     Scroll(isize),
+    Focus(bool),
     Nothing,
 }
 
@@ -856,6 +859,7 @@ struct Thread {
     statuses_version: u64,
     resumes: Resumes,
     last_input_told: Option<Instant>,
+    focus_told: bool,
     input_watermarks: InputWatermarks,
 }
 
@@ -1531,6 +1535,7 @@ impl Thread {
             {
                 if watcher.viewer.came != viewer.came {
                     watcher.shown = None;
+                    watcher.focused = false;
                     watcher.dropped_seq = None;
                     self.dirty = true;
                 }
@@ -1556,6 +1561,7 @@ impl Thread {
                 back: 0,
                 shown: None,
                 owed: false,
+                focused: false,
                 copied: None,
                 pending_ack: initial_ack,
                 dropped_seq: None,
@@ -1567,6 +1573,7 @@ impl Thread {
             viewers.len(),
             "a watcher for each viewer the model wants"
         );
+        self.tell_focus()?;
         self.resized(size)?;
         Ok(Held::Still)
     }
@@ -1689,7 +1696,7 @@ impl Thread {
             );
             match self.does(input).map_err(failed)? {
                 Does::Write(written) => bytes.extend(written),
-                Does::Scroll(_) | Does::Nothing => {}
+                Does::Scroll(_) | Does::Focus(_) | Does::Nothing => {}
             }
         }
         let terminal = self.key.id;
@@ -1778,6 +1785,24 @@ impl Thread {
         self.mux.input_seen(self.key.id, SystemTime::now());
     }
 
+    fn tell_focus(&mut self) -> io::Result<()> {
+        let focused = self.watchers.iter().any(|watcher| watcher.focused);
+        if focused == self.focus_told {
+            return Ok(());
+        }
+        let bytes = self.screen.focus(focused).map_err(io::Error::other)?;
+        if !bytes.is_empty() {
+            let Program::Runs(running) = &mut self.program else {
+                return Ok(());
+            };
+            if type_into(self.key.id, &running.pty, &mut running.unread, &bytes).is_err() {
+                return Ok(());
+            }
+        }
+        self.focus_told = focused;
+        Ok(())
+    }
+
     fn queue_input_ack(&mut self, client: ClientId, ack_seq: u64) {
         if let Some(watcher) = self.watcher(client) {
             watcher.pending_ack = Some(
@@ -1857,6 +1882,14 @@ impl Thread {
                 self.back(client, Some(rows));
                 true
             }
+            Does::Focus(focused) => match self.watcher(client) {
+                Some(watcher) => {
+                    watcher.focused = focused;
+                    self.tell_focus()?;
+                    true
+                }
+                None => false,
+            },
             Does::Nothing => true,
         };
         if let Some(seq) = seq {
@@ -1888,7 +1921,6 @@ impl Thread {
                 unshifted,
             } => Does::Write(screen.key(action, key, mods, text.as_deref(), unshifted)?),
             Input::Paste(text) => Does::Write(screen.paste(&text)?),
-            Input::Focus(focused) => Does::Write(screen.focus(focused)?),
             Input::Mouse {
                 click,
                 mods,
@@ -1901,6 +1933,7 @@ impl Thread {
                 column,
                 row,
             } if within(column, row) => wheeled(screen, wheel, mods, column, row)?,
+            Input::Focus(focused) => Does::Focus(focused),
             Input::Mouse { .. } | Input::Wheel { .. } => Does::Nothing,
             Input::Scroll(rows) => {
                 Does::Scroll(isize::try_from(rows).expect("an i32 fits in an isize"))
@@ -2113,6 +2146,7 @@ impl Thread {
     fn frame(&mut self) -> io::Result<()> {
         self.watchers
             .retain(|watcher| !watcher.viewer.frames.is_closed());
+        self.tell_focus()?;
         if self.watchers.is_empty() {
             self.dirty = false;
             return Ok(());
@@ -3131,6 +3165,7 @@ mod tests {
                 None,
             )),
             last_input_told: None,
+            focus_told: false,
             input_watermarks: InputWatermarks::default(),
         }
     }
@@ -3158,6 +3193,7 @@ mod tests {
             back,
             shown: None,
             owed: false,
+            focused: false,
             copied: None,
             pending_ack: None,
             dropped_seq: None,
@@ -4056,6 +4092,7 @@ mod tests {
             back,
             shown: None,
             owed: false,
+            focused: false,
             copied: None,
             pending_ack: None,
             dropped_seq: None,
@@ -4152,6 +4189,210 @@ mod tests {
         ));
     }
 
+    fn running_test_thread(size: Size) -> (Thread, watch::Sender<Wanted>) {
+        let mut thread = test_thread(size, SCROLLBACK_BYTES);
+        let (wanted, wants) = watch::channel(Wanted {
+            size,
+            viewers: Arc::from(Vec::new()),
+        });
+        let pty = Pty::opened(size).unwrap();
+        let looker = Looker::started(thread.key.id, || {}).unwrap();
+        let pid = ProcessId::new(std::process::id()).unwrap();
+        thread.wants = wants;
+        thread.program = Program::Runs(Box::new(Running {
+            pty,
+            unread: Unread::default(),
+            looks: Looks::first(looker),
+            initial_foreground: InitialForeground::pending(),
+            pid,
+            shell: Shell::default(),
+            told: Told::default(),
+        }));
+        (thread, wanted)
+    }
+
+    fn take_unread(thread: &mut Thread) -> Vec<u8> {
+        let Program::Runs(running) = &mut thread.program else {
+            panic!("expected running program");
+        };
+        let bytes = running.unread.line_up().unwrap_or(&[]).to_vec();
+        running.unread.clear();
+        bytes
+    }
+
+    fn make_viewer(client: ClientId, arrivals: &mut Option<Arrival>) -> (Viewer, ViewerGoing) {
+        let (frames, rx) = viewer_channel();
+        (
+            Viewer {
+                client,
+                frames,
+                colours: Colours::default(),
+                came: Arrival::next(arrivals),
+                scroll_frames: false,
+                client_session_id: None,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn multi_client_focus_emits_only_on_aggregate_transitions() {
+        let size = Size::new(16, 4).unwrap();
+        let (mut thread, wanted) = running_test_thread(size);
+        thread.screen.write(b"\x1b[?1004h").unwrap();
+
+        let mut clients = None;
+        let client_a = ClientId::next(&mut clients);
+        let client_b = ClientId::next(&mut clients);
+        let stranger = ClientId::next(&mut clients);
+        let mut arrivals = None;
+        let (viewer_a, _rx_a) = make_viewer(client_a, &mut arrivals);
+        let (viewer_b, _rx_b) = make_viewer(client_b, &mut arrivals);
+
+        wanted
+            .send(Wanted {
+                size,
+                viewers: Arc::from(vec![viewer_a.clone(), viewer_b.clone()]),
+            })
+            .unwrap();
+        assert_eq!(thread.want().unwrap(), Held::Still);
+        assert_eq!(take_unread(&mut thread), b"");
+
+        thread.input(stranger, Input::Focus(true), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"");
+
+        thread.input(client_a, Input::Focus(true), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"\x1b[I");
+
+        thread.input(client_b, Input::Focus(true), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"");
+
+        thread.input(client_a, Input::Focus(false), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"");
+
+        thread.input(client_b, Input::Focus(false), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"\x1b[O");
+
+        thread.input(client_b, Input::Focus(false), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"");
+    }
+
+    #[test]
+    fn focus_out_emits_when_last_focused_watcher_departs_reconnects_or_drops() {
+        let size = Size::new(16, 4).unwrap();
+        let (mut thread, wanted) = running_test_thread(size);
+        thread.screen.write(b"\x1b[?1004h").unwrap();
+
+        let mut clients = None;
+        let client_a = ClientId::next(&mut clients);
+        let client_b = ClientId::next(&mut clients);
+        let mut arrivals = None;
+        let (viewer_a, _rx_a) = make_viewer(client_a, &mut arrivals);
+        let (viewer_b, rx_b) = make_viewer(client_b, &mut arrivals);
+
+        wanted
+            .send(Wanted {
+                size,
+                viewers: Arc::from(vec![viewer_a, viewer_b.clone()]),
+            })
+            .unwrap();
+        assert_eq!(thread.want().unwrap(), Held::Still);
+
+        thread.input(client_a, Input::Focus(true), None).unwrap();
+        thread.input(client_b, Input::Focus(true), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"\x1b[I");
+
+        wanted
+            .send(Wanted {
+                size,
+                viewers: Arc::from(vec![viewer_b.clone()]),
+            })
+            .unwrap();
+        assert_eq!(thread.want().unwrap(), Held::Still);
+        assert_eq!(take_unread(&mut thread), b"");
+
+        let (viewer_b_reconnected, rx_b_reconnected) = make_viewer(client_b, &mut arrivals);
+        drop(rx_b);
+        wanted
+            .send(Wanted {
+                size,
+                viewers: Arc::from(vec![viewer_b_reconnected]),
+            })
+            .unwrap();
+        assert_eq!(thread.want().unwrap(), Held::Still);
+        assert_eq!(take_unread(&mut thread), b"\x1b[O");
+
+        thread.input(client_b, Input::Focus(true), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"\x1b[I");
+
+        drop(rx_b_reconnected);
+        thread.frame().unwrap();
+        assert!(thread.watchers.is_empty());
+        assert_eq!(take_unread(&mut thread), b"\x1b[O");
+    }
+
+    #[test]
+    fn focus_a_full_program_refuses_is_told_once_it_reads() {
+        let size = Size::new(16, 4).unwrap();
+        let (mut thread, wanted) = running_test_thread(size);
+        thread.screen.write(b"\x1b[?1004h").unwrap();
+        let client = ClientId::next(&mut None);
+        let (viewer, _rx) = make_viewer(client, &mut None);
+        wanted
+            .send(Wanted {
+                size,
+                viewers: Arc::from(vec![viewer]),
+            })
+            .unwrap();
+        assert_eq!(thread.want().unwrap(), Held::Still);
+        let Program::Runs(running) = &mut thread.program else {
+            panic!("expected running program");
+        };
+        let full = vec![b'x'; crate::unread::TYPED_BYTES_MAX];
+        running.unread.type_in(&full).unwrap();
+
+        thread.input(client, Input::Focus(true), None).unwrap();
+        assert_eq!(take_unread(&mut thread), full);
+
+        thread.frame().unwrap();
+        assert_eq!(take_unread(&mut thread), b"\x1b[I");
+        thread.frame().unwrap();
+        assert_eq!(take_unread(&mut thread), b"");
+    }
+
+    #[test]
+    fn focus_state_tracks_before_focus_reporting_is_enabled() {
+        let size = Size::new(16, 4).unwrap();
+        let (mut thread, wanted) = running_test_thread(size);
+
+        let mut clients = None;
+        let client_a = ClientId::next(&mut clients);
+        let client_b = ClientId::next(&mut clients);
+        let mut arrivals = None;
+        let (viewer_a, _rx_a) = make_viewer(client_a, &mut arrivals);
+        let (viewer_b, _rx_b) = make_viewer(client_b, &mut arrivals);
+
+        wanted
+            .send(Wanted {
+                size,
+                viewers: Arc::from(vec![viewer_a, viewer_b]),
+            })
+            .unwrap();
+        assert_eq!(thread.want().unwrap(), Held::Still);
+
+        thread.input(client_a, Input::Focus(true), None).unwrap();
+        thread.input(client_b, Input::Focus(true), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"");
+
+        thread.screen.write(b"\x1b[?1004h").unwrap();
+
+        thread.input(client_a, Input::Focus(false), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"");
+
+        thread.input(client_b, Input::Focus(false), None).unwrap();
+        assert_eq!(take_unread(&mut thread), b"\x1b[O");
+    }
+
     #[test]
     fn input_watermarks_evict_lru_at_cap_and_expire_after_ttl() {
         let session = |name: String| {
@@ -4229,6 +4470,7 @@ mod tests {
             back: 0,
             shown: None,
             owed: false,
+            focused: false,
             copied: None,
             pending_ack: None,
             dropped_seq: None,

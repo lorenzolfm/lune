@@ -1879,3 +1879,156 @@ fn intervening_banner_click_or_prompt_key_cancels_double_click() {
         BoardAction::Redraw
     );
 }
+
+#[test]
+fn footer_hints_omit_reorder_on_overnight_unnumbered_and_fixed_cards() {
+    let overnight = board_with(
+        &[],
+        &[order(&Machine::Local, 42, OvernightOrderState::Queued)],
+        &[],
+        false,
+    );
+    let mut pane = pane_of(overnight);
+    let shown = text(&drawn(&mut pane, 120, 24));
+    assert!(!shown.contains("J/K reorder"), "{shown}");
+    assert!(shown.contains("Enter open"), "{shown}");
+    assert!(!shown.contains("Enter open PR"), "{shown}");
+
+    let unnumbered = FlowEntry {
+        place: None,
+        ..entry(
+            1,
+            "unnumbered landing",
+            FlowStatus::Running,
+            FlowStageKind::Land,
+        )
+    };
+    let mut pane = pane_of(board(&[unnumbered]));
+    let shown = text(&drawn(&mut pane, 120, 24));
+    assert!(!shown.contains("J/K reorder"), "{shown}");
+
+    let fixed = landing(2, "holding turn", "acme/lune", 1, LandingTurn::Holds);
+    let movable = landing(3, "waiting behind", "acme/lune", 2, LandingTurn::Waits);
+    let beside = landing(4, "waiting last", "acme/lune", 3, LandingTurn::Waits);
+    let mut stuck = pane_of(board(&[fixed.clone(), movable.clone()]));
+    let mut pane = pane_of(board(&[fixed, movable, beside]));
+    for (pane, reorders) in [(&mut stuck, false), (&mut pane, true)] {
+        let shown = text(&drawn(pane, 120, 24));
+        assert!(!shown.contains("J/K reorder"), "{shown}");
+        press(pane, KeyCode::Char('j'));
+        let shown = text(&drawn(pane, 120, 24));
+        assert_eq!(shown.contains("J/K reorder"), reorders, "{shown}");
+    }
+
+    let mut alone = pane_of(board(&[queued(5, "alone in line", 1)]));
+    let shown = text(&drawn(&mut alone, 120, 24));
+    assert!(!shown.contains("J/K reorder"), "{shown}");
+}
+
+#[test]
+fn the_footer_offers_to_stop_waiting_only_when_x_can_end_the_wait() {
+    for (land_hold, ends) in [(LandHoldEdit::Free, true), (LandHoldEdit::Fixed, false)] {
+        let mut waiting = landing(1, "waits", "acme/lune", 1, LandingTurn::Waits);
+        waiting.land_after = chart::after_flow(2);
+        waiting.land_hold = land_hold;
+        let mut pane = pane_of(board(&[waiting]));
+        let shown = text(&drawn(&mut pane, 200, 24));
+        assert_eq!(shown.contains("x stop waiting"), ends, "{shown}");
+        let action = press(&mut pane, KeyCode::Char('x'));
+        assert_eq!(matches!(action, BoardAction::Wait(_)), ends, "{action:?}");
+    }
+}
+
+#[test]
+fn footer_hints_gate_wait_and_open_shortcuts_on_real_action_guards() {
+    let mut pane = pane_of(board(&[
+        building(1, "building flow"),
+        building(2, "target flow"),
+    ]));
+    for width in [80, 120, 200] {
+        let shown = text(&drawn(&mut pane, width, 24));
+        assert!(shown.contains("A land after"), "{width}:\n{shown}");
+        assert!(!shown.contains("a/A start/land after"), "{width}:\n{shown}");
+        assert!(!shown.contains("J/K reorder"), "{width}:\n{shown}");
+        assert!(shown.contains("Enter open"), "{width}:\n{shown}");
+    }
+
+    assert_eq!(press(&mut pane, KeyCode::Char('A')), BoardAction::Redraw);
+    let pointing = text(&drawn(&mut pane, 120, 24));
+    assert!(pointing.contains("A land after"), "{pointing}");
+    assert!(!pointing.contains("a/A start/land after"), "{pointing}");
+
+    let area = Rect::new(0, 0, 120, 24);
+    let mut buffer = Buffer::empty(area);
+    let _ = pane.draw(&mut buffer, area, true, SingleKeyShortcuts::Disabled);
+    let disabled = text(&buffer);
+    assert!(!disabled.contains("A land after"), "{disabled}");
+    assert!(!disabled.contains("? keys"), "{disabled}");
+
+    let reviewed_without_pr = entry(
+        3,
+        "reviewed without pr",
+        FlowStatus::Reviewed,
+        FlowStageKind::Review,
+    );
+    let mut reviewed_with_pr = entry(
+        4,
+        "reviewed with pr",
+        FlowStatus::Reviewed,
+        FlowStageKind::Review,
+    );
+    reviewed_with_pr.pull_request = Some(pull("acme/lune", 4));
+    let mut done_pane = pane_of(board(&[reviewed_without_pr, reviewed_with_pr]));
+    let shown = text(&drawn(&mut done_pane, 120, 24));
+    assert!(shown.contains("Enter open"), "{shown}");
+    assert!(!shown.contains("Enter open PR"), "{shown}");
+    press(&mut done_pane, KeyCode::Char('j'));
+    let shown = text(&drawn(&mut done_pane, 120, 24));
+    assert!(shown.contains("Enter open PR"), "{shown}");
+
+    let unlisted = DependencySummary {
+        target: "#999".to_owned(),
+        worktree: None,
+        pull: None,
+    };
+    let mut waiting_unlisted = building(5, "waits on unlisted");
+    waiting_unlisted.land_after = Some(unlisted);
+    let mut chart = pane_of(board(&[waiting_unlisted]));
+    chart.turn_to(BoardTab::Dependencies);
+    let _ = drawn(&mut chart, 120, 24);
+    press(&mut chart, KeyCode::Char('h'));
+    let shown = text(&drawn(&mut chart, 120, 24));
+    assert!(!shown.contains("Enter open"), "{shown}");
+    assert!(!shown.contains("A land after"), "{shown}");
+    assert!(shown.contains("Tab board"), "{shown}");
+
+    let mut waiting_pull = building(6, "waits on pull");
+    waiting_pull.land_after = Some(chart::after_pull("acme/lune", 77));
+    let mut pull_chart = pane_of(board(&[waiting_pull]));
+    pull_chart.turn_to(BoardTab::Dependencies);
+    let _ = drawn(&mut pull_chart, 120, 24);
+    press(&mut pull_chart, KeyCode::Char('h'));
+    let shown = text(&drawn(&mut pull_chart, 120, 24));
+    assert!(shown.contains("Enter open PR"), "{shown}");
+}
+
+#[test]
+fn loading_state_is_centered_before_board_arrives_and_handles_one_row() {
+    let mut pane = BoardPane::default();
+    for width in [80, 120, 200] {
+        let buffer = drawn(&mut pane, width, 24);
+        let shown = text(&buffer);
+        assert!(shown.contains("Loading flow board…"), "{width}:\n{shown}");
+        let spot = spot_of(&buffer, "Loading flow board…");
+        assert!(spot.x > 0, "{width}: expected centered text at {spot:?}");
+        moonlight::assert_buffer_contrast(&buffer, "loading flow board");
+    }
+    let one_row = drawn(&mut pane, 80, 1);
+    assert!(
+        text(&one_row).contains("Loading flow board…"),
+        "{}",
+        text(&one_row)
+    );
+    let tiny = drawn(&mut pane, 10, 1);
+    assert!(!text(&tiny).is_empty(), "{}", text(&tiny));
+}

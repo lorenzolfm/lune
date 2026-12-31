@@ -14,6 +14,7 @@ use super::BoardTab;
 use super::model::{At, Board, Card, Column};
 use crate::actions::{Action, Domain};
 use crate::agents;
+use crate::flow_pick::Waits;
 use crate::icons;
 use crate::menu;
 use crate::moonlight;
@@ -978,8 +979,9 @@ fn hint(keys: &str, does: &str) -> Line<'static> {
 pub enum Does {
     Reorders,
     Relates,
+    Opens,
     OpensPull,
-    Waits,
+    Waits(Waits),
     EndsWait,
 }
 
@@ -996,6 +998,15 @@ impl Keys {
 
     fn either(&self, keys: &str, arrows: &'static str) -> Cow<'static, str> {
         self.pane(keys).unwrap_or(Cow::Borrowed(arrows))
+    }
+}
+
+fn wait_hint(keys: &Keys, may: impl Fn(Waits) -> bool) -> Option<Line<'static>> {
+    match (may(Waits::ToStart), may(Waits::ToLand)) {
+        (true, true) => keys.pane("a/A").map(|both| hint(&both, "start/land after")),
+        (true, false) => keys.pane("a").map(|key| hint(&key, "start after")),
+        (false, true) => keys.pane("A").map(|key| hint(&key, "land after")),
+        (false, false) => None,
     }
 }
 
@@ -1036,10 +1047,8 @@ pub fn hints(
     if does(Does::Reorders) && is_board {
         hints.push((0, hint(&keys.either("J/K", "Shift ↓/↑"), "reorder")));
     }
-    if does(Does::Waits)
-        && let Some(both) = keys.pane("a/A")
-    {
-        hints.push((3, hint(&both, "start/land after")));
+    if let Some(wait) = wait_hint(&keys, |waits| does(Does::Waits(waits))) {
+        hints.push((3, wait));
     }
     if does(Does::EndsWait)
         && let Some(key) = keys.pane("x")
@@ -1047,12 +1056,11 @@ pub fn hints(
         hints.push((6, hint(&key, "stop waiting")));
     }
     hints.push((4, hint("Tab", tab.other().called())));
-    let opens = if does(Does::OpensPull) {
-        "open PR"
-    } else {
-        "open"
-    };
-    hints.push((1, hint("Enter", opens)));
+    if does(Does::OpensPull) {
+        hints.push((1, hint("Enter", "open PR")));
+    } else if does(Does::Opens) {
+        hints.push((1, hint("Enter", "open")));
+    }
     hints.push((2, hint(&format!("Space {}", Domain::Ship.key()), "ship")));
     if let Some(keys) = keys.pane("?") {
         hints.push((5, hint(&keys, "keys")));
@@ -1122,6 +1130,7 @@ pub enum Tone {
 pub fn pointing_lines(
     said: &str,
     tone: Tone,
+    waits: &[Waits],
     shortcuts: SingleKeyShortcuts,
     width: u16,
     rows_max: u16,
@@ -1158,8 +1167,8 @@ pub fn pointing_lines(
         hints.push((1, hint("Enter", "set it")));
     }
     hints.push((0, hint("Esc", "cancel")));
-    if let Some(both) = keys.pane("a/A") {
-        hints.push((2, hint(&both, "start/land after")));
+    if let Some(wait) = wait_hint(&keys, |it| waits.contains(&it)) {
+        hints.push((2, wait));
     }
     hints.push((3, hint("Tab", "board or chart")));
     let want = if width < HINTS_WIDE { 2 } else { 1 };
@@ -1253,6 +1262,24 @@ pub fn nothing_waits(shortcuts: SingleKeyShortcuts) -> Vec<(String, Style)> {
         mute,
     ));
     said
+}
+
+pub fn draw_loading(buffer: &mut Buffer, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let said = "Loading flow board…";
+    let mute = Style::new().fg(moonlight::MUTE);
+    let y = area.y + area.height / 4;
+    let width = u16::try_from(cells(said)).unwrap_or(u16::MAX);
+    let pad = area.width.saturating_sub(width) / 2;
+    let row = Rect {
+        x: area.x + pad,
+        y,
+        width: area.width - pad,
+        height: 1,
+    };
+    put(buffer, row, &Line::styled(said, mute));
 }
 
 pub fn draw_empty(buffer: &mut Buffer, area: Rect, board: &Board) {

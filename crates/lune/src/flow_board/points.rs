@@ -218,6 +218,13 @@ pub fn pointed(
 }
 
 #[must_use]
+pub fn may_wait(card: &Card) -> Vec<Waits> {
+    let all = [Waits::ToStart, Waits::ToLand].into_iter();
+    all.filter(|waits| Waiter::of(card, *waits).is_ok())
+        .collect()
+}
+
+#[must_use]
 pub fn kept_waits(card: &Card) -> Vec<Waits> {
     let all = [Waits::ToStart, Waits::ToLand].into_iter();
     all.filter(|waits| {

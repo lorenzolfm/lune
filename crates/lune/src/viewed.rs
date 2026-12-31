@@ -3542,6 +3542,7 @@ struct Watcher {
     showing: BTreeSet<TerminalKey>,
     mux_socket: Option<PathBuf>,
     ack_support: AckSupport,
+    focus_told: Option<TerminalKey>,
 }
 
 fn where_on(machine: &Machine, runs_in_here: Option<TerminalKey>) -> Where {
@@ -3608,6 +3609,7 @@ pub struct Viewed {
     greeting: Greeting,
     runs_in_here: Option<TerminalKey>,
     layout: Layout,
+    focused: bool,
     watcher: Option<Watcher>,
     watchers: u64,
     watched_at: Option<Instant>,
@@ -3645,6 +3647,7 @@ impl Viewed {
             greeting,
             runs_in_here,
             layout,
+            focused: false,
             watcher: None,
             watchers: 0,
             unwatched_why: None,
@@ -4436,6 +4439,41 @@ impl Viewed {
     }
 
     fn watch(&mut self) {
+        self.watch_wanted();
+        self.tell_focus();
+    }
+
+    fn tell_focus(&mut self) {
+        let focused = match self.layout.laid_typing() {
+            Typing::Into(key) if self.focused => Some(key),
+            Typing::Into(_) | Typing::Later | Typing::Never => None,
+        };
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        if watcher.focus_told == focused {
+            return;
+        }
+        let tell = |key, focused| {
+            let event = typed::Event::Focus(api::Focus { focused });
+            watcher.viewer.typed(key, event);
+        };
+        if let Some(left) = watcher.focus_told
+            && watcher.showing.contains(&left)
+        {
+            tell(left, false);
+        }
+        if let Some(key) = focused {
+            assert!(
+                watcher.showing.contains(&key),
+                "a watcher shows the focused terminal"
+            );
+            tell(key, true);
+        }
+        watcher.focus_told = focused;
+    }
+
+    fn watch_wanted(&mut self) {
         let wanted = self.layout.wanted();
         let dropped = self.unacked.retain_terminals(&wanted);
         self.note_dropped_unacked(dropped, "terminal closed or no longer shown");
@@ -4490,6 +4528,7 @@ impl Viewed {
                     showing: wanted,
                     mux_socket,
                     ack_support: AckSupport::Unknown,
+                    focus_told: None,
                 });
             }
         }
@@ -4826,10 +4865,11 @@ impl Viewed {
         if *on != self.machine {
             let (number, folder, on) = (self.number + 1, self.folder.clone(), on.clone());
             let (size, greeting, here) = (self.size, self.greeting, self.runs_in_here);
-            let events = self.events.clone();
+            let (events, focused) = (self.events.clone(), self.focused);
             let shown;
             (*self, shown) =
                 Viewed::start(number, folder, on, worktree, size, greeting, here, &events);
+            self.focus(focused);
             return shown;
         }
         if worktree == self.layout.worktree {
@@ -5451,11 +5491,8 @@ impl Viewed {
     }
 
     pub fn focus(&mut self, focused: bool) {
-        if self.layout.phone_controlled().is_none()
-            && let Some(notice) = self.type_focused(typed::Event::Focus(api::Focus { focused }))
-        {
-            self.record_notice(notice);
-        }
+        self.focused = focused;
+        self.tell_focus();
     }
 
     #[cfg(test)]
@@ -5490,6 +5527,7 @@ impl Viewed {
             showing,
             mux_socket: Some(socket),
             ack_support: AckSupport::Unknown,
+            focus_told: None,
         });
         watcher
     }
@@ -10151,6 +10189,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         frame_tx: tokio::sync::broadcast::Sender<api::ToViewer>,
         _dir: tempfile::TempDir,
         _task: luned::tasks::AbortOnDrop<()>,
+        focus_heard: std::sync::Mutex<std::sync::mpsc::Receiver<(u32, bool)>>,
     }
 
     struct DelayedMuxService {
@@ -10165,6 +10204,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         gate: Option<Arc<tokio::sync::Semaphore>>,
         show_connected: Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
         frame_tx: tokio::sync::broadcast::Sender<api::ToViewer>,
+        focus_tx: std::sync::mpsc::Sender<(u32, bool)>,
     }
 
     fn mock_api_line(text: &str, columns: u16) -> api::Line {
@@ -10318,6 +10358,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         ) -> Result<tonic::Response<Self::ShowStream>, tonic::Status> {
             let mut heard = request.into_inner();
             let mut rx = self.frame_tx.subscribe();
+            let focus_tx = self.focus_tx.clone();
             self.show_connected.0.store(true, Ordering::Release);
             self.show_connected.1.notify_waiters();
             let (tx, out) = tokio::sync::mpsc::channel(16);
@@ -10333,6 +10374,16 @@ diff --git a/src/lib.rs b/src/lib.rs
                             Err(_) => break,
                         },
                         incoming = heard.message() => match incoming {
+                            Ok(Some(api::FromViewer {
+                                event:
+                                    Some(api::from_viewer::Event::Typed(api::Typed {
+                                        terminal: Some(terminal),
+                                        event: Some(typed::Event::Focus(focus)),
+                                        ..
+                                    })),
+                            })) => {
+                                let _ = focus_tx.send((terminal.id, focus.focused));
+                            }
                             Ok(Some(_)) => {}
                             Ok(None) | Err(_) => break,
                         },
@@ -10376,6 +10427,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 tokio::sync::Notify::new(),
             ));
             let (frame_tx, _) = tokio::sync::broadcast::channel(16);
+            let (focus_tx, focus_heard) = std::sync::mpsc::channel();
             let service = DelayedMuxService {
                 delay,
                 columns,
@@ -10388,6 +10440,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 gate: gate.clone(),
                 show_connected: Arc::clone(&show_connected),
                 frame_tx: frame_tx.clone(),
+                focus_tx,
             };
             let handle = luned::tasks::shared();
             let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
@@ -10409,6 +10462,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 gate,
                 show_connected,
                 frame_tx,
+                focus_heard: std::sync::Mutex::new(focus_heard),
                 _dir: dir,
                 _task: luned::tasks::AbortOnDrop::new(task),
             }
@@ -10469,12 +10523,33 @@ diff --git a/src/lib.rs b/src/lib.rs
         })
     }
 
+    fn two_tabs_laid(shown: u64) -> Heard {
+        Heard::Laid {
+            laid: Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 24,
+                    rows: 6,
+                }),
+                views: vec![
+                    view(11, (0, 0, 24, 6), Some(1)),
+                    view(12, (0, 0, 24, 6), Some(2)),
+                ],
+                shown: Some(show_response::laid::Shown::Tiled(shown)),
+                version: None,
+                owns_size: None,
+                tabs: tab_each(&[11, 12]),
+            })
+            .unwrap(),
+            heard: Echoed::Through(AskNumber::HELLO),
+        }
+    }
+
     fn viewed_with_scrollback_terminal(
         socket: PathBuf,
         screen_rows: &[&str],
         scrollback: luned::mux::own::frames::Scrollback,
     ) -> (Viewed, crate::host::Heard, tempfile::TempDir) {
-        use show_response::laid::Shown as Said;
         let dir = tempfile::tempdir().unwrap();
         let served = dir.path().join("served");
         luned::folder::make(&served).unwrap();
@@ -10496,25 +10571,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         shown.unwrap();
         viewed.watched_at = Some(Instant::now());
-        let laid = Heard::Laid {
-            laid: Laid::heard(show_response::Laid {
-                worktree: 1,
-                size: Some(show_request::Size {
-                    columns: 24,
-                    rows: 6,
-                }),
-                views: vec![
-                    view(11, (0, 0, 24, 6), Some(1)),
-                    view(12, (0, 0, 24, 6), Some(2)),
-                ],
-                shown: Some(Said::Tiled(11)),
-                version: None,
-                owns_size: None,
-                tabs: tab_each(&[11, 12]),
-            })
-            .unwrap(),
-            heard: Echoed::Through(AskNumber::HELLO),
-        };
+        let laid = two_tabs_laid(11);
         assert!(matches!(viewed.heard(laid), Heeded::Changed));
         let screen_lines: Vec<Line> = screen_rows
             .iter()
@@ -10563,6 +10620,35 @@ diff --git a/src/lib.rs b/src/lib.rs
         let _ = viewed.set_test_mux_socket(socket);
         assert!(viewed.sync_visual(VisualSync::Active));
         (viewed, inbox, dir)
+    }
+
+    #[test]
+    fn focus_follows_the_shown_tab_and_is_told_again_after_a_reconnect() {
+        use luned::mux::own::frames::Scrollback;
+
+        let mock = DelayedMockMux::start(None, 16, 1, 0, false, Arc::new(|_| String::new()));
+        let (mut viewed, _inbox, _dir) = viewed_with_scrollback_terminal(
+            mock.socket.clone(),
+            &["row 00000       "],
+            Scrollback::new(0, 0).unwrap(),
+        );
+        let told = || lune_waits::heard("focus told to the mux", &mock.focus_heard.lock().unwrap());
+
+        viewed.focus(true);
+        assert_eq!(told(), (1, true));
+        viewed.focus(true);
+        let _ = viewed.heard(two_tabs_laid(12));
+        assert_eq!(told(), (2, true));
+        let _ = viewed.heard(two_tabs_laid(11));
+        assert_eq!(told(), (1, true));
+
+        viewed.unwatch();
+        let _ = viewed.set_test_mux_socket(mock.socket.clone());
+        let _ = viewed.heard(two_tabs_laid(11));
+        assert_eq!(told(), (1, true));
+
+        viewed.focus(false);
+        assert_eq!(told(), (1, false));
     }
 
     #[test]
