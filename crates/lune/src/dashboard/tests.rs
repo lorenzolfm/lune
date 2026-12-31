@@ -1562,31 +1562,58 @@ fn long_machine_hostname_tightens_spacing_so_all_gauges_fit() {
     assert!(!text.contains('…'), "{text}");
 }
 
-fn find_row_with(buf: &Buffer, needle: &str) -> (u16, String) {
-    let width = buf.area.width;
-    let height = buf.area.height;
-    for y in 0..height {
-        let row: String = (0..width)
-            .map(|x| buf[(x, y)].symbol().to_owned())
-            .collect();
-        if row.contains(needle) {
-            return (y, row);
+fn row_text(buf: &Buffer, y: u16) -> String {
+    assert!(y >= buf.area.top());
+    assert!(y < buf.area.bottom());
+    (buf.area.left()..buf.area.right())
+        .map(|x| buf[(x, y)].symbol())
+        .collect()
+}
+
+fn find_row_with(buf: &Buffer, needle: &str) -> u16 {
+    assert_ne!(needle, "");
+    for y in buf.area.top()..buf.area.bottom() {
+        if row_text(buf, y).contains(needle) {
+            return y;
         }
     }
     panic!("missing row containing {needle:?}");
 }
 
-fn assert_token_fg(buf: &Buffer, y: u16, row: &str, token: &str, expected: Color) {
+fn assert_token_fg(buf: &Buffer, y: u16, token: &str, expected: Color) {
+    assert_ne!(token, "");
+    assert!(y >= buf.area.top());
+    assert!(y < buf.area.bottom());
+    let mut row = String::new();
+    let mut cell_at_byte: Vec<(usize, u16)> = Vec::with_capacity(usize::from(buf.area.width));
+    for x in buf.area.left()..buf.area.right() {
+        cell_at_byte.push((row.len(), x));
+        row.push_str(buf[(x, y)].symbol());
+    }
     let byte_start = row
         .find(token)
         .unwrap_or_else(|| panic!("missing token {token:?} in row:\n{row}"));
-    let col_start = row[..byte_start].chars().count() as u16;
-    for (offset, ch) in token.chars().enumerate() {
-        let x = col_start + offset as u16;
+    assert_eq!(
+        row.rfind(token),
+        Some(byte_start),
+        "ambiguous token {token:?} appears multiple times in row:\n{row}"
+    );
+    let byte_end = byte_start + token.len();
+    let matched: Vec<u16> = cell_at_byte
+        .iter()
+        .filter_map(|&(byte, x)| (byte >= byte_start && byte < byte_end).then_some(x))
+        .collect();
+    let rebuilt: String = matched.iter().map(|&x| buf[(x, y)].symbol()).collect();
+    assert_eq!(
+        rebuilt, token,
+        "matched cells drifted for {token:?} in row:\n{row}"
+    );
+    for x in matched {
         assert_eq!(
             buf[(x, y)].fg,
             expected,
-            "unexpected fg for {token:?} char {ch:?} at ({x},{y}) in row:\n{row}"
+            "unexpected fg for {token:?} cell {:?} at ({x},{y}) in row:\n{row}",
+            buf[(x, y)].symbol()
         );
     }
 }
@@ -1630,6 +1657,30 @@ fn barless_machine_gauge_labels_follow_meter_pressure_colors() {
             moonlight::RED,
             moonlight::RED,
         ),
+        (
+            "mixed-crit-norm-warn",
+            Use {
+                cpu: permille(950),
+                memory: permille(794),
+                disk: Some(permille(800)),
+            },
+            ("95%", "79%", "80%"),
+            moonlight::RED,
+            moonlight::MUTE,
+            moonlight::YELLOW,
+        ),
+        (
+            "mixed-norm-warn-crit",
+            Use {
+                cpu: permille(430),
+                memory: permille(944),
+                disk: Some(permille(950)),
+            },
+            ("43%", "94%", "95%"),
+            moonlight::MUTE,
+            moonlight::YELLOW,
+            moonlight::RED,
+        ),
     ];
 
     let layouts = [
@@ -1639,7 +1690,7 @@ fn barless_machine_gauge_labels_follow_meter_pressure_colors() {
         ("compact", 48u16, 26u16, false, false),
     ];
 
-    for (tier, used, (cpu_pct, mem_pct, disk_pct), cpu_col, mem_col, disk_col) in cases {
+    for (tier, used, (cpu_pct, mem_pct, disk_pct), cpu_colour, mem_colour, disk_colour) in cases {
         let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
         board.machines[0].1.used = Some(used);
         board.machines[0].1.samples = vec![used, used];
@@ -1649,7 +1700,8 @@ fn barless_machine_gauge_labels_follow_meter_pressure_colors() {
         for (layout_name, width, height, has_bars, has_spark) in layouts {
             let buf = screen_buffer(&mut pane, width, height, true);
             moonlight::assert_buffer_contrast(&buf, &format!("{tier}-{layout_name}"));
-            let (y, row) = find_row_with(&buf, "● box");
+            let y = find_row_with(&buf, "● box");
+            let row = row_text(&buf, y);
 
             assert_eq!(row.contains('▕'), has_bars, "{tier} {layout_name}:\n{row}");
             assert_eq!(
@@ -1658,15 +1710,23 @@ fn barless_machine_gauge_labels_follow_meter_pressure_colors() {
                 "{tier} {layout_name}:\n{row}"
             );
 
-            let expected_cpu_label = if has_bars { moonlight::MUTE } else { cpu_col };
-            let expected_mem_label = if has_bars { moonlight::MUTE } else { mem_col };
+            let expected_cpu_label = if has_bars {
+                moonlight::MUTE
+            } else {
+                cpu_colour
+            };
+            let expected_mem_label = if has_bars {
+                moonlight::MUTE
+            } else {
+                mem_colour
+            };
 
-            assert_token_fg(&buf, y, &row, "cpu", expected_cpu_label);
-            assert_token_fg(&buf, y, &row, "mem", expected_mem_label);
-            assert_token_fg(&buf, y, &row, "disk", disk_col);
-            assert_token_fg(&buf, y, &row, cpu_pct, moonlight::TEXT);
-            assert_token_fg(&buf, y, &row, mem_pct, moonlight::TEXT);
-            assert_token_fg(&buf, y, &row, disk_pct, moonlight::TEXT);
+            assert_token_fg(&buf, y, "cpu", expected_cpu_label);
+            assert_token_fg(&buf, y, "mem", expected_mem_label);
+            assert_token_fg(&buf, y, "disk", disk_colour);
+            assert_token_fg(&buf, y, cpu_pct, moonlight::TEXT);
+            assert_token_fg(&buf, y, mem_pct, moonlight::TEXT);
+            assert_token_fg(&buf, y, disk_pct, moonlight::TEXT);
         }
     }
 
@@ -1678,16 +1738,32 @@ fn barless_machine_gauge_labels_follow_meter_pressure_colors() {
     });
     let mut pane = DashboardPane::default();
     pane.show(Arc::new(board));
+    for _ in 0..5 {
+        assert_eq!(
+            pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+            DashboardAction::Redraw
+        );
+    }
+    assert_eq!(pane.focused_section(), Section::Machines);
 
     for (width, height) in [(68u16, 26u16), (48u16, 26u16)] {
         let buf = screen_buffer(&mut pane, width, height, true);
-        moonlight::assert_buffer_contrast(&buf, "no-disk");
-        let (y, row) = find_row_with(&buf, "● box");
+        moonlight::assert_buffer_contrast(&buf, "no-disk-focused");
+        let y = find_row_with(&buf, "● box");
+        let row = row_text(&buf, y);
+        assert!(
+            row.contains('▸'),
+            "focused machine row should be active:\n{row}"
+        );
+        assert!(
+            (buf.area.left()..buf.area.right()).any(|x| buf[(x, y)].bg == moonlight::SURFACE),
+            "focused machine row should paint on SURFACE:\n{row}"
+        );
         assert!(!row.contains("disk"), "{row}");
-        assert_token_fg(&buf, y, &row, "cpu", moonlight::RED);
-        assert_token_fg(&buf, y, &row, "mem", moonlight::YELLOW);
-        assert_token_fg(&buf, y, &row, "96%", moonlight::TEXT);
-        assert_token_fg(&buf, y, &row, "82%", moonlight::TEXT);
+        assert_token_fg(&buf, y, "cpu", moonlight::RED);
+        assert_token_fg(&buf, y, "mem", moonlight::YELLOW);
+        assert_token_fg(&buf, y, "96%", moonlight::TEXT);
+        assert_token_fg(&buf, y, "82%", moonlight::TEXT);
     }
 }
 
