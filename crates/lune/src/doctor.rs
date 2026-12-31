@@ -4,6 +4,7 @@ use std::io;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::thread;
 use std::time::Duration;
 
 use luned::mcp::{
@@ -23,6 +24,39 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const GH_HOSTNAME: &str = "github.com";
 
 const GH_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+const FIXED_CHECK_COUNT: usize = 8;
+
+const CHECK_COUNT: usize = FIXED_CHECK_COUNT + Harness::ALL.len();
+
+const CONCURRENT_PROBE_COUNT: usize = 6 + Harness::ALL.len();
+
+const _: () = assert!(!PROBE_TIMEOUT.is_zero());
+const _: () = assert!(!GH_AUTH_TIMEOUT.is_zero());
+const _: () = assert!(CHECK_COUNT > FIXED_CHECK_COUNT);
+const _: () = assert!(CHECK_COUNT == CONCURRENT_PROBE_COUNT + 2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Requirement {
+    Required,
+    Optional,
+}
+
+impl Requirement {
+    const fn failure_status(self) -> Status {
+        match self {
+            Requirement::Required => Status::Fail,
+            Requirement::Optional => Status::Warn,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BinaryProbe {
+    program: &'static str,
+    requirement: Requirement,
+    missing_detail: &'static str,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -65,69 +99,116 @@ pub fn run(folder: &Path) -> ExitCode {
     exit_code(&checks)
 }
 
-fn collect(folder: &Path) -> Vec<Check> {
-    let mut checks = Vec::new();
-    checks.push(probe_binary(
-        "git",
-        &["--version"],
-        PROBE_TIMEOUT,
-        true,
-        "not found in PATH (required)",
-    ));
-    let gh = probe_binary(
-        "gh",
-        &["--version"],
-        PROBE_TIMEOUT,
-        false,
-        "not found in PATH (optional; needed for GitHub pull requests and issues)",
-    );
-    let gh_ok = gh.status == Status::Pass;
-    checks.push(gh);
-    checks.push(if gh_ok {
-        probe_gh_auth(GH_AUTH_TIMEOUT)
-    } else {
-        Check::new("gh auth", Status::Warn, "skipped (gh unavailable)")
-    });
-    checks.push(probe_binary(
-        "zoxide",
-        &["--version"],
-        PROBE_TIMEOUT,
-        false,
-        "not found in PATH (optional; needed for directory discovery)",
-    ));
-    checks.push(probe_binary(
-        "eza",
-        &["--version"],
-        PROBE_TIMEOUT,
-        false,
-        "not found in PATH (optional; needed for directory listing)",
-    ));
-    for harness in Harness::ALL {
-        let program = agents::name(harness);
-        checks.push(probe_binary(
-            program,
-            &["--version"],
-            PROBE_TIMEOUT,
-            false,
-            "not found in PATH (optional agent harness)",
-        ));
-    }
-    let (luned_check, daemon_pid) = check_luned(folder);
-    checks.push(luned_check);
-    checks.push(check_mux(folder));
-    checks.push(check_mcp(daemon_pid));
-    checks
+fn collect(folder: &Path) -> [Check; CHECK_COUNT] {
+    collect_with(
+        &|probe| probe_binary(probe, &["--version"], PROBE_TIMEOUT),
+        &|| probe_gh_auth(GH_AUTH_TIMEOUT),
+        &|| check_luned(folder),
+        &|| check_mux(folder),
+        &check_mcp,
+    )
 }
 
-fn probe_binary(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-    required: bool,
-    missing_detail: &str,
-) -> Check {
-    let failure = if required { Status::Fail } else { Status::Warn };
-    let mut command = Command::new(program);
+fn collect_with(
+    probe_binary: &(impl Fn(BinaryProbe) -> Check + Sync),
+    probe_gh_auth: &(impl Fn() -> Check + Sync),
+    probe_luned: &(impl Fn() -> (Check, Option<PeerPid>) + Sync),
+    probe_mux: &(impl Fn() -> Check + Sync),
+    probe_mcp: &(impl Fn(Option<PeerPid>) -> Check + Sync),
+) -> [Check; CHECK_COUNT] {
+    thread::scope(|scope| {
+        let git = scope.spawn(|| {
+            probe_binary(BinaryProbe {
+                program: "git",
+                requirement: Requirement::Required,
+                missing_detail: "not found in PATH (required)",
+            })
+        });
+        let gh_chain = scope.spawn(|| {
+            let gh = probe_binary(BinaryProbe {
+                program: "gh",
+                requirement: Requirement::Optional,
+                missing_detail:
+                    "not found in PATH (optional; needed for GitHub pull requests and issues)",
+            });
+            let auth = if gh.status == Status::Pass {
+                probe_gh_auth()
+            } else {
+                Check::new("gh auth", Status::Warn, "skipped (gh unavailable)")
+            };
+            (gh, auth)
+        });
+        let zoxide = scope.spawn(|| {
+            probe_binary(BinaryProbe {
+                program: "zoxide",
+                requirement: Requirement::Optional,
+                missing_detail: "not found in PATH (optional; needed for directory discovery)",
+            })
+        });
+        let eza = scope.spawn(|| {
+            probe_binary(BinaryProbe {
+                program: "eza",
+                requirement: Requirement::Optional,
+                missing_detail: "not found in PATH (optional; needed for directory listing)",
+            })
+        });
+        let harnesses = Harness::ALL.map(|harness| {
+            scope.spawn(move || {
+                probe_binary(BinaryProbe {
+                    program: agents::name(harness),
+                    requirement: Requirement::Optional,
+                    missing_detail: "not found in PATH (optional agent harness)",
+                })
+            })
+        });
+        let luned_chain = scope.spawn(|| {
+            let (luned_check, daemon_pid) = probe_luned();
+            let mcp_check = probe_mcp(daemon_pid);
+            (luned_check, mcp_check)
+        });
+        let mux = scope.spawn(probe_mux);
+
+        let git_check = join_probe(git);
+        let (gh_check, auth_check) = join_probe(gh_chain);
+        let zoxide_check = join_probe(zoxide);
+        let eza_check = join_probe(eza);
+        let harness_checks = harnesses.map(join_probe);
+        let (luned_check, mcp_check) = join_probe(luned_chain);
+        let mux_check = join_probe(mux);
+
+        let mut checks = [git_check, gh_check, auth_check, zoxide_check, eza_check]
+            .into_iter()
+            .chain(harness_checks)
+            .chain([luned_check, mux_check, mcp_check]);
+        let collected = std::array::from_fn(|_| {
+            checks
+                .next()
+                .expect("doctor probe count matches CHECK_COUNT")
+        });
+        assert!(
+            checks.next().is_none(),
+            "every doctor probe is included in the report"
+        );
+        collected
+    })
+}
+
+fn join_probe<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
+    match handle.join() {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn probe_binary(probe: BinaryProbe, args: &[&str], timeout: Duration) -> Check {
+    assert!(!probe.program.is_empty(), "binary probe requires a program");
+    assert!(
+        !probe.missing_detail.is_empty(),
+        "binary probe requires a missing detail"
+    );
+    assert!(!timeout.is_zero(), "binary probe timeout must be non-zero");
+    let failure = probe.requirement.failure_status();
+    let mut command = Command::new(probe.program);
     command.args(args);
     match program::run(&mut command, timeout) {
         Ok(Ran::Ended {
@@ -138,7 +219,7 @@ fn probe_binary(
             let detail = version_line(&stdout)
                 .or_else(|| version_line(&stderr))
                 .unwrap_or_else(|| "available".to_owned());
-            Check::new(program, Status::Pass, detail)
+            Check::new(probe.program, Status::Pass, detail)
         }
         Ok(Ran::Ended {
             status,
@@ -148,13 +229,13 @@ fn probe_binary(
             let detail = first_line(&stderr)
                 .or_else(|| first_line(&stdout))
                 .unwrap_or_else(|| format!("exited with {status}"));
-            Check::new(program, failure, detail)
+            Check::new(probe.program, failure, detail)
         }
-        Ok(Ran::Stuck) => Check::new(program, failure, "timed out"),
+        Ok(Ran::Stuck) => Check::new(probe.program, failure, "timed out"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Check::new(program, failure, missing_detail)
+            Check::new(probe.program, failure, probe.missing_detail)
         }
-        Err(error) => Check::new(program, failure, error.to_string()),
+        Err(error) => Check::new(probe.program, failure, error.to_string()),
     }
 }
 
@@ -176,24 +257,27 @@ fn probe_gh_auth(timeout: Duration) -> Check {
     }
 }
 
-fn check_luned(folder: &Path) -> (Check, Option<u32>) {
+fn check_luned(folder: &Path) -> (Check, Option<PeerPid>) {
     let tasks = luned::tasks::shared();
     match tasks.block_on(daemon::info(folder)) {
         Ok(info) => {
             let pid = PeerPid::new(info.pid);
-            let daemon_pid = pid.map(|_| info.pid);
             let check =
                 match release::of(&info.version, info.built, info.protocol, info.protocol_min) {
                     release::Of::Compatible(peer) => {
-                        let pid = pid.map_or_default(|pid| format!(", pid {pid}"));
-                        Check::new("luned", Status::Pass, format!("running ({peer}{pid})"))
+                        let pid_suffix = pid.map_or_default(|pid| format!(", pid {pid}"));
+                        Check::new(
+                            "luned",
+                            Status::Pass,
+                            format!("running ({peer}{pid_suffix})"),
+                        )
                     }
                     release::Of::Incompatible(build) => {
                         let status = incompatible(build.side());
                         Check::new("luned", status, Incompatible::of(build, pid).to_string())
                     }
                 };
-            (check, daemon_pid)
+            (check, pid)
         }
         Err(Unreached::NoneRuns(path)) => (
             Check::new(
@@ -210,9 +294,9 @@ fn check_luned(folder: &Path) -> (Check, Option<u32>) {
     }
 }
 
-fn check_mcp(daemon_pid: Option<u32>) -> Check {
+fn check_mcp(daemon_pid: Option<PeerPid>) -> Check {
     let config_path = default_config_path();
-    let daemon_env = daemon_pid.and_then(read_process_env);
+    let daemon_env = daemon_pid.map(PeerPid::get).and_then(read_process_env);
     let current_env = |name: &str| std::env::var(name).ok();
     let daemon_lookup = daemon_env
         .as_ref()
@@ -396,6 +480,8 @@ mod tests {
     use std::fs;
     use std::os::unix::net::UnixListener;
     use std::process::ExitCode;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Barrier, Mutex};
 
     use super::*;
 
@@ -445,11 +531,27 @@ mod tests {
     #[test]
     fn probe_binary_distinguishes_required_and_optional_missing_tools() {
         let missing = "lune-doctor-definitely-missing-binary-xyz";
-        let required = probe_binary(missing, &["--version"], PROBE_TIMEOUT, true, "missing req");
+        let required = probe_binary(
+            BinaryProbe {
+                program: missing,
+                requirement: Requirement::Required,
+                missing_detail: "missing req",
+            },
+            &["--version"],
+            PROBE_TIMEOUT,
+        );
         assert_eq!(required.status, Status::Fail);
         assert_eq!(required.detail, "missing req");
 
-        let optional = probe_binary(missing, &["--version"], PROBE_TIMEOUT, false, "missing opt");
+        let optional = probe_binary(
+            BinaryProbe {
+                program: missing,
+                requirement: Requirement::Optional,
+                missing_detail: "missing opt",
+            },
+            &["--version"],
+            PROBE_TIMEOUT,
+        );
         assert_eq!(optional.status, Status::Warn);
         assert_eq!(optional.detail, "missing opt");
     }
@@ -587,5 +689,95 @@ mod tests {
         let warn_only = check_mcp_with(Some(&config_path), &empty_env, Some(&ok_env));
         assert_eq!(warn_only.status, Status::Warn, "{warn_only:?}");
         assert!(!warn_only.detail.contains("ghp_secret_value"));
+    }
+
+    #[test]
+    fn collect_runs_independent_probe_chains_concurrently_and_preserves_order() {
+        let barrier = Barrier::new(CONCURRENT_PROBE_COUNT);
+        let gh_auth_called = AtomicBool::new(false);
+        let expected_pid = PeerPid::new(4242).expect("valid test pid");
+        let mcp_pid = Mutex::new(None);
+
+        let checks = collect_with(
+            &|probe| {
+                let expected_requirement = if probe.program == "git" {
+                    Requirement::Required
+                } else {
+                    Requirement::Optional
+                };
+                assert_eq!(probe.requirement, expected_requirement);
+                barrier.wait();
+                Check::new(probe.program, Status::Pass, format!("ok {}", probe.program))
+            },
+            &|| {
+                gh_auth_called.store(true, Ordering::SeqCst);
+                Check::new("gh auth", Status::Pass, "logged in")
+            },
+            &|| {
+                barrier.wait();
+                (
+                    Check::new("luned", Status::Pass, "running"),
+                    Some(expected_pid),
+                )
+            },
+            &|| {
+                barrier.wait();
+                Check::new("lune-mux", Status::Pass, "running")
+            },
+            &|daemon_pid| {
+                *mcp_pid.lock().expect("lock mcp_pid") = daemon_pid;
+                Check::new("mcp", Status::Pass, "ready")
+            },
+        );
+
+        let names: Vec<&str> = checks.iter().map(|check| check.name.as_str()).collect();
+        let mut expected = vec!["git", "gh", "gh auth", "zoxide", "eza"];
+        expected.extend(Harness::ALL.into_iter().map(agents::name));
+        expected.extend(["luned", "lune-mux", "mcp"]);
+
+        assert_eq!(names.len(), CHECK_COUNT);
+        assert_eq!(names, expected);
+        assert!(gh_auth_called.load(Ordering::SeqCst));
+        assert_eq!(*mcp_pid.lock().expect("lock mcp_pid"), Some(expected_pid));
+    }
+
+    #[test]
+    fn collect_skips_gh_auth_when_gh_fails_and_passes_missing_pid_to_mcp() {
+        let gh_auth_called = AtomicBool::new(false);
+        let initial_pid = PeerPid::new(9999).expect("valid test pid");
+        let mcp_pid = Mutex::new(Some(initial_pid));
+
+        let checks = collect_with(
+            &|probe| {
+                if probe.program == "gh" {
+                    Check::new("gh", Status::Warn, probe.missing_detail)
+                } else {
+                    Check::new(probe.program, Status::Pass, "ok")
+                }
+            },
+            &|| {
+                gh_auth_called.store(true, Ordering::SeqCst);
+                Check::new("gh auth", Status::Pass, "logged in")
+            },
+            &|| (Check::new("luned", Status::Warn, "not running"), None),
+            &|| Check::new("lune-mux", Status::Warn, "not running"),
+            &|daemon_pid| {
+                *mcp_pid.lock().expect("lock mcp_pid") = daemon_pid;
+                Check::new("mcp", Status::Pass, "no MCP servers configured")
+            },
+        );
+
+        assert!(!gh_auth_called.load(Ordering::SeqCst));
+        assert_eq!(checks[1].name, "gh");
+        assert_eq!(checks[1].status, Status::Warn);
+        assert_eq!(
+            checks[2],
+            Check::new("gh auth", Status::Warn, "skipped (gh unavailable)")
+        );
+        let tail = &checks[CHECK_COUNT - 3..];
+        assert_eq!(tail[0].name, "luned");
+        assert_eq!(tail[1].name, "lune-mux");
+        assert_eq!(tail[2].name, "mcp");
+        assert_eq!(*mcp_pid.lock().expect("lock mcp_pid"), None);
     }
 }
