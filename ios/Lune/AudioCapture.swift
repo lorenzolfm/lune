@@ -171,7 +171,7 @@ nonisolated final class AudioCapture: @unchecked Sendable {
     private static func liveStart(onEvent: @escaping EventHandler) throws -> CaptureHandle {
         let recognizer = try makeRecognizer()
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+        try configure(session)
         try session.setActive(true, options: .notifyOthersOnDeactivation)
         do {
             let active = try startCapture(recognizer: recognizer, onEvent: onEvent)
@@ -184,6 +184,11 @@ nonisolated final class AudioCapture: @unchecked Sendable {
             RunningCapture.deactivateSession()
             throw error
         }
+    }
+
+    static func configure(_ session: AVAudioSession) throws {
+        try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
     }
 
     private static func startCapture(

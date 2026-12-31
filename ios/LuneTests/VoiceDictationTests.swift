@@ -47,6 +47,7 @@ struct VoiceDictationTests {
         await waitUntil { dictation.notice != nil }
         #expect(!dictation.isActive)
         #expect(dictation.notice == refusal)
+        #expect(dictation.sensoryCue.kind == .error)
 
         dictation.clearNotice()
         #expect(dictation.notice == nil)
@@ -73,13 +74,16 @@ struct VoiceDictationTests {
         dictation.toggle(into: outbox, announcements: bus)
         await waitUntil { !offMain.withLock { $0.isEmpty } }
         #expect(dictation.state == .starting)
+        #expect(dictation.sensoryCue == DictationSensoryCue())
 
         releaseStart.signal()
         await waitUntil { dictation.isListening }
         #expect(dictation.isListening)
+        #expect(dictation.sensoryCue.kind == .listening)
 
         dictation.stop()
         #expect(dictation.state == .idle)
+        #expect(dictation.sensoryCue.kind == .stopped)
 
         releaseStop.signal()
         await drain(queue)
@@ -389,6 +393,7 @@ extension VoiceDictationTests {
 
         #expect(outbox.typed == "hello world")
         #expect(dictation.notice == DictationNotice(message: "Dictation stopped: gone"))
+        #expect(dictation.sensoryCue.kind == .error)
         #expect(stopCount.withLock { $0 } == 1)
     }
 }

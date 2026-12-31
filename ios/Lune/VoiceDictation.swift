@@ -12,6 +12,22 @@ nonisolated struct DictationNotice: Equatable, Sendable {
     var opensSettings = false
 }
 
+struct DictationSensoryCue: Equatable {
+    enum Kind: Equatable {
+        case listening, stopped, error
+    }
+
+    private(set) var count: UInt64 = 0
+    private(set) var kind: Kind?
+
+    init() {}
+
+    mutating func fire(_ kind: Kind) {
+        count &+= 1
+        self.kind = kind
+    }
+}
+
 private struct DictationAnnouncements {
     let bus: AnnouncementBus
     let surface: UUID?
@@ -49,6 +65,7 @@ final class VoiceDictation {
     private let requestMicrophone: @Sendable () async -> Bool
     private var phase: Phase = .idle(notice: nil)
     private var nextSessionID: UInt64 = 0
+    private(set) var sensoryCue = DictationSensoryCue()
 
     init(
         capture: AudioCapture = AudioCapture(),
@@ -156,6 +173,7 @@ final class VoiceDictation {
         precondition(isActive)
         phase = .idle(notice: notice)
         assert(!isActive)
+        sensoryCue.fire(.error)
         announcements.post(Spoken(notice.message))
     }
 
@@ -181,6 +199,7 @@ final class VoiceDictation {
             }
             phase = .listening(id: sessionID, baseText: outbox.typed, announcements: announcements)
             precondition(isListening)
+            sensoryCue.fire(.listening)
             announcements.post(Spoken("Dictation listening"))
             for event in early { handle(event, sessionID: sessionID, into: outbox) }
         } catch {
@@ -264,6 +283,7 @@ final class VoiceDictation {
         }
         phase = .idle(notice: notice)
         assert(!isActive)
+        sensoryCue.fire(notice == nil ? .stopped : .error)
         announcements.post(Spoken(notice?.message ?? "Dictation stopped"))
     }
 }

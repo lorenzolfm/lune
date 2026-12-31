@@ -13,9 +13,7 @@ nonisolated final class AskListener {
         sending = nil
     }
 
-    deinit {
-        cancelAll()
-    }
+    deinit { cancelAll() }
 }
 
 enum TalkPollKey: Equatable {
@@ -392,5 +390,6 @@ struct AskComposer: View {
                 .foregroundStyle(Palette.red)
                 .touchTarget()
         }
+        .accessibilityHint("Stops the current turn")
     }
 }
