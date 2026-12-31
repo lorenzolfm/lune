@@ -39803,7 +39803,10 @@ diff --git a/src/lib.rs b/src/lib.rs
         app.handle_at(Event::Input(Input::Paste("three".to_owned())), now);
         press(&mut app, KeyCode::Char(' '));
         let screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
-        assert!(screen.contains("/three _"), "Space is typed: {screen}");
+        assert!(
+            screen.contains("/three   (0 matches)") && !screen.contains("/three _"),
+            "Space is typed: {screen}"
+        );
         press(&mut app, KeyCode::Backspace);
         press(&mut app, KeyCode::Enter);
         let screen = painted_text(&painted_buffer(&mut app, 140, 28, now)).join("\n");
