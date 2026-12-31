@@ -3155,15 +3155,16 @@ pub fn stack_batch_checked(
         return Ok(BatchStackOutcome::SoloFallback);
     }
 
-    let base_name = leader_snap.base_name;
     let remote = match remote_for_pull(leader_dir, leader_pr) {
         Ok(remote) => remote,
         Err(why) => return Ok(BatchStackOutcome::Failed(why)),
     };
-    if let Err(why) = links::sync::fetch(leader_dir, &remote, &base_name, BATCH_FETCH_LIMIT) {
+    if let Err(why) =
+        links::sync::fetch(leader_dir, &remote, leader_base.as_str(), BATCH_FETCH_LIMIT)
+    {
         return Ok(BatchStackOutcome::Failed(why));
     }
-    let onto_ref = format!("refs/remotes/{remote}/{base_name}");
+    let onto_ref = format!("refs/remotes/{remote}/{leader_base}");
     let onto_oid = match git::commit_oid(leader_dir, &onto_ref) {
         Ok(Some(oid)) => oid,
         Ok(None) => {
@@ -3196,40 +3197,55 @@ pub fn stack_batch_checked(
         leader_dir,
         leader_common: &leader_common,
         leader_pr,
-        base_name: &base_name,
+        base_branch: &leader_base,
         onto_oid: &onto_oid,
         cache_max_age,
     };
     let preflights = preflight_batch_riders(riders, &context);
+    assert_eq!(
+        preflights.len(),
+        riders.len(),
+        "every candidate rider produces one preflight outcome"
+    );
 
     let mut included = Vec::new();
     let mut excluded = Vec::new();
     let mut seen_prs = BTreeSet::new();
     seen_prs.insert(leader_pr.number());
 
-    for preflight in preflights {
+    for ((worktree, _), preflight) in riders.iter().zip(preflights) {
         let ready = match preflight {
             RiderPreflight::Ready(ready) => ready,
-            RiderPreflight::Excluded { worktree, note } => {
+            RiderPreflight::Excluded { note } => {
                 if let Some(note) = note {
+                    assert!(!note.is_empty(), "exclusion diagnostic note is non-empty");
                     log::say(&note);
                 }
-                excluded.push(worktree);
+                excluded.push(*worktree);
                 continue;
             }
             RiderPreflight::RateLimited(hit) => return Err(hit),
         };
+        assert_ne!(
+            ready.pr.number(),
+            leader_pr.number(),
+            "ready rider pull request is distinct from leader pull request"
+        );
+        assert_ne!(
+            ready.merge_base, ready.tip,
+            "ready rider has commits beyond merge base"
+        );
         if seen_prs.contains(&ready.pr.number()) {
-            excluded.push(ready.worktree);
+            excluded.push(*worktree);
             continue;
         }
         let Ok(Some(rider_tree)) = git::merge_tree(leader_dir, &ready.merge_base, &acc, &ready.tip)
         else {
-            excluded.push(ready.worktree);
+            excluded.push(*worktree);
             continue;
         };
-        let rider_msg = batch_commit_message(&ready.dir, &ready.tip, &ready.pr);
-        let next_commit = match git::commit_tree(leader_dir, &rider_tree, &acc, &rider_msg) {
+        let rider_message = batch_commit_message(&ready.dir, &ready.tip, &ready.pr);
+        let next_commit = match git::commit_tree(leader_dir, &rider_tree, &acc, &rider_message) {
             Ok(oid) => oid,
             Err(why) => return Ok(BatchStackOutcome::Failed(why)),
         };
@@ -3237,14 +3253,14 @@ pub fn stack_batch_checked(
         seen_prs.insert(ready.pr.number());
         included.push((
             StackedMember {
-                worktree: ready.worktree,
+                worktree: *worktree,
                 pr: ready.pr,
             },
             LandingCheckout {
                 location: CheckoutLocation {
                     folder: ready.dir,
                     common_dir: leader_common.clone(),
-                    branch: ready.branch,
+                    branch: ready.branch.0,
                 },
                 head: ready.head,
             },
@@ -3305,15 +3321,14 @@ struct RiderPreflightContext<'a> {
     leader_dir: &'a Dir,
     leader_common: &'a git::OsDir,
     leader_pr: &'a PullPage,
-    base_name: &'a str,
+    base_branch: &'a ShortBranch,
     onto_oid: &'a GitOid,
     cache_max_age: Option<Duration>,
 }
 
 struct ReadyRider {
-    worktree: WorktreeId,
     dir: Dir,
-    branch: ShortBranch,
+    branch: NonDefaultBranch,
     head: GitOid,
     tip: GitOid,
     merge_base: GitOid,
@@ -3322,35 +3337,83 @@ struct ReadyRider {
 
 enum RiderPreflight {
     Ready(ReadyRider),
-    Excluded {
-        worktree: WorktreeId,
-        note: Option<String>,
-    },
+    Excluded { note: Option<String> },
     RateLimited(RateLimitHit),
 }
 
-enum PreflightTask<'scope> {
-    Running {
-        worktree: WorktreeId,
-        handle: ContainedIn<'scope, RiderPreflight>,
-    },
-    Done(RiderPreflight),
+enum BatchRiderTask<'scope, Output> {
+    Running(ContainedIn<'scope, Output>),
+    Inline,
 }
 
-enum CloseTask<'scope> {
-    Running(ContainedIn<'scope, Result<(), GitHubError>>),
-    Done(Result<(), GitHubError>),
+fn run_batch_rider_tasks<Item: Sync, Output: Send>(
+    items: &[Item],
+    worker_name: &str,
+    run: impl Fn(&Item) -> Output + Sync,
+    on_panic: impl Fn(&Item) -> Output,
+) -> Vec<Output> {
+    assert!(
+        !items.is_empty(),
+        "batch rider fan-out has at least one rider"
+    );
+    assert!(
+        items.len() < LAND_BATCH_MAX,
+        "batch rider fan-out stays within LAND_BATCH_MAX"
+    );
+    assert!(
+        !worker_name.is_empty(),
+        "batch rider worker name is non-empty"
+    );
+    let results = if let [item] = items {
+        vec![panics::contained(|| run(item)).unwrap_or_else(|Panicked| on_panic(item))]
+    } else {
+        let run_ref = &run;
+        thread::scope(|scope| {
+            let mut tasks = Vec::with_capacity(items.len());
+            for item in items {
+                let named = thread::Builder::new().name(worker_name.to_owned());
+                match panics::spawn_in(named, scope, move || run_ref(item)) {
+                    Ok(handle) => tasks.push(BatchRiderTask::Running(handle)),
+                    Err(error) => {
+                        log::say(&format!(
+                            "flows: could not spawn {worker_name} worker ({error}); running inline"
+                        ));
+                        tasks.push(BatchRiderTask::Inline);
+                    }
+                }
+            }
+            assert_eq!(
+                tasks.len(),
+                items.len(),
+                "every batch rider is scheduled once"
+            );
+            tasks
+                .into_iter()
+                .zip(items)
+                .map(|(task, item)| match task {
+                    BatchRiderTask::Running(handle) => {
+                        handle.join().unwrap_or_else(|Panicked| on_panic(item))
+                    }
+                    BatchRiderTask::Inline => {
+                        panics::contained(|| run(item)).unwrap_or_else(|Panicked| on_panic(item))
+                    }
+                })
+                .collect()
+        })
+    };
+    assert_eq!(
+        results.len(),
+        items.len(),
+        "every batch rider produces one outcome"
+    );
+    results
 }
 
 fn preflight_batch_rider(
-    rider_wt: WorktreeId,
     rider_dir_result: &Result<Dir, String>,
     context: &RiderPreflightContext<'_>,
 ) -> RiderPreflight {
-    let excluded = |note: Option<String>| RiderPreflight::Excluded {
-        worktree: rider_wt,
-        note,
-    };
+    let excluded = |note: Option<String>| RiderPreflight::Excluded { note };
     let Ok(rider_dir) = rider_dir_result else {
         return excluded(None);
     };
@@ -3358,28 +3421,31 @@ fn preflight_batch_rider(
     let rebasing = git::rebase_in_progress(rider_dir).unwrap_or(true);
     let same_common =
         matches!(git::common(rider_dir), Common::Of(common) if common == *context.leader_common);
-    let Ok(rider_branch) = refuse_default_branch(rider_dir) else {
-        return excluded(None);
-    };
     if !clean || rebasing || !same_common {
         return excluded(None);
     }
-    let rider_snap = match poll_pr_checked(rider_dir, "flows::stack_batch", context.cache_max_age) {
-        Ok(PrPoll::Found(snap)) => snap,
-        Ok(_) | Err(GitHubError::Failed(_)) => return excluded(None),
-        Err(GitHubError::RateLimited(hit)) => return RiderPreflight::RateLimited(hit),
+    let Ok(rider_branch) = refuse_default_branch(rider_dir) else {
+        return excluded(None);
     };
+    let rider_snapshot =
+        match poll_pr_checked(rider_dir, "flows::stack_batch", context.cache_max_age) {
+            Ok(PrPoll::Found(snapshot)) => snapshot,
+            Ok(_) | Err(GitHubError::Failed(_)) => return excluded(None),
+            Err(GitHubError::RateLimited(hit)) => return RiderPreflight::RateLimited(hit),
+        };
     let merge_state_ok = matches!(
-        rider_snap.merge_state,
+        rider_snapshot.merge_state,
         MergeStateStatus::Clean | MergeStateStatus::HasHooks | MergeStateStatus::Behind
     );
-    let checks_ok = rider_snap.checks.is_some_and(|checks| checks.failed == 0);
-    if rider_snap.state != PrState::Open
-        || !rider_snap.url.same_repository(context.leader_pr)
-        || rider_snap.base_name != context.base_name
+    let checks_ok = rider_snapshot
+        .checks
+        .is_some_and(|checks| checks.failed == 0);
+    if rider_snapshot.state != PrState::Open
+        || !rider_snapshot.url.same_repository(context.leader_pr)
+        || rider_snapshot.base_name != context.base_branch.as_str()
         || !merge_state_ok
         || !checks_ok
-        || rider_snap.url.number() == context.leader_pr.number()
+        || rider_snapshot.url.number() == context.leader_pr.number()
     {
         return excluded(None);
     }
@@ -3407,26 +3473,26 @@ fn preflight_batch_rider(
         rider_dir,
         rider_branch.as_branch(),
         &rider_tip,
-        &rider_snap.head_oid,
+        &rider_snapshot.head_oid,
     )
     .unwrap_or(false);
     if !remote_integrated {
         return excluded(None);
     }
-    let Ok(rider_mb) = git::merge_base(context.leader_dir, context.onto_oid, &rider_tip) else {
+    let Ok(rider_merge_base) = git::merge_base(context.leader_dir, context.onto_oid, &rider_tip)
+    else {
         return excluded(None);
     };
-    if rider_mb == rider_tip {
+    if rider_merge_base == rider_tip {
         return excluded(None);
     }
     RiderPreflight::Ready(ReadyRider {
-        worktree: rider_wt,
         dir: rider_dir.clone(),
-        branch: rider_branch.0,
+        branch: rider_branch,
         head: rider_head,
         tip: rider_tip,
-        merge_base: rider_mb,
-        pr: rider_snap.url,
+        merge_base: rider_merge_base,
+        pr: rider_snapshot.url,
     })
 }
 
@@ -3434,54 +3500,31 @@ fn preflight_batch_riders(
     riders: &[(WorktreeId, Result<Dir, String>)],
     context: &RiderPreflightContext<'_>,
 ) -> Vec<RiderPreflight> {
-    if let [(rider_wt, rider_dir_result)] = riders {
-        return vec![preflight_batch_rider(*rider_wt, rider_dir_result, context)];
-    }
-    thread::scope(|scope| {
-        let mut tasks = Vec::with_capacity(riders.len());
-        for (rider_wt, rider_dir_result) in riders {
-            let rider_wt = *rider_wt;
-            let named = thread::Builder::new().name("batch-preflight".to_owned());
-            match panics::spawn_in(named, scope, move || {
-                preflight_batch_rider(rider_wt, rider_dir_result, context)
-            }) {
-                Ok(handle) => tasks.push(PreflightTask::Running {
-                    worktree: rider_wt,
-                    handle,
-                }),
-                Err(error) => {
-                    log::say(&format!(
-                        "flows: could not spawn batch-preflight worker ({error}); running inline"
-                    ));
-                    tasks.push(PreflightTask::Done(preflight_batch_rider(
-                        rider_wt,
-                        rider_dir_result,
-                        context,
-                    )));
-                }
-            }
-        }
-        tasks
-            .into_iter()
-            .map(|task| match task {
-                PreflightTask::Running { worktree, handle } => {
-                    handle
-                        .join()
-                        .unwrap_or_else(|Panicked| RiderPreflight::Excluded {
-                            worktree,
-                            note: Some(
-                                "flows: left out of a batch, as rider preflight panicked"
-                                    .to_owned(),
-                            ),
-                        })
-                }
-                PreflightTask::Done(outcome) => outcome,
-            })
-            .collect()
-    })
+    assert!(!riders.is_empty(), "batch preflight has at least one rider");
+    assert!(
+        riders.len() < LAND_BATCH_MAX,
+        "batch preflight stays within LAND_BATCH_MAX"
+    );
+    let outcomes = run_batch_rider_tasks(
+        riders,
+        "batch-preflight",
+        |(_, rider_dir_result)| preflight_batch_rider(rider_dir_result, context),
+        |(worktree, _)| RiderPreflight::Excluded {
+            note: Some(format!(
+                "flows worktree {worktree}: left out of a batch, as rider preflight panicked"
+            )),
+        },
+    );
+    assert_eq!(
+        outcomes.len(),
+        riders.len(),
+        "batch preflight returns one outcome per rider"
+    );
+    outcomes
 }
 
 fn close_batch_rider(dir: &Dir, pr: &PullPage, comment: &str) -> Result<(), GitHubError> {
+    assert!(!comment.is_empty(), "batch close comment is non-empty");
     let mut close = Command::new("gh");
     git::local(
         close
@@ -3507,6 +3550,11 @@ fn close_batch_riders(dir: &Dir, leader_pr: &PullPage, riders: &[StackedMember])
     );
     github::client().invalidate_pull(leader_pr);
     for member in riders {
+        assert_ne!(
+            member.pr.number(),
+            leader_pr.number(),
+            "a batch rider is never the leader pull request"
+        );
         github::client().invalidate_pull(&member.pr);
     }
     if let Some(repo) = github::local_repository(dir) {
@@ -3517,36 +3565,18 @@ fn close_batch_riders(dir: &Dir, leader_pr: &PullPage, riders: &[StackedMember])
         leader_pr.number().get(),
         leader_pr.url()
     );
-    let results: Vec<Result<(), GitHubError>> = if let [member] = riders {
-        vec![close_batch_rider(dir, &member.pr, &comment)]
-    } else {
-        let comment = comment.as_str();
-        thread::scope(|scope| {
-            let mut tasks = Vec::with_capacity(riders.len());
-            for member in riders {
-                let pr = &member.pr;
-                let named = thread::Builder::new().name("batch-close".to_owned());
-                match panics::spawn_in(named, scope, move || close_batch_rider(dir, pr, comment)) {
-                    Ok(handle) => tasks.push(CloseTask::Running(handle)),
-                    Err(error) => {
-                        log::say(&format!(
-                            "flows: could not spawn batch-close worker ({error}); running inline"
-                        ));
-                        tasks.push(CloseTask::Done(close_batch_rider(dir, pr, comment)));
-                    }
-                }
-            }
-            tasks
-                .into_iter()
-                .map(|task| match task {
-                    CloseTask::Running(handle) => handle.join().unwrap_or_else(|Panicked| {
-                        Err(GitHubError::Failed("closing rider panicked".to_owned()))
-                    }),
-                    CloseTask::Done(outcome) => outcome,
-                })
-                .collect()
-        })
-    };
+    let comment = comment.as_str();
+    let results = run_batch_rider_tasks(
+        riders,
+        "batch-close",
+        |member| close_batch_rider(dir, &member.pr, comment),
+        |_| Err(GitHubError::Failed("closing rider panicked".to_owned())),
+    );
+    assert_eq!(
+        results.len(),
+        riders.len(),
+        "every batch rider produces one close result"
+    );
     for (member, result) in riders.iter().zip(results) {
         if let Err(error) = result {
             log::say(&format!(
@@ -8275,5 +8305,27 @@ mod tests {
             stdout.contains("1 passed"),
             "stdout:\n{stdout}\nstderr:\n{stderr}"
         );
+    }
+
+    #[test]
+    fn run_batch_rider_tasks_contains_panics_and_preserves_order() {
+        let single = run_batch_rider_tasks(
+            &[1_u32],
+            "batch-test",
+            |_| -> u32 { panic!("boom") },
+            |item| item * 10,
+        );
+        assert_eq!(single, vec![10]);
+
+        let multi = run_batch_rider_tasks(
+            &[1_u32, 2_u32, 3_u32],
+            "batch-test",
+            |item| {
+                assert_ne!(*item, 2, "rider two panicked");
+                item * 2
+            },
+            |item| item * 100,
+        );
+        assert_eq!(multi, vec![2, 200, 6]);
     }
 }
