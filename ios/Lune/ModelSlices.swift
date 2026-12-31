@@ -1,4 +1,27 @@
+import Foundation
 import LunePhone
+
+enum SeenTerminal: Equatable {
+    case news(Date)
+    case read
+    case unknown
+
+    init(stamp: Stamp?) {
+        if let stamp, stamp.mark.isNews, let since = stamp.since {
+            self = .news(since)
+        } else {
+            self = .read
+        }
+    }
+
+    func visitDate(now: Date = .now) -> Date? {
+        switch self {
+        case .news(let since): since
+        case .read: nil
+        case .unknown: now
+        }
+    }
+}
 
 nonisolated struct IndexedModel: Sendable {
     let model: Model
@@ -288,5 +311,55 @@ nonisolated struct UsageSlice: Equatable, Sendable {
         return lhs.subscriptions == rhs.subscriptions
             && sameAgents(lhs.inbox, rhs.inbox)
             && sameMachines(lhs.machines, rhs.machines)
+    }
+}
+
+@MainActor
+extension IndexedModel {
+    func seenTerminal(at terminal: TerminalKey) -> SeenTerminal {
+        if let agent = agents[terminal.terminalID] {
+            if agent.mark.isNews, let since = agent.since {
+                return .news(since)
+            }
+            return .read
+        }
+        guard let view = terminalView(at: terminal.terminalID) else {
+            return .unknown
+        }
+        return SeenTerminal(stamp: view.stamp)
+    }
+
+    private func terminalView(at target: TerminalID) -> LuneView? {
+        for machine in model.machines where machine.name == target.machine {
+            if let found = IndexedModel.terminalView(at: target, in: machine) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func terminalView(at target: TerminalID, in machine: Machine) -> LuneView? {
+        if let orch = machine.mainOrchestrator, orch.view.key?.terminalID == target {
+            return orch.view
+        }
+        guard case .kept(let projects) = machine.held else { return nil }
+        for project in projects {
+            if let found = terminalView(at: target, in: project) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func terminalView(at target: TerminalID, in project: Project) -> LuneView? {
+        if let orch = project.orchestrator, orch.view.key?.terminalID == target {
+            return orch.view
+        }
+        for worktree in project.holds.worktrees {
+            if let view = worktree.views.first(where: { $0.key?.terminalID == target }) {
+                return view
+            }
+        }
+        return nil
     }
 }

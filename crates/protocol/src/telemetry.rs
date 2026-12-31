@@ -330,6 +330,7 @@ impl AgentUsage {
     }
 
     pub fn rebase(&mut self, offset: crate::clock::ClockOffset) {
+        assert!(self.windows.len() <= USAGE_WINDOWS_MAX);
         if offset.is_zero() {
             return;
         }

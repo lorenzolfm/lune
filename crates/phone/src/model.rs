@@ -1591,14 +1591,6 @@ fn flow_of_row(row: &rows::FlowRow, offset: ClockOffset) -> Flow {
 }
 
 pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, String> {
-    flow_of_rebased(worktree, said, ClockOffset::ZERO)
-}
-
-fn flow_of_rebased(
-    worktree: u64,
-    said: &api::FlowSummary,
-    offset: ClockOffset,
-) -> Result<Flow, String> {
     let owner = WorktreeId::of(said.worktree).ok_or("flow has no worktree")?;
     if owner.get() != worktree {
         return Err(format!(
@@ -1606,7 +1598,7 @@ fn flow_of_rebased(
         ));
     }
     let row = rows::FlowRow::of_api(said)?;
-    Ok(flow_of_row(&row, offset))
+    Ok(flow_of_row(&row, ClockOffset::ZERO))
 }
 
 fn view_of(machine: &str, view: &rows::Terminal, noting: &Noting) -> View {

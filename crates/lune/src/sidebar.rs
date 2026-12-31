@@ -13966,7 +13966,7 @@ impl SidebarState {
         };
         let finished = self.finished.get(&(machine.clone(), key)).copied();
         if self.view_is_dotted(machine, key) {
-            self.news.read(key, finished, now);
+            self.news.read(key, finished);
             assert!(!self.news.is_unread(key), "reading clears the unread mark");
             assert!(!self.news.is_new(key, finished), "reading clears newness");
         } else {

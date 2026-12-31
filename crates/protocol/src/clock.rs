@@ -5,8 +5,15 @@ use prost_types::Timestamp;
 use crate::v1;
 
 const NANOS_PER_SEC: i128 = 1_000_000_000;
+const NANOS_PER_SEC_U128: u128 = 1_000_000_000;
+const NANOS_PER_SEC_I32: i32 = 1_000_000_000;
 
 pub const JITTER_DEADBAND: Duration = Duration::from_secs(2);
+
+const _: () = assert!(NANOS_PER_SEC == 1_000_000_000);
+const _: () = assert!(NANOS_PER_SEC_U128 == 1_000_000_000);
+const _: () = assert!(NANOS_PER_SEC_I32 == 1_000_000_000);
+const _: () = assert!(!JITTER_DEADBAND.is_zero());
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockOffset {
@@ -18,20 +25,24 @@ impl ClockOffset {
 
     #[must_use]
     pub fn between(local_now: SystemTime, server_now: Timestamp) -> Option<Self> {
+        if server_now.seconds < 0 || !(0..NANOS_PER_SEC_I32).contains(&server_now.nanos) {
+            return None;
+        }
         let server = SystemTime::try_from(server_now).ok()?;
+        if server < UNIX_EPOCH {
+            return None;
+        }
         let local_ts = Timestamp::from(local_now);
         let server_ts = Timestamp::from(server);
+        assert!((0..NANOS_PER_SEC_I32).contains(&local_ts.nanos));
+        assert!((0..NANOS_PER_SEC_I32).contains(&server_ts.nanos));
+        assert!(server_ts.seconds >= 0);
         let local_nanos = i128::from(local_ts.seconds) * NANOS_PER_SEC + i128::from(local_ts.nanos);
         let server_nanos =
             i128::from(server_ts.seconds) * NANOS_PER_SEC + i128::from(server_ts.nanos);
         Some(Self {
             nanos: local_nanos - server_nanos,
         })
-    }
-
-    #[must_use]
-    pub const fn from_nanos(nanos: i128) -> Self {
-        Self { nanos }
     }
 
     #[must_use]
@@ -50,13 +61,22 @@ impl ClockOffset {
             return at;
         }
         let magnitude = self.nanos.unsigned_abs();
-        let secs = u64::try_from(magnitude / (NANOS_PER_SEC as u128)).unwrap_or(u64::MAX);
-        let subsec_nanos = (magnitude % (NANOS_PER_SEC as u128)) as u32;
+        assert!(magnitude > 0);
+        let secs = u64::try_from(magnitude / NANOS_PER_SEC_U128).unwrap_or(u64::MAX);
+        let subsec_nanos = u32::try_from(magnitude % NANOS_PER_SEC_U128)
+            .expect("subsecond nanoseconds fit in u32");
         let delta = Duration::new(secs, subsec_nanos);
+        assert!(!delta.is_zero());
         if self.nanos > 0 {
-            at.checked_add(delta).unwrap_or(at)
+            let rebased = at.checked_add(delta).unwrap_or(at);
+            assert!(rebased >= at);
+            rebased
         } else {
-            at.checked_sub(delta).unwrap_or(UNIX_EPOCH)
+            let rebased = at
+                .checked_sub(delta)
+                .map_or(UNIX_EPOCH, |shifted| shifted.max(UNIX_EPOCH));
+            assert!(rebased >= UNIX_EPOCH);
+            rebased
         }
     }
 
@@ -67,7 +87,11 @@ impl ClockOffset {
         let Ok(at) = SystemTime::try_from(*ts) else {
             return;
         };
-        *ts = Timestamp::from(self.rebase_system_time(at));
+        let rebased = self.rebase_system_time(at);
+        *ts = Timestamp::from(rebased);
+        if self.nanos < 0 {
+            assert!(ts.seconds >= 0);
+        }
     }
 
     pub fn rebase_opt_timestamp(self, ts: &mut Option<Timestamp>) {
@@ -93,24 +117,26 @@ impl ClockOffset {
         if self.is_zero() {
             return;
         }
-        for agent in &mut host.agents {
-            self.rebase_opt_timestamp(&mut agent.status_since);
-            self.rebase_opt_timestamp(&mut agent.started_at);
-            for subagent in &mut agent.subagents {
-                self.rebase_opt_timestamp(&mut subagent.status_since);
-            }
-            if let Some(usage) = agent
-                .telemetry
-                .as_mut()
-                .and_then(|telemetry| telemetry.usage.as_mut())
-            {
-                for window in &mut usage.windows {
-                    self.rebase_opt_timestamp(&mut window.resets_at);
-                }
-            }
+        let v1::remote::Host {
+            git_statuses: _,
+            agents,
+            unread: _,
+            pull_requests: _,
+            unread_files: _,
+            sayings: _,
+            projects,
+            id: _,
+            issues: _,
+            watched_reviews: _,
+            needs,
+            restart_notice: _,
+            automations,
+            launch_warnings: _,
+        } = host;
+        for agent in agents {
+            self.rebase_agent(agent);
         }
-        if let Some(v1::projects::Held::Kept(kept)) = host
-            .projects
+        if let Some(v1::projects::Held::Kept(kept)) = projects
             .as_mut()
             .and_then(|projects| projects.held.as_mut())
         {
@@ -129,56 +155,215 @@ impl ClockOffset {
                 }
             }
         }
-        for need in &mut host.needs {
-            self.rebase_opt_timestamp(&mut need.since);
+        for need in needs {
+            let v1::Need {
+                id: _,
+                project: _,
+                what: _,
+                action: _,
+                since,
+            } = need;
+            self.rebase_opt_timestamp(since);
         }
-        for automation in &mut host.automations {
-            self.rebase_opt_timestamp(&mut automation.next_run_at);
-            self.rebase_opt_timestamp(&mut automation.last_run_at);
+        for automation in automations {
+            let v1::AutomationSummary {
+                id: _,
+                name: _,
+                project: _,
+                schedule_label: _,
+                timezone: _,
+                paused: _,
+                next_run_at,
+                last_run_at,
+                last_run_status: _,
+                recent_statuses: _,
+            } = automation;
+            self.rebase_opt_timestamp(next_run_at);
+            self.rebase_opt_timestamp(last_run_at);
+        }
+    }
+
+    fn rebase_agent(self, agent: &mut v1::Agent) {
+        let v1::Agent {
+            pid: _,
+            session_id: _,
+            cwd: _,
+            status: _,
+            status_since,
+            started_at,
+            name: _,
+            entrypoint: _,
+            terminal: _,
+            waiting_for: _,
+            harness: _,
+            topic: _,
+            reported_status: _,
+            status_rung: _,
+            subagents,
+            telemetry,
+            custom_harness: _,
+        } = agent;
+        self.rebase_opt_timestamp(status_since);
+        self.rebase_opt_timestamp(started_at);
+        for subagent in subagents {
+            let v1::Subagent {
+                id: _,
+                phase: _,
+                title: _,
+                status_since,
+            } = subagent;
+            self.rebase_opt_timestamp(status_since);
+        }
+        if let Some(usage) = telemetry
+            .as_mut()
+            .and_then(|telemetry| telemetry.usage.as_mut())
+        {
+            for window in &mut usage.windows {
+                let v1::UsageWindow {
+                    label: _,
+                    used_permille: _,
+                    resets_at,
+                } = window;
+                self.rebase_opt_timestamp(resets_at);
+            }
         }
     }
 
     fn rebase_worktree(self, worktree: &mut v1::Worktree) {
-        self.rebase_opt_timestamp(&mut worktree.used_at);
-        if let Some(flow) = worktree.flow.as_mut() {
-            if let Some(since_secs) = flow.since_secs.as_mut() {
-                *since_secs = self.rebase_unix_secs(*since_secs);
-            }
-            if let Some(v1::flow_summary::Status::Paused(paused)) = flow.status.as_mut()
-                && let Some(resets) = paused.limit_resets_at_secs.as_mut()
-            {
-                *resets = self.rebase_unix_secs(*resets);
-            }
+        let v1::Worktree {
+            id: _,
+            name: _,
+            renamed: _,
+            folder: _,
+            seen: _,
+            terminals,
+            used_at,
+            flow,
+            tabs: _,
+            listed_views: _,
+        } = worktree;
+        self.rebase_opt_timestamp(used_at);
+        if let Some(flow) = flow.as_mut() {
+            self.rebase_flow(flow);
         }
-        for terminal in &mut worktree.terminals {
-            #[expect(
-                deprecated,
-                reason = "rebase legacy shell field if present before or without canonicalization"
-            )]
-            if let Some(shell) = terminal.shell.as_mut() {
-                self.rebase_shell(shell);
-            }
-            match terminal.state.as_mut() {
-                Some(v1::terminal::State::Running(running)) => {
-                    if let Some(shell) = running.shell.as_mut() {
-                        self.rebase_shell(shell);
-                    }
+        for terminal in terminals {
+            self.rebase_terminal(terminal);
+        }
+    }
+
+    fn rebase_flow(self, flow: &mut v1::FlowSummary) {
+        let v1::FlowSummary {
+            worktree: _,
+            flow_name: _,
+            mode: _,
+            harness: _,
+            step_number: _,
+            step_total: _,
+            stage_label: _,
+            badge: _,
+            detail: _,
+            active_view: _,
+            resume_session: _,
+            controls: _,
+            past_steps: _,
+            status,
+            step_limits: _,
+            stage_skills: _,
+            landing: _,
+            since_secs,
+            effort: _,
+            harness_next: _,
+            overnight: _,
+            pending_land_hold: _,
+            land_hold_editable: _,
+            title: _,
+            up_next: _,
+            start_after: _,
+            land_after: _,
+            stage_kind: _,
+            place: _,
+            label: _,
+        } = flow;
+        if let Some(since_secs) = since_secs.as_mut() {
+            *since_secs = self.rebase_unix_secs(*since_secs);
+        }
+        match status.as_mut() {
+            Some(v1::flow_summary::Status::Paused(paused)) => {
+                let v1::FlowPausedStatus {
+                    reason: _,
+                    taken_over: _,
+                    notice_dismissed: _,
+                    limit_resets_at_secs,
+                    awaiting_idle: _,
+                } = paused;
+                if let Some(resets) = limit_resets_at_secs.as_mut() {
+                    *resets = self.rebase_unix_secs(*resets);
                 }
-                Some(v1::terminal::State::Sleeping(sleeping)) => {
-                    self.rebase_opt_timestamp(&mut sleeping.since);
+            }
+            Some(
+                v1::flow_summary::Status::Running(())
+                | v1::flow_summary::Status::WaitingInteractive(())
+                | v1::flow_summary::Status::ConfirmMerge(())
+                | v1::flow_summary::Status::Merged(())
+                | v1::flow_summary::Status::PrOpen(())
+                | v1::flow_summary::Status::StoppingTakeOver(())
+                | v1::flow_summary::Status::Reviewed(())
+                | v1::flow_summary::Status::Queued(())
+                | v1::flow_summary::Status::Held(_),
+            )
+            | None => {}
+        }
+    }
+
+    fn rebase_terminal(self, terminal: &mut v1::Terminal) {
+        #[expect(
+            deprecated,
+            reason = "rebase legacy shell field if present before or without canonicalization"
+        )]
+        let v1::Terminal {
+            id: _,
+            found: _,
+            folder: _,
+            command: _,
+            titled: _,
+            shell,
+            held: _,
+            name: _,
+            state,
+            role: _,
+            orchestrator,
+            ship_log: _,
+            ask: _,
+        } = terminal;
+        if let Some(shell) = shell.as_mut() {
+            self.rebase_shell(shell);
+        }
+        match state.as_mut() {
+            Some(v1::terminal::State::Running(running)) => {
+                if let Some(shell) = running.shell.as_mut() {
+                    self.rebase_shell(shell);
                 }
-                Some(
-                    v1::terminal::State::Ended(_)
-                    | v1::terminal::State::Unlisted(_)
-                    | v1::terminal::State::StateLost(())
-                    | v1::terminal::State::StateLooking(()),
-                )
-                | None => {}
             }
-            if let Some(orchestrator) = terminal.orchestrator.as_mut() {
-                self.rebase_opt_timestamp(&mut orchestrator.last_pass);
-                self.rebase_opt_timestamp(&mut orchestrator.end_noted_at);
+            Some(v1::terminal::State::Sleeping(sleeping)) => {
+                self.rebase_opt_timestamp(&mut sleeping.since);
             }
+            Some(
+                v1::terminal::State::Ended(_)
+                | v1::terminal::State::Unlisted(_)
+                | v1::terminal::State::StateLost(())
+                | v1::terminal::State::StateLooking(()),
+            )
+            | None => {}
+        }
+        if let Some(orchestrator) = orchestrator.as_mut() {
+            let v1::OrchestratorStatus {
+                pacing: _,
+                last_pass,
+                state: _,
+                end_noted_at,
+            } = orchestrator;
+            self.rebase_opt_timestamp(last_pass);
+            self.rebase_opt_timestamp(end_noted_at);
         }
     }
 
@@ -220,19 +405,23 @@ impl ClockSkew {
     pub fn observe(&mut self, local_now: SystemTime, server_now: Option<Timestamp>) -> ClockOffset {
         let Some(server_now) = server_now else {
             self.offset = None;
+            assert!(self.offset.is_none());
             return ClockOffset::ZERO;
         };
         let Some(sample) = ClockOffset::between(local_now, server_now) else {
             return self.current();
         };
-        let deadband = i128::try_from(JITTER_DEADBAND.as_nanos()).unwrap_or(i128::MAX);
-        match self.offset {
-            Some(kept) if (sample.nanos - kept.nanos).abs() <= deadband => kept,
+        let deadband_nanos = JITTER_DEADBAND.as_nanos();
+        let chosen = match self.offset {
+            Some(kept) if sample.nanos.abs_diff(kept.nanos) <= deadband_nanos => kept,
             _ => {
                 self.offset = Some(sample);
                 sample
             }
-        }
+        };
+        assert_eq!(self.offset, Some(chosen));
+        assert!(sample.nanos.abs_diff(chosen.nanos) <= deadband_nanos);
+        chosen
     }
 }
 
@@ -449,5 +638,78 @@ mod tests {
             Some(Timestamp::from(local_now + Duration::from_secs(120)))
         );
         assert_eq!(host.automations[0].last_run_at, Some(expected(90)));
+    }
+
+    #[test]
+    fn rebase_clamps_to_unix_epoch_under_leading_clock_skew() {
+        let local_now = at(10_000);
+        let leading_server = Timestamp::from(local_now + Duration::from_mins(5));
+        let offset = ClockOffset::between(local_now, leading_server).unwrap();
+
+        assert_eq!(offset.rebase_system_time(UNIX_EPOCH), UNIX_EPOCH);
+        assert_eq!(
+            offset.rebase_system_time(UNIX_EPOCH + Duration::from_secs(10)),
+            UNIX_EPOCH
+        );
+
+        let mut ts = Timestamp {
+            seconds: 10,
+            nanos: 500,
+        };
+        offset.rebase_timestamp(&mut ts);
+        assert_eq!(ts, Timestamp::from(UNIX_EPOCH));
+        assert_eq!(offset.rebase_unix_secs(10), 0);
+    }
+
+    #[test]
+    fn clock_offset_rejects_pre_epoch_and_non_normalized_server_now_without_poisoning_skew() {
+        let local_now = at(10_000);
+        assert_eq!(
+            ClockOffset::between(
+                local_now,
+                Timestamp {
+                    seconds: -1,
+                    nanos: 0,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            ClockOffset::between(
+                local_now,
+                Timestamp {
+                    seconds: 10_000,
+                    nanos: -1,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            ClockOffset::between(
+                local_now,
+                Timestamp {
+                    seconds: 10_000,
+                    nanos: 1_000_000_000,
+                },
+            ),
+            None
+        );
+
+        let mut skew = ClockSkew::new();
+        let valid = skew.observe(
+            local_now,
+            Some(Timestamp::from(local_now + Duration::from_mins(5))),
+        );
+        assert_eq!(valid.as_nanos(), -300 * NANOS_PER_SEC);
+
+        let after_invalid = skew.observe(
+            local_now + Duration::from_secs(1),
+            Some(Timestamp {
+                seconds: -10,
+                nanos: 0,
+            }),
+        );
+        assert_eq!(after_invalid, valid);
+        assert_eq!(skew.current(), valid);
     }
 }

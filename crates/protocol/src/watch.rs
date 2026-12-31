@@ -490,4 +490,29 @@ mod tests {
         let empty = v1::WatchLocalResponse { answer: None };
         assert_eq!(empty.read_host(), Err("an empty watch answer"));
     }
+
+    #[test]
+    fn watch_responses_preserve_server_now_through_round_trip() {
+        let wall = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let expected_stamp = Timestamp::from(wall);
+
+        let all_version = host_version(9, 4);
+        let all_reply = v1::WatchResponse::host_at(all_version, host(None), wall);
+        let all_parsed = all_reply.read_host().unwrap();
+        assert_eq!(all_parsed.version(), all_version);
+        assert_eq!(all_parsed.host().server_now, Some(expected_stamp));
+
+        let local_ver = local_version(9, 5);
+        let body = v1::remote::Host {
+            unread: 2,
+            ..v1::remote::Host::default()
+        };
+        let local_reply = v1::WatchLocalResponse::host_at(local_ver, body.clone(), wall);
+        let local_parsed = local_reply.read_host().unwrap();
+        assert_eq!(local_parsed.server_now(), Some(expected_stamp));
+        assert_eq!(
+            local_parsed.into_parts_stamped(),
+            (local_ver, body, Some(expected_stamp))
+        );
+    }
 }

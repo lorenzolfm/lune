@@ -305,4 +305,56 @@ struct NewAgentLaunchOptionAndObservationTests {
         #expect(wakes.withLock { $0 } == 1)
         #expect(luned.machineReaches.first { $0.name == "vps" }?.isReached == false)
     }
+
+    @Test func sawDoesNotOverwriteCompletionVisitWithLocalNowAfterNewsClearsOrWhileBusy()
+        async throws
+    {
+        let suiteName = "lune-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let finishedTerminal = FakeTerminalKey(machine: "vps", visitKey: "4-999")
+        let busyTerminal = FakeTerminalKey(machine: "vps", visitKey: "4-998")
+        let endedAt = Date(timeIntervalSince1970: 100)
+        let persisted = LockedBox<[Visit]>([])
+        let luned = Luned(
+            defaults: defaults,
+            visitsPersistence: VisitsPersistence(
+                delay: .milliseconds(400),
+                write: { visits in persisted.withLock { $0 = visits.listed() } }),
+            gatherWindow: .milliseconds(20),
+            initialVisits: FakeVisits(),
+            gatherCompute: { input in
+                let seen = input.visits.listed().contains { $0.terminal == "4-999" }
+                return Model(
+                    machines: [targetMachineState(name: "vps", reached: .reached)],
+                    inbox: [
+                        sampleAgent(
+                            machine: "vps", terminal: finishedTerminal, status: .idle,
+                            mark: seen ? .idle : .finished, since: endedAt),
+                        sampleAgent(
+                            machine: "vps", terminal: busyTerminal, status: .busy,
+                            mark: .busy, since: endedAt),
+                    ],
+                    flows: [], needs: [], subscriptions: [])
+            })
+
+        try luned.add("vps")
+        await luned.waitForGather()
+        #expect(luned.agent(at: finishedTerminal)?.mark == .finished)
+
+        luned.saw(finishedTerminal)
+        await luned.waitForGather()
+        #expect(luned.agent(at: finishedTerminal)?.mark == .idle)
+
+        luned.saw(finishedTerminal)
+        luned.saw(busyTerminal)
+        await luned.waitForGather()
+
+        luned.unwatch()
+        let saved = persisted.withLock { $0 }
+        #expect(saved.count == 1)
+        #expect(saved.first?.terminal == "4-999")
+        #expect(saved.first?.at == endedAt)
+    }
 }
