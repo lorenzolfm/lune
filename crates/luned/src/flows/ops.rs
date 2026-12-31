@@ -3155,15 +3155,16 @@ pub fn stack_batch_checked(
         return Ok(BatchStackOutcome::SoloFallback);
     }
 
-    let base_name = leader_snap.base_name;
     let remote = match remote_for_pull(leader_dir, leader_pr) {
         Ok(remote) => remote,
         Err(why) => return Ok(BatchStackOutcome::Failed(why)),
     };
-    if let Err(why) = links::sync::fetch(leader_dir, &remote, &base_name, BATCH_FETCH_LIMIT) {
+    if let Err(why) =
+        links::sync::fetch(leader_dir, &remote, leader_base.as_str(), BATCH_FETCH_LIMIT)
+    {
         return Ok(BatchStackOutcome::Failed(why));
     }
-    let onto_ref = format!("refs/remotes/{remote}/{base_name}");
+    let onto_ref = format!("refs/remotes/{remote}/{leader_base}");
     let onto_oid = match git::commit_oid(leader_dir, &onto_ref) {
         Ok(Some(oid)) => oid,
         Ok(None) => {
@@ -3192,118 +3193,76 @@ pub fn stack_batch_checked(
         Err(why) => return Ok(BatchStackOutcome::Failed(why)),
     };
 
+    let context = RiderPreflightContext {
+        leader_dir,
+        leader_common: &leader_common,
+        leader_pr,
+        base_branch: &leader_base,
+        onto_oid: &onto_oid,
+        cache_max_age,
+    };
+    let preflights = preflight_batch_riders(riders, &context);
+    assert_eq!(
+        preflights.len(),
+        riders.len(),
+        "every candidate rider produces one preflight outcome"
+    );
+
     let mut included = Vec::new();
     let mut excluded = Vec::new();
     let mut seen_prs = BTreeSet::new();
     seen_prs.insert(leader_pr.number());
 
-    for (rider_wt, rider_dir_result) in riders {
-        let Ok(rider_dir) = rider_dir_result else {
-            excluded.push(*rider_wt);
-            continue;
-        };
-        let clean = git::is_clean(rider_dir).unwrap_or(false);
-        let rebasing = git::rebase_in_progress(rider_dir).unwrap_or(true);
-        let same_common =
-            matches!(git::common(rider_dir), Common::Of(common) if common == leader_common);
-        let Ok(rider_branch) = refuse_default_branch(rider_dir) else {
-            excluded.push(*rider_wt);
-            continue;
-        };
-        if !clean || rebasing || !same_common {
-            excluded.push(*rider_wt);
-            continue;
-        }
-        let rider_snap = match poll_pr_checked(rider_dir, "flows::stack_batch", cache_max_age) {
-            Ok(PrPoll::Found(snap)) => snap,
-            Ok(_) | Err(GitHubError::Failed(_)) => {
-                excluded.push(*rider_wt);
+    for ((worktree, _), preflight) in riders.iter().zip(preflights) {
+        let ready = match preflight {
+            RiderPreflight::Ready(ready) => ready,
+            RiderPreflight::Excluded { note } => {
+                if let Some(note) = note {
+                    assert!(!note.is_empty(), "exclusion diagnostic note is non-empty");
+                    log::say(&note);
+                }
+                excluded.push(*worktree);
                 continue;
             }
-            Err(GitHubError::RateLimited(hit)) => return Err(hit),
+            RiderPreflight::RateLimited(hit) => return Err(hit),
         };
-        let merge_state_ok = matches!(
-            rider_snap.merge_state,
-            MergeStateStatus::Clean | MergeStateStatus::HasHooks | MergeStateStatus::Behind
+        assert_ne!(
+            ready.pr.number(),
+            leader_pr.number(),
+            "ready rider pull request is distinct from leader pull request"
         );
-        let checks_ok = rider_snap.checks.is_some_and(|checks| checks.failed == 0);
-        if rider_snap.state != PrState::Open
-            || !rider_snap.url.same_repository(leader_pr)
-            || rider_snap.base_name != base_name
-            || !merge_state_ok
-            || !checks_ok
-            || seen_prs.contains(&rider_snap.url.number())
-        {
-            excluded.push(*rider_wt);
+        assert_ne!(
+            ready.merge_base, ready.tip,
+            "ready rider has commits beyond merge base"
+        );
+        if seen_prs.contains(&ready.pr.number()) {
+            excluded.push(*worktree);
             continue;
         }
-        let Ok(rider_head) = git::head_oid(rider_dir) else {
-            excluded.push(*rider_wt);
+        let Ok(Some(rider_tree)) = git::merge_tree(leader_dir, &ready.merge_base, &acc, &ready.tip)
+        else {
+            excluded.push(*worktree);
             continue;
         };
-        let rider_tip = match retried_while_transient(
-            || git::fetched_remote_standing(rider_dir, rider_branch.as_branch(), &rider_head),
-            thread::sleep,
-        ) {
-            Ok(git::RemoteStanding::NothingNew) => rider_head.clone(),
-            Ok(git::RemoteStanding::Ahead(remote_head)) => remote_head,
-            Ok(git::RemoteStanding::Diverged) => {
-                log::say(&format!(
-                    "flows {rider_dir}: left out of a batch, as the remote head of {rider_branch} diverged from {rider_head}"
-                ));
-                excluded.push(*rider_wt);
-                continue;
-            }
-            Err(why) => {
-                log::say(&format!(
-                    "flows {rider_dir}: left out of a batch, as its remote head could not be read: {why}"
-                ));
-                excluded.push(*rider_wt);
-                continue;
-            }
-        };
-        let remote_integrated = git::tip_seen_by_branch(
-            rider_dir,
-            rider_branch.as_branch(),
-            &rider_tip,
-            &rider_snap.head_oid,
-        )
-        .unwrap_or(false);
-        if !remote_integrated {
-            excluded.push(*rider_wt);
-            continue;
-        }
-        let Ok(rider_mb) = git::merge_base(leader_dir, &onto_oid, &rider_tip) else {
-            excluded.push(*rider_wt);
-            continue;
-        };
-        if rider_mb == rider_tip {
-            excluded.push(*rider_wt);
-            continue;
-        }
-        let Ok(Some(rider_tree)) = git::merge_tree(leader_dir, &rider_mb, &acc, &rider_tip) else {
-            excluded.push(*rider_wt);
-            continue;
-        };
-        let rider_msg = batch_commit_message(rider_dir, &rider_tip, &rider_snap.url);
-        let next_commit = match git::commit_tree(leader_dir, &rider_tree, &acc, &rider_msg) {
+        let rider_message = batch_commit_message(&ready.dir, &ready.tip, &ready.pr);
+        let next_commit = match git::commit_tree(leader_dir, &rider_tree, &acc, &rider_message) {
             Ok(oid) => oid,
             Err(why) => return Ok(BatchStackOutcome::Failed(why)),
         };
         acc = next_commit;
-        seen_prs.insert(rider_snap.url.number());
+        seen_prs.insert(ready.pr.number());
         included.push((
             StackedMember {
-                worktree: *rider_wt,
-                pr: rider_snap.url,
+                worktree: *worktree,
+                pr: ready.pr,
             },
             LandingCheckout {
                 location: CheckoutLocation {
-                    folder: rider_dir.clone(),
+                    folder: ready.dir,
                     common_dir: leader_common.clone(),
-                    branch: rider_branch.0,
+                    branch: ready.branch.0,
                 },
-                head: rider_head,
+                head: ready.head,
             },
         ));
     }
@@ -3358,6 +3317,231 @@ pub fn stack_batch_checked(
     })
 }
 
+struct RiderPreflightContext<'a> {
+    leader_dir: &'a Dir,
+    leader_common: &'a git::OsDir,
+    leader_pr: &'a PullPage,
+    base_branch: &'a ShortBranch,
+    onto_oid: &'a GitOid,
+    cache_max_age: Option<Duration>,
+}
+
+struct ReadyRider {
+    dir: Dir,
+    branch: NonDefaultBranch,
+    head: GitOid,
+    tip: GitOid,
+    merge_base: GitOid,
+    pr: PullPage,
+}
+
+enum RiderPreflight {
+    Ready(ReadyRider),
+    Excluded { note: Option<String> },
+    RateLimited(RateLimitHit),
+}
+
+enum BatchRiderTask<'scope, Output> {
+    Running(ContainedIn<'scope, Output>),
+    Inline,
+}
+
+fn run_batch_rider_tasks<Item: Sync, Output: Send>(
+    items: &[Item],
+    worker_name: &str,
+    run: impl Fn(&Item) -> Output + Sync,
+    on_panic: impl Fn(&Item) -> Output,
+) -> Vec<Output> {
+    assert!(
+        !items.is_empty(),
+        "batch rider fan-out has at least one rider"
+    );
+    assert!(
+        items.len() < LAND_BATCH_MAX,
+        "batch rider fan-out stays within LAND_BATCH_MAX"
+    );
+    assert!(
+        !worker_name.is_empty(),
+        "batch rider worker name is non-empty"
+    );
+    let results = if let [item] = items {
+        vec![panics::contained(|| run(item)).unwrap_or_else(|Panicked| on_panic(item))]
+    } else {
+        let run_ref = &run;
+        thread::scope(|scope| {
+            let mut tasks = Vec::with_capacity(items.len());
+            for item in items {
+                let named = thread::Builder::new().name(worker_name.to_owned());
+                match panics::spawn_in(named, scope, move || run_ref(item)) {
+                    Ok(handle) => tasks.push(BatchRiderTask::Running(handle)),
+                    Err(error) => {
+                        log::say(&format!(
+                            "flows: could not spawn {worker_name} worker ({error}); running inline"
+                        ));
+                        tasks.push(BatchRiderTask::Inline);
+                    }
+                }
+            }
+            assert_eq!(
+                tasks.len(),
+                items.len(),
+                "every batch rider is scheduled once"
+            );
+            tasks
+                .into_iter()
+                .zip(items)
+                .map(|(task, item)| match task {
+                    BatchRiderTask::Running(handle) => {
+                        handle.join().unwrap_or_else(|Panicked| on_panic(item))
+                    }
+                    BatchRiderTask::Inline => {
+                        panics::contained(|| run(item)).unwrap_or_else(|Panicked| on_panic(item))
+                    }
+                })
+                .collect()
+        })
+    };
+    assert_eq!(
+        results.len(),
+        items.len(),
+        "every batch rider produces one outcome"
+    );
+    results
+}
+
+fn preflight_batch_rider(
+    rider_dir_result: &Result<Dir, String>,
+    context: &RiderPreflightContext<'_>,
+) -> RiderPreflight {
+    let excluded = |note: Option<String>| RiderPreflight::Excluded { note };
+    let Ok(rider_dir) = rider_dir_result else {
+        return excluded(None);
+    };
+    let clean = git::is_clean(rider_dir).unwrap_or(false);
+    let rebasing = git::rebase_in_progress(rider_dir).unwrap_or(true);
+    let same_common =
+        matches!(git::common(rider_dir), Common::Of(common) if common == *context.leader_common);
+    if !clean || rebasing || !same_common {
+        return excluded(None);
+    }
+    let Ok(rider_branch) = refuse_default_branch(rider_dir) else {
+        return excluded(None);
+    };
+    let rider_snapshot =
+        match poll_pr_checked(rider_dir, "flows::stack_batch", context.cache_max_age) {
+            Ok(PrPoll::Found(snapshot)) => snapshot,
+            Ok(_) | Err(GitHubError::Failed(_)) => return excluded(None),
+            Err(GitHubError::RateLimited(hit)) => return RiderPreflight::RateLimited(hit),
+        };
+    let merge_state_ok = matches!(
+        rider_snapshot.merge_state,
+        MergeStateStatus::Clean | MergeStateStatus::HasHooks | MergeStateStatus::Behind
+    );
+    let checks_ok = rider_snapshot
+        .checks
+        .is_some_and(|checks| checks.failed == 0);
+    if rider_snapshot.state != PrState::Open
+        || !rider_snapshot.url.same_repository(context.leader_pr)
+        || rider_snapshot.base_name != context.base_branch.as_str()
+        || !merge_state_ok
+        || !checks_ok
+        || rider_snapshot.url.number() == context.leader_pr.number()
+    {
+        return excluded(None);
+    }
+    let Ok(rider_head) = git::head_oid(rider_dir) else {
+        return excluded(None);
+    };
+    let rider_tip = match retried_while_transient(
+        || git::fetched_remote_standing(rider_dir, rider_branch.as_branch(), &rider_head),
+        thread::sleep,
+    ) {
+        Ok(git::RemoteStanding::NothingNew) => rider_head.clone(),
+        Ok(git::RemoteStanding::Ahead(remote_head)) => remote_head,
+        Ok(git::RemoteStanding::Diverged) => {
+            return excluded(Some(format!(
+                "flows {rider_dir}: left out of a batch, as the remote head of {rider_branch} diverged from {rider_head}"
+            )));
+        }
+        Err(why) => {
+            return excluded(Some(format!(
+                "flows {rider_dir}: left out of a batch, as its remote head could not be read: {why}"
+            )));
+        }
+    };
+    let remote_integrated = git::tip_seen_by_branch(
+        rider_dir,
+        rider_branch.as_branch(),
+        &rider_tip,
+        &rider_snapshot.head_oid,
+    )
+    .unwrap_or(false);
+    if !remote_integrated {
+        return excluded(None);
+    }
+    let Ok(rider_merge_base) = git::merge_base(context.leader_dir, context.onto_oid, &rider_tip)
+    else {
+        return excluded(None);
+    };
+    if rider_merge_base == rider_tip {
+        return excluded(None);
+    }
+    RiderPreflight::Ready(ReadyRider {
+        dir: rider_dir.clone(),
+        branch: rider_branch,
+        head: rider_head,
+        tip: rider_tip,
+        merge_base: rider_merge_base,
+        pr: rider_snapshot.url,
+    })
+}
+
+fn preflight_batch_riders(
+    riders: &[(WorktreeId, Result<Dir, String>)],
+    context: &RiderPreflightContext<'_>,
+) -> Vec<RiderPreflight> {
+    assert!(!riders.is_empty(), "batch preflight has at least one rider");
+    assert!(
+        riders.len() < LAND_BATCH_MAX,
+        "batch preflight stays within LAND_BATCH_MAX"
+    );
+    let outcomes = run_batch_rider_tasks(
+        riders,
+        "batch-preflight",
+        |(_, rider_dir_result)| preflight_batch_rider(rider_dir_result, context),
+        |(worktree, _)| RiderPreflight::Excluded {
+            note: Some(format!(
+                "flows worktree {worktree}: left out of a batch, as rider preflight panicked"
+            )),
+        },
+    );
+    assert_eq!(
+        outcomes.len(),
+        riders.len(),
+        "batch preflight returns one outcome per rider"
+    );
+    outcomes
+}
+
+fn close_batch_rider(dir: &Dir, pr: &PullPage, comment: &str) -> Result<(), GitHubError> {
+    assert!(!comment.is_empty(), "batch close comment is non-empty");
+    let mut close = Command::new("gh");
+    git::local(
+        close
+            .args(["pr", "close", pr.url(), "--comment", comment])
+            .current_dir(dir),
+    );
+    github::client()
+        .run_gh(
+            Resource::GraphQl,
+            "flows::close_batch_rider",
+            &mut close,
+            "gh pr close",
+            BATCH_CLOSE_LIMIT,
+        )
+        .map(|_| ())
+}
+
 fn close_batch_riders(dir: &Dir, leader_pr: &PullPage, riders: &[StackedMember]) {
     assert!(!riders.is_empty(), "a batch merge has at least one rider");
     assert!(
@@ -3366,6 +3550,11 @@ fn close_batch_riders(dir: &Dir, leader_pr: &PullPage, riders: &[StackedMember])
     );
     github::client().invalidate_pull(leader_pr);
     for member in riders {
+        assert_ne!(
+            member.pr.number(),
+            leader_pr.number(),
+            "a batch rider is never the leader pull request"
+        );
         github::client().invalidate_pull(&member.pr);
     }
     if let Some(repo) = github::local_repository(dir) {
@@ -3376,20 +3565,20 @@ fn close_batch_riders(dir: &Dir, leader_pr: &PullPage, riders: &[StackedMember])
         leader_pr.number().get(),
         leader_pr.url()
     );
-    for member in riders {
-        let mut close = Command::new("gh");
-        git::local(
-            close
-                .args(["pr", "close", member.pr.url(), "--comment", &comment])
-                .current_dir(dir),
-        );
-        if let Err(error) = github::client().run_gh(
-            Resource::GraphQl,
-            "flows::close_batch_rider",
-            &mut close,
-            "gh pr close",
-            BATCH_CLOSE_LIMIT,
-        ) {
+    let comment = comment.as_str();
+    let results = run_batch_rider_tasks(
+        riders,
+        "batch-close",
+        |member| close_batch_rider(dir, &member.pr, comment),
+        |_| Err(GitHubError::Failed("closing rider panicked".to_owned())),
+    );
+    assert_eq!(
+        results.len(),
+        riders.len(),
+        "every batch rider produces one close result"
+    );
+    for (member, result) in riders.iter().zip(results) {
+        if let Err(error) = result {
             log::say(&format!(
                 "flows {dir}: batch landed via {}, but closing {} failed: {error}",
                 leader_pr.url(),
@@ -7864,5 +8053,279 @@ mod tests {
             stdout.contains("1 passed"),
             "stdout:\n{stdout}\nstderr:\n{stderr}"
         );
+    }
+
+    #[test]
+    fn batch_preflight_and_closing_run_riders_concurrently() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const INNER: &str = "LUNE_TEST_BATCH_CONCURRENT_BARRIER";
+        if let Some(payload) = env::var_os(INNER) {
+            let payload = payload.to_str().unwrap();
+            let parts: Vec<&str> = payload.split('\n').collect();
+            let root = PathBuf::from(parts[0]);
+            let log_path = Path::new(parts[1]);
+            let dir_of = |name: &str| Dir::parse(root.join(name).to_str().unwrap()).unwrap();
+            let [leader, r2, r3] = ["feat-1", "feat-2", "feat-3"].map(dir_of);
+            let pr1 = PullPage::parse("https://github.com/owner/repo/pull/1").unwrap();
+            let pr2 = PullPage::parse("https://github.com/owner/repo/pull/2").unwrap();
+            let pr3 = PullPage::parse("https://github.com/owner/repo/pull/3").unwrap();
+            let riders = [
+                (WorktreeId::of(2).unwrap(), Ok(r2)),
+                (WorktreeId::of(3).unwrap(), Ok(r3)),
+            ];
+
+            let outcome = stack_batch_checked(&leader, &pr1, &riders, None, || true).unwrap();
+            let BatchStackOutcome::Stacked {
+                stack_head,
+                included,
+                excluded,
+                ..
+            } = outcome
+            else {
+                panic!("expected Stacked outcome: {outcome:?}");
+            };
+            assert!(excluded.is_empty(), "excluded: {excluded:?}");
+            let members: Vec<_> = included.into_iter().map(|(member, _)| member).collect();
+            assert_eq!(
+                members,
+                vec![
+                    StackedMember {
+                        worktree: WorktreeId::of(2).unwrap(),
+                        pr: pr2,
+                    },
+                    StackedMember {
+                        worktree: WorktreeId::of(3).unwrap(),
+                        pr: pr3,
+                    },
+                ],
+                "included riders preserve deterministic input order"
+            );
+            let files = git::scratch(
+                leader.as_path(),
+                &["ls-tree", "--name-only", stack_head.as_str()],
+            )
+            .unwrap();
+            let files = String::from_utf8(files).unwrap();
+            assert_eq!(
+                files.lines().collect::<Vec<_>>(),
+                ["base", "feat-1", "feat-2", "feat-3"]
+            );
+
+            let merged = merge_batch_checked(
+                &leader,
+                &pr1,
+                MergeMethod::Squash,
+                &stack_head,
+                &members,
+                false,
+                || true,
+            )
+            .unwrap();
+            assert_eq!(merged, MergeOutcome::Merged);
+
+            let log = std::fs::read_to_string(log_path).unwrap();
+            assert!(
+                log.contains("close https://github.com/owner/repo/pull/2"),
+                "rider 2 must pass close barrier:\n{log}"
+            );
+            assert!(
+                log.contains("close https://github.com/owner/repo/pull/3"),
+                "rider 3 must pass close barrier:\n{log}"
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let origin = root.join("origin.git");
+        let bot = root.join("bot");
+        let bin = root.join("bin");
+        let barriers = root.join("barriers");
+        let log_path = root.join("gh.log");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&barriers).unwrap();
+        std::fs::write(&log_path, "").unwrap();
+        let origin_str = origin.to_str().unwrap();
+        let commit = |at: &Path, file: &str| {
+            std::fs::write(at.join(file), file).unwrap();
+            git::scratch(at, &["add", file]).unwrap();
+            git::scratch(at, &["commit", "-q", "-m", file]).unwrap();
+            let head = git::scratch(at, &["rev-parse", "HEAD"]).unwrap();
+            String::from_utf8(head).unwrap().trim().to_owned()
+        };
+        git::scratch(&root, &["init", "--bare", "-q", "-b", "main", origin_str]).unwrap();
+        git::scratch(&root, &["clone", "-q", origin_str, bot.to_str().unwrap()]).unwrap();
+        commit(&bot, "base");
+        git::scratch(&bot, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        let mut heads = Vec::new();
+        for number in 1..=3 {
+            let branch = format!("feat-{number}");
+            git::scratch(&bot, &["switch", "-q", "-c", &branch, "main"]).unwrap();
+            let head = commit(&bot, &branch);
+            git::scratch(&bot, &["push", "-q", "-u", "origin", &branch]).unwrap();
+            heads.push(head);
+        }
+        let leader = root.join("feat-1");
+        git::scratch(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "feat-1",
+                origin_str,
+                leader.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git::scratch(&leader, &["config", key, value]).unwrap();
+        }
+        for branch in ["feat-2", "feat-3"] {
+            let at = root.join(branch);
+            git::scratch(
+                &leader,
+                &["worktree", "add", "-q", at.to_str().unwrap(), branch],
+            )
+            .unwrap();
+        }
+
+        let current_path = env::var_os("PATH").unwrap_or_default();
+        let real_git = env::split_paths(&current_path)
+            .map(|dir| dir.join("git"))
+            .find(|candidate| candidate.is_file())
+            .expect("real git in PATH");
+
+        let barrier_helper = "wait_barrier() {\n\
+             mine=\"$1\"\n\
+             other=\"$2\"\n\
+             : > \"$mine\"\n\
+             i=0\n\
+             while [ ! -f \"$other\" ]; do\n\
+                 i=$((i + 1))\n\
+                 if [ \"$i\" -ge 100 ]; then\n\
+                     rm -f \"$mine\"\n\
+                     return 1\n\
+                 fi\n\
+                 sleep 0.05\n\
+             done\n\
+             return 0\n\
+         }\n";
+
+        let git_wrapper = bin.join("git");
+        std::fs::write(
+            &git_wrapper,
+            format!(
+                "#!/bin/sh\n\
+                 {barrier_helper}\
+                 barriers='{barriers}'\n\
+                 case \" $* \" in\n\
+                 *' fetch '*)\n\
+                     case \" $* \" in\n\
+                     *'refs/heads/feat-2'*)\n\
+                         wait_barrier \"$barriers/fetch-2\" \"$barriers/fetch-3\" || exit 1 ;;\n\
+                     *'refs/heads/feat-3'*)\n\
+                         wait_barrier \"$barriers/fetch-3\" \"$barriers/fetch-2\" || exit 1 ;;\n\
+                     esac ;;\n\
+                 esac\n\
+                 exec '{real_git}' \"$@\"\n",
+                barriers = barriers.display(),
+                real_git = real_git.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\n\
+                 {barrier_helper}\
+                 barriers='{barriers}'\n\
+                 log='{log}'\n\
+                 if [ \"$1\" = api ]; then\n\
+                     echo '{{\"total_count\":0,\"check_suites\":[]}}'\n\
+                     exit 0\n\
+                 fi\n\
+                 if [ \"$1 $2\" = 'pr merge' ]; then\n\
+                     exit 0\n\
+                 fi\n\
+                 if [ \"$1 $2\" = 'pr close' ]; then\n\
+                     case \"$3\" in\n\
+                     */pull/2)\n\
+                         wait_barrier \"$barriers/close-2\" \"$barriers/close-3\" || exit 1 ;;\n\
+                     */pull/3)\n\
+                         wait_barrier \"$barriers/close-3\" \"$barriers/close-2\" || exit 1 ;;\n\
+                     esac\n\
+                     printf 'close %s\\n' \"$3\" >> \"$log\"\n\
+                     exit 0\n\
+                 fi\n\
+                 case \"$('{real_git}' branch --show-current)\" in\n\
+                 feat-1)\n\
+                     echo '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/1\",\"baseRefName\":\"main\",\"headRefName\":\"feat-1\",\"headRefOid\":\"{h1}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BEHIND\"}}' ;;\n\
+                 feat-2)\n\
+                     wait_barrier \"$barriers/view-2\" \"$barriers/view-3\" || exit 1\n\
+                     echo '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/2\",\"baseRefName\":\"main\",\"headRefName\":\"feat-2\",\"headRefOid\":\"{h2}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BEHIND\"}}' ;;\n\
+                 feat-3)\n\
+                     wait_barrier \"$barriers/view-3\" \"$barriers/view-2\" || exit 1\n\
+                     echo '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/3\",\"baseRefName\":\"main\",\"headRefName\":\"feat-3\",\"headRefOid\":\"{h3}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BEHIND\"}}' ;;\n\
+                 *) exit 2 ;;\n\
+                 esac\n",
+                barriers = barriers.display(),
+                log = log_path.display(),
+                real_git = real_git.display(),
+                h1 = heads[0],
+                h2 = heads[1],
+                h3 = heads[2],
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path =
+            env::join_paths(std::iter::once(bin).chain(env::split_paths(&current_path))).unwrap();
+        let name = "flows::ops::tests::batch_preflight_and_closing_run_riders_concurrently";
+        let ran = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("PATH", path)
+            .env(INNER, format!("{}\n{}", root.display(), log_path.display()))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn run_batch_rider_tasks_contains_panics_and_preserves_order() {
+        let single = run_batch_rider_tasks(
+            &[1_u32],
+            "batch-test",
+            |_| -> u32 { panic!("boom") },
+            |item| item * 10,
+        );
+        assert_eq!(single, vec![10]);
+
+        let multi = run_batch_rider_tasks(
+            &[1_u32, 2_u32, 3_u32],
+            "batch-test",
+            |item| {
+                assert_ne!(*item, 2, "rider two panicked");
+                item * 2
+            },
+            |item| item * 100,
+        );
+        assert_eq!(multi, vec![2, 200, 6]);
     }
 }
