@@ -20,8 +20,8 @@ use crate::{icons, indicators, menu, moonlight, sidebar};
 
 use super::model::{
     ActiveAgentState, AgentItem, AutomationDetail, AutomationItem, AutomationTarget, BoardView,
-    FlowItem, Jump, MachineItem, NeedTarget, NeedsItem, NeedsKind, PullItem, QuietFlowStatus,
-    Reach, SummaryCounts, UsageView,
+    FlowItem, GitHubBudgetView, GitHubQuotaView, Jump, MachineItem, NeedTarget, NeedsItem,
+    NeedsKind, PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
     Seg, format_age, meter, meter_colour, mute, pace_of, quota_meter, rule, spark_3m, spend_bar,
@@ -41,6 +41,8 @@ const SPEND_BAR_CELLS: usize = 16;
 const MACHINE_METER_CELLS: usize = 10;
 const MACHINE_SPARK_CELLS: usize = 15;
 const WHEEL_ROWS: usize = 3;
+const GITHUB_LABEL: &str = "GitHub";
+const GITHUB_COMPACT_ENTRIES_MAX: usize = 3;
 
 const _: () = assert!((WIDE_MIN_WIDTH as usize) >= WIDE_LEFT_MIN + WIDE_RIGHT_MIN);
 const _: () = assert!(WIDE_MIN_HEIGHT >= 2 + 3 + 6 + 3);
@@ -51,6 +53,8 @@ const _: () = assert!(SPEND_BAR_CELLS > 0);
 const _: () = assert!(MACHINE_METER_CELLS > 0);
 const _: () = assert!(MACHINE_SPARK_CELLS > 0);
 const _: () = assert!(WHEEL_ROWS > 0);
+const _: () = assert!(GITHUB_LABEL.len() == 6);
+const _: () = assert!(GITHUB_COMPACT_ENTRIES_MAX == 3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LayoutMode {
@@ -2385,8 +2389,9 @@ fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> V
         .iter()
         .map(|quota| quota.harness.program().width())
         .max()
-        .unwrap_or(6)
-        .max(6);
+        .unwrap_or(GITHUB_LABEL.width())
+        .max(GITHUB_LABEL.width());
+    assert!(harness_w >= GITHUB_LABEL.width());
     let label_w = usage
         .quotas
         .iter()
@@ -2494,47 +2499,35 @@ fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> V
     }
 
     if let Some(github) = &usage.github_budget {
-        if !rows.is_empty() {
-            rows.push(RenderedRow::decorative(Vec::new()));
-        }
-        let mut head = vec![Seg::new("GitHub", text().add_modifier(Modifier::BOLD))];
-        if let Some(until) = github.backoff_until
-            && until > wall
-        {
-            let countdown = statusbar::format_countdown(until, wall)
-                .map_or_else(|| "soon".to_owned(), |(label, _)| label);
-            head.push(Seg::new(
-                format!("  waiting for GitHub ({countdown})"),
-                Style::default().fg(moonlight::YELLOW),
-            ));
-        } else if github.rate_limit_hits > 0 {
-            let word = if github.rate_limit_hits == 1 {
-                "limit hit"
-            } else {
-                "limit hits"
-            };
-            head.push(Seg::new(
-                format!("  {} {word}", github.rate_limit_hits),
-                mute(),
-            ));
-        }
-        rows.push(RenderedRow::passive(head));
-        for (label, quota) in [("graphql", github.graphql), ("rest", github.rest)] {
-            let Some(quota) = quota else {
-                continue;
-            };
-            let countdown =
-                statusbar::format_countdown(quota.resets_at, wall).map(|(text, _)| text);
-            let mut segs = vec![Seg::new(format!("{}  ", pad_right(label, 7)), mute())];
-            segs.extend(quota_meter(quota.used_permille(), None, meter_cells));
-            segs.push(Seg::new(
-                format!(" {}/{}", quota.remaining, quota.limit),
-                text(),
-            ));
-            if let Some(countdown) = countdown {
-                segs.push(Seg::new(format!("  {countdown}"), mute()));
+        let status = github_status_seg(github, wall);
+        let has_quotas = github.graphql.is_some() || github.rest.is_some();
+        if status.is_some() || has_quotas {
+            if !rows.is_empty() {
+                rows.push(RenderedRow::decorative(Vec::new()));
             }
-            rows.push(RenderedRow::passive(segs));
+            let mut head = vec![Seg::new(GITHUB_LABEL, text().add_modifier(Modifier::BOLD))];
+            if let Some(status_seg) = status {
+                head.push(Seg::new("  ", mute()));
+                head.push(status_seg);
+            }
+            rows.push(RenderedRow::passive(head));
+            for (label, quota) in [("graphql", github.graphql), ("rest", github.rest)] {
+                let Some(quota) = quota else {
+                    continue;
+                };
+                let countdown =
+                    statusbar::format_countdown(quota.resets_at, wall).map(|(text, _)| text);
+                let mut segs = vec![Seg::new(format!("{}  ", pad_right(label, 7)), mute())];
+                segs.extend(quota_meter(quota.used_permille(), None, meter_cells));
+                segs.push(Seg::new(
+                    format!(" {}/{}", quota.remaining, quota.limit),
+                    text(),
+                ));
+                if let Some(countdown) = countdown {
+                    segs.push(Seg::new(format!("  {countdown}"), mute()));
+                }
+                rows.push(RenderedRow::passive(segs));
+            }
         }
     }
 
@@ -2549,7 +2542,7 @@ fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> V
 }
 
 fn build_usage_compact_rows(usage: &UsageView, wall: SystemTime, width: usize) -> Vec<RenderedRow> {
-    if !usage.has_agents && usage.quotas.is_empty() {
+    if !usage.has_agents && usage.quotas.is_empty() && usage.github_budget.is_none() {
         return vec![RenderedRow::decorative(vec![Seg::new(
             "no usage or spend",
             mute(),
@@ -2562,8 +2555,9 @@ fn build_usage_compact_rows(usage: &UsageView, wall: SystemTime, width: usize) -
         .iter()
         .map(|quota| quota.harness.program().width())
         .max()
-        .unwrap_or(6)
-        .max(6);
+        .unwrap_or(GITHUB_LABEL.width())
+        .max(GITHUB_LABEL.width());
+    assert!(harness_w >= GITHUB_LABEL.width());
 
     for quota in &usage.quotas {
         let mut segs = vec![Seg::new(
@@ -2637,14 +2631,173 @@ fn build_usage_compact_rows(usage: &UsageView, wall: SystemTime, width: usize) -
         rows.push(RenderedRow::passive(vec![Seg::new(word, mute())]));
     }
 
-    if rows.is_empty() {
+    if let Some(github) = &usage.github_budget {
+        rows.extend(build_usage_compact_github_rows(
+            github, wall, harness_w, inner,
+        ));
+    }
+
+    let rows = if rows.is_empty() {
         vec![RenderedRow::decorative(vec![Seg::new(
             "no usage or spend",
             mute(),
         )])]
     } else {
         rows
+    };
+    assert_ne!(rows.len(), 0);
+    rows
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactQuotaStyle {
+    Metered,
+    Plain,
+}
+
+fn github_status_seg(github: &GitHubBudgetView, wall: SystemTime) -> Option<Seg> {
+    if let Some((countdown, _)) = github
+        .backoff_until
+        .and_then(|until| statusbar::format_countdown(until, wall))
+    {
+        assert_ne!(countdown, "");
+        return Some(Seg::new(
+            format!("waiting for GitHub ({countdown})"),
+            Style::new().fg(moonlight::YELLOW),
+        ));
     }
+    if github.rate_limit_hits > 0 {
+        let word = if github.rate_limit_hits == 1 {
+            "limit hit"
+        } else {
+            "limit hits"
+        };
+        return Some(Seg::new(
+            format!("{} {word}", github.rate_limit_hits),
+            mute(),
+        ));
+    }
+    None
+}
+
+fn github_compact_quota_segs(
+    label: &str,
+    quota: GitHubQuotaView,
+    wall: SystemTime,
+    style: CompactQuotaStyle,
+) -> Vec<Seg> {
+    assert_ne!(label, "");
+    assert!(quota.limit > 0);
+    assert!(quota.remaining <= quota.limit);
+    let countdown = statusbar::format_countdown(quota.resets_at, wall).map(|(text, _)| text);
+    let mut segs = vec![Seg::new(format!("{label} "), mute())];
+    match style {
+        CompactQuotaStyle::Metered => {
+            segs.extend(quota_meter(quota.used_permille(), None, QUOTA_METER_NARROW));
+            segs.push(Seg::new(
+                format!(" {}/{}", quota.remaining, quota.limit),
+                text(),
+            ));
+        }
+        CompactQuotaStyle::Plain => {
+            segs.push(Seg::new(
+                format!("{}/{}", quota.remaining, quota.limit),
+                text(),
+            ));
+        }
+    }
+    if let Some(countdown) = countdown {
+        segs.push(Seg::new(format!(" {countdown}"), mute()));
+    }
+    assert!(segs.len() >= 2);
+    segs
+}
+
+fn build_usage_compact_github_rows(
+    github: &GitHubBudgetView,
+    wall: SystemTime,
+    harness_w: usize,
+    inner: usize,
+) -> Vec<RenderedRow> {
+    assert!(harness_w >= GITHUB_LABEL.width());
+    let status = github_status_seg(github, wall);
+    let quotas: Vec<(&str, GitHubQuotaView)> = [("graphql", github.graphql), ("rest", github.rest)]
+        .into_iter()
+        .filter_map(|(label, quota)| quota.map(|value| (label, value)))
+        .collect();
+
+    let entries = match (status, quotas.is_empty()) {
+        (None, true) => return Vec::new(),
+        (Some(status_seg), true) => vec![vec![status_seg]],
+        (status, false) => {
+            let mut metered_entries: Vec<Vec<Seg>> = Vec::with_capacity(quotas.len() + 1);
+            if let Some(status_seg) = &status {
+                metered_entries.push(vec![status_seg.clone()]);
+            }
+            for (label, quota) in &quotas {
+                metered_entries.push(github_compact_quota_segs(
+                    label,
+                    *quota,
+                    wall,
+                    CompactQuotaStyle::Metered,
+                ));
+            }
+            let metered_total_w =
+                metered_entries
+                    .iter()
+                    .enumerate()
+                    .fold(harness_w, |acc, (idx, entry)| {
+                        let sep_w = if idx == 0 { 1 } else { 3 };
+                        let entry_w: usize = entry.iter().map(|seg| seg.text.width()).sum();
+                        acc + sep_w + entry_w
+                    });
+            if metered_total_w <= inner {
+                metered_entries
+            } else {
+                let mut plain_entries: Vec<Vec<Seg>> = Vec::with_capacity(quotas.len() + 1);
+                if let Some(status_seg) = status {
+                    plain_entries.push(vec![status_seg]);
+                }
+                for (label, quota) in quotas {
+                    plain_entries.push(github_compact_quota_segs(
+                        label,
+                        quota,
+                        wall,
+                        CompactQuotaStyle::Plain,
+                    ));
+                }
+                plain_entries
+            }
+        }
+    };
+    assert_ne!(entries.len(), 0);
+    assert!(entries.len() <= GITHUB_COMPACT_ENTRIES_MAX);
+
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut segs = vec![Seg::new(
+        pad_right(GITHUB_LABEL, harness_w),
+        text().add_modifier(Modifier::BOLD),
+    )];
+    let mut line_w = harness_w;
+    for (idx, body) in entries.into_iter().enumerate() {
+        let body_w: usize = body.iter().map(|seg| seg.text.width()).sum();
+        let inline_sep = if idx == 0 { " " } else { "   " };
+        let sep = if idx > 0 && line_w + inline_sep.len() + body_w > inner {
+            rows.push(RenderedRow::passive(segs));
+            segs = vec![Seg::new(" ".repeat(harness_w), mute())];
+            line_w = harness_w;
+            " "
+        } else {
+            inline_sep
+        };
+        segs.push(Seg::new(sep, mute()));
+        segs.extend(body);
+        line_w += sep.len() + body_w;
+    }
+    rows.push(RenderedRow::passive(segs));
+    assert_ne!(rows.len(), 0);
+    assert!(rows.len() <= GITHUB_COMPACT_ENTRIES_MAX);
+    rows
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
