@@ -753,6 +753,10 @@ function validateForcedColors(blocks, document) {
     assert(matched.length > 0, "missing scrim plate for forced-colors check: " + selector);
     return matched.map((element) => [selector, element]);
   });
+  const buttons = document.querySelectorAll("button");
+  assert(buttons.length > 0, "missing button elements for forced-colors check");
+  const cropBars = document.querySelectorAll(".crop b");
+  assert(cropBars.length > 0, "missing .crop b elements for forced-colors check");
   const modes = [
     { live: false, lightsky: false, label: "static" },
     { live: true, lightsky: false, label: "live night" },
@@ -774,6 +778,23 @@ function validateForcedColors(blocks, document) {
             selector + " must resolve to Canvas under forced-colors at " + where);
           assert.equal(read(element, ["border"]), "1px solid CanvasText",
             selector + " must have a CanvasText border under forced-colors at " + where);
+        }
+        for (const button of buttons) {
+          assert.equal(read(button, ["border"]), "1px solid ButtonBorder",
+            "button \"" + button.textContent.trim() + "\" must have a ButtonBorder border under forced-colors at " + where);
+        }
+        if (mode.live) {
+          for (const bar of cropBars) {
+            assert.equal(read(bar, ["forced-color-adjust"]), "none",
+              ".crop b must keep its own colors over the screenshot under forced-colors at " + where);
+            const shadow = read(bar, ["box-shadow"]) ?? "";
+            const edge = /^inset ([1-9]\d*)px 0 ((?:#|rgb).+)$/.exec(shadow);
+            assert(edge, ".crop b must have a solid inset left edge at " + where + ", got: " + shadow);
+            const edgeColor = parseCssColor(edge[2]);
+            assert.equal(edgeColor.a, 1, "expected an opaque .crop b left edge at " + where);
+            assertSurfaceContrast(edgeColor, surfaceColors(read, bar, { live: mode.live }), MIN_NON_TEXT_CONTRAST,
+              ".crop b left edge under forced-colors at " + where);
+          }
         }
       }
     }

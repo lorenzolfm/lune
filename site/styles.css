@@ -68,7 +68,7 @@ html:not(.live) .hero{min-height:calc(100svh - var(--header-h));padding-top:clam
 .cmd{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:30px;background:var(--ink);padding:7px 7px 7px 20px;max-width:100%}
 .cmd code{white-space:normal;overflow-wrap:anywhere}
 .cmd button{flex-shrink:0}
-button{font:700 1rem/1 var(--text);min-height:46px;min-width:84px;padding:0 18px;border:0;background:var(--sun);color:var(--ink);cursor:pointer}
+button{font:700 1rem/1 var(--text);min-height:46px;min-width:84px;padding:0 18px;border:1px solid transparent;background:var(--sun);color:var(--ink);cursor:pointer}
 button:hover{background:#ff7a5c}
 .hero .fine{font-size:1rem;margin-top:14px}
 .stage{padding:110px var(--side);display:grid;gap:36px;align-content:center}
@@ -189,4 +189,6 @@ h2{font-size:2rem}.issue h2{max-width:6em}#steps h3{font-size:1.625rem}
 header::before,.lightsky header::before,.hero .copy,.issue .copy,.issue .typed,.window .copy,.flow .stage>h2,.flow #steps,.morning .copy,.lightsky .morning .copy,html:not(.live) .morning .copy{background:Canvas}
 header::before{border-bottom:1px solid CanvasText}
 .hero .copy,.issue .copy,.issue .typed,.window .copy,.flow .stage>h2,.flow #steps,.morning .copy{border:1px solid CanvasText}
+button{border:1px solid ButtonBorder}
+.live .crop b{forced-color-adjust:none}
 }
