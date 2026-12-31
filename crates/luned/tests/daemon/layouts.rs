@@ -3849,6 +3849,7 @@ fn a_bridge_holds_its_most_shows_and_layouts_open_and_keeps_room_for_questions()
             colours: None,
             runs_in: None,
             scroll_frames: false,
+            client_session_id: None,
         });
         let hello = frames_request::Hello { on: on(), greeting };
         let words = vec![FramesRequest {
@@ -3923,6 +3924,7 @@ fn the_shows_and_viewers_lune_drops_give_their_places_on_a_bridge_back() {
         viewer.show(keys.clone());
         match lune_waits::heard("the viewer sees sh", &seeing) {
             Seen::Frame(_) => viewer,
+            Seen::InputAck { .. } => panic!("unexpected input ack"),
             Seen::Copied(copied) => panic!("the shell copied unexpectedly: {copied:?}"),
             Seen::Refused(why) | Seen::Lost(why) => panic!("a viewer within the most sees: {why}"),
         }
@@ -3987,6 +3989,7 @@ fn frames_are_refused_words_out_of_turn_a_machine_misnamed_and_a_terminal_here_n
         colours: None,
         runs_in: None,
         scroll_frames: false,
+        client_session_id: None,
     });
     let hello = |on: Option<&str>, greeting: Option<mux_api::Greeting>| {
         let on = on.map(|destination| On {
@@ -4030,13 +4033,17 @@ fn frames_are_refused_words_out_of_turn_a_machine_misnamed_and_a_terminal_here_n
     };
     let invalid = |why: &str| Some((Code::InvalidArgument, why.to_owned()));
     assert_eq!(
-        refused(vec![hello(None, greeted), showing.clone()]),
+        refused(vec![hello(None, greeted.clone()), showing.clone()]),
         None,
         "said well, it ends"
     );
-    let again = vec![hello(None, greeted), showing.clone(), hello(None, greeted)];
+    let again = vec![
+        hello(None, greeted.clone()),
+        showing.clone(),
+        hello(None, greeted.clone()),
+    ];
     assert_eq!(refused(again), invalid("a hello comes only first"));
-    let nothing = vec![hello(None, greeted), FramesRequest { event: None }];
+    let nothing = vec![hello(None, greeted.clone()), FramesRequest { event: None }];
     assert_eq!(
         refused(nothing),
         invalid("a word of the frames says nothing")
@@ -4045,7 +4052,7 @@ fn frames_are_refused_words_out_of_turn_a_machine_misnamed_and_a_terminal_here_n
     let unsaid = FramesRequest {
         event: Some(frames_request::Event::Said(unsaid)),
     };
-    let relayed = refused(vec![hello(None, greeted), unsaid]);
+    let relayed = refused(vec![hello(None, greeted.clone()), unsaid]);
     assert_eq!(
         relayed,
         invalid("lune-mux: event is missing"),
@@ -4065,6 +4072,7 @@ fn frames_are_refused_words_out_of_turn_a_machine_misnamed_and_a_terminal_here_n
         colours: None,
         runs_in,
         scroll_frames: false,
+        client_session_id: None,
     });
     let runs_in_on = invalid("runs_in names a terminal of this machine, and on names another");
     assert_eq!(refused(vec![hello(Some("far"), greeted_here)]), runs_in_on);
@@ -4207,6 +4215,7 @@ fn seen_and_typed_into(folder: Folder, at: Where, reach: Reach, worktree: Worktr
         let waited = fmt::from_fn(|f| write!(f, "{what}, not only {:?}", last.rows()));
         let framed = match patience.heard(waited, &seeing) {
             Seen::Frame(framed) => framed,
+            Seen::InputAck { .. } => panic!("unexpected input ack"),
             Seen::Copied(copied) => panic!("the terminal copied unexpectedly: {copied:?}"),
             Seen::Refused(why) | Seen::Lost(why) => panic!("the terminal is not seen: {why}"),
         };
@@ -4318,6 +4327,7 @@ fn a_viewer_reads_no_more_frames_than_lune_has_taken() {
     viewer.show(opened.keys());
     let frame = |patience: Patience, what: &str| match patience.heard(what, &seeing) {
         Seen::Frame(framed) => framed,
+        Seen::InputAck { .. } => panic!("unexpected input ack"),
         Seen::Copied(copied) => panic!("the terminal copied unexpectedly: {copied:?}"),
         Seen::Refused(why) | Seen::Lost(why) => panic!("the terminal is not seen: {why}"),
     };
@@ -4387,7 +4397,7 @@ fn a_viewer_reads_no_more_copies_than_lune_has_taken() {
     let next_copy = |patience: Patience, what: &str| loop {
         match patience.heard(what, &seeing) {
             Seen::Copied(held) => return held,
-            Seen::Frame(_) => {}
+            Seen::Frame(_) | Seen::InputAck { .. } => {}
             Seen::Refused(why) | Seen::Lost(why) => panic!("the terminal is not seen: {why}"),
         }
     };
@@ -4395,7 +4405,7 @@ fn a_viewer_reads_no_more_copies_than_lune_has_taken() {
         while let Ok(seen) = seeing.try_recv() {
             match seen {
                 Seen::Copied(held) => return Some(format!("{held:?}")),
-                Seen::Frame(_) => {}
+                Seen::Frame(_) | Seen::InputAck { .. } => {}
                 Seen::Refused(why) | Seen::Lost(why) => {
                     return Some(format!("viewer ended: {why}"));
                 }
@@ -4417,6 +4427,7 @@ fn a_viewer_reads_no_more_copies_than_lune_has_taken() {
         &seeing,
     ) {
         Seen::Frame(_) => {}
+        Seen::InputAck { .. } => panic!("unexpected input ack"),
         Seen::Copied(extra) => {
             panic!("an extra copy arrived while permits were held: {extra:?}")
         }
@@ -4508,6 +4519,7 @@ fn a_viewer_is_seen_while_others_on_the_same_lune_mux_hold_their_frames() {
             .heard(what, seeing)
         {
             Seen::Frame(framed) => framed,
+            Seen::InputAck { .. } => panic!("unexpected input ack"),
             Seen::Copied(copied) => panic!("the terminal copied unexpectedly: {copied:?}"),
             Seen::Refused(why) | Seen::Lost(why) => panic!("the terminal is not seen: {why}"),
         };

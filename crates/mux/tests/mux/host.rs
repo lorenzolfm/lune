@@ -288,6 +288,7 @@ impl Viewer {
             self.send(api::from_viewer::Event::Typed(api::Typed {
                 terminal,
                 event,
+                seq: None,
             }))
             .await;
         }
@@ -307,6 +308,7 @@ impl Viewer {
         self.send(api::from_viewer::Event::Typed(api::Typed {
             terminal,
             event,
+            seq: None,
         }))
         .await;
     }
@@ -332,6 +334,7 @@ impl Viewer {
             api::to_viewer::Event::Copied(copied) => self
                 .copied
                 .push((copied.terminal.unwrap().id, copied.text.clone())),
+            api::to_viewer::Event::InputAck(_) => {}
         }
         Ok(Some(event))
     }

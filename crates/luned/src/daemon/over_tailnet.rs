@@ -1394,6 +1394,7 @@ mod tests {
             event: Some(from_viewer::Event::Typed(mux::Typed {
                 terminal: None,
                 event: Some(event),
+                seq: None,
             })),
         };
         let pasted = typed::Event::Paste(mux::Paste {
