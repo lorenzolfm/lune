@@ -2589,31 +2589,30 @@ fn assert_planned_goes_valid(common: &OsDir, goes: &Goes, protected: &ProtectedB
     }
 }
 
-fn assert_goes_unprotected(goes: &Goes, protected: &ProtectedBranches) {
-    assert!(
-        !protected.protects_local(&goes.branch, goes.pushed_remote()),
-        "refusing to prune default branch {}",
-        goes.branch
-    );
-    if let Pushed::Goes(far) = &goes.pushed {
-        assert!(
-            !protected.protects_remote(far),
-            "refusing to delete default branch {} on {}",
-            far.branch,
-            far.remote
-        );
+struct Snapshot {
+    occupied: Occupied,
+    all: Vec<Listed>,
+    main_worktree: Option<PathBuf>,
+}
+
+impl Snapshot {
+    fn taken(
+        common: &OsDir,
+        occupied: &impl Fn() -> Result<Occupied, String>,
+    ) -> Result<Self, PruneError> {
+        let occupied = occupied().map_err(|why| untold_views(&why))?;
+        let all = worktrees(common)?;
+        let main_worktree = find_main_worktree(&all, common);
+        Ok(Self {
+            occupied,
+            all,
+            main_worktree,
+        })
     }
 }
 
-fn batch_snapshot(
-    common: &OsDir,
-    occupied: &impl Fn() -> Result<Occupied, String>,
-) -> Result<(Occupied, Vec<Listed>, Option<PathBuf>), PruneError> {
-    let occupied = occupied()
-        .map_err(|why| PruneError::Precondition(format!("lune cannot tell its views: {why}")))?;
-    let all = worktrees(common)?;
-    let main_worktree = find_main_worktree(&all, common);
-    Ok((occupied, all, main_worktree))
+fn untold_views(why: &str) -> PruneError {
+    PruneError::Precondition(format!("lune cannot tell its views: {why}"))
 }
 
 fn deleted(
@@ -2629,218 +2628,73 @@ fn deleted(
     else {
         return Vec::new();
     };
-    if goes.is_empty() {
-        return Vec::new();
-    }
-    for item in &goes {
-        assert_goes_unprotected(item, &protected);
+    for goes in &goes {
+        assert_planned_goes_valid(&common, goes, &protected);
     }
     let rules = config.rules_for_common(&common);
-    let mut outcomes: Vec<Option<Came>> = vec![None; goes.len()];
-
-    let (pre_occupied, pre_all, pre_main) = match batch_snapshot(&common, &occupied) {
-        Ok(snapshot) => snapshot,
-        Err(why) => {
-            let reason = Unremoved::Worktree(why).to_string();
-            return goes
-                .into_iter()
-                .map(|item| Outcome {
-                    folder: item.folder.into(),
-                    came: Came::Stays(reason.clone()),
-                })
-                .collect();
+    let far_deleted = far_branches_deleted(&common, &goes, &protected, &occupied, &rules);
+    assert_eq!(far_deleted.len(), goes.len());
+    let outcome = |(goes, far_deleted): (Goes, Result<(), Unremoved>)| {
+        let removed = far_deleted.and_then(|()| removed(&common, &goes, &occupied, &rules));
+        let came = match removed {
+            Ok(()) => match branch_deleted(&common, &goes, &protected) {
+                Ok(()) => Came::Gone,
+                Err(why) => Came::WentBut(why.reason()),
+            },
+            Err(why) => Came::Stays(why.to_string()),
+        };
+        Outcome {
+            folder: goes.folder.into(),
+            came,
         }
     };
+    goes.into_iter().zip(far_deleted).map(outcome).collect()
+}
 
-    let all_indices: Vec<usize> = (0..goes.len()).collect();
-    let pre_checks = at_once(
-        &all_indices,
+fn far_branches_deleted(
+    common: &OsDir,
+    goes: &[Goes],
+    protected: &ProtectedBranches,
+    occupied: &impl Fn() -> Result<Occupied, String>,
+    rules: &RebuildableRules,
+) -> Vec<Result<(), Unremoved>> {
+    if goes.iter().all(|goes| goes.pushed_remote().is_none()) {
+        return goes.iter().map(|_| Ok(())).collect();
+    }
+    let snapshot = Snapshot::taken(common, occupied);
+    let answers = at_once(
+        goes,
         || (),
-        |(), &idx| {
-            let item = &goes[idx];
+        |(), goes: &Goes| {
+            let Pushed::Goes(far) = &goes.pushed else {
+                return Ok(());
+            };
+            let snapshot = snapshot
+                .as_ref()
+                .map_err(|why| Unremoved::Worktree(why.clone()))?;
             verify_listed_worktree_in(
-                &common,
-                &item.folder,
-                &item.branch,
-                &item.head,
-                &pre_occupied,
-                &pre_all,
-                pre_main.as_deref(),
-                &rules,
+                common,
+                &goes.folder,
+                &goes.branch,
+                &goes.head,
+                &snapshot.occupied,
+                &snapshot.all,
+                snapshot.main_worktree.as_deref(),
+                rules,
             )
+            .map_err(Unremoved::Worktree)?;
+            far_branch_deleted(common, &goes.head, far, protected).map_err(|why| {
+                Unremoved::FarBranchStays {
+                    remote: far.remote.clone(),
+                    why,
+                }
+            })
         },
     );
-
-    let mut verified: Vec<Option<(VerifiedWorktree<'_>, Option<&RemoteBranch>)>> =
-        (0..goes.len()).map(|_| None).collect();
-    let mut remote_targets: Vec<(usize, &RemoteBranch)> = Vec::new();
-
-    for (idx, (item, check)) in goes.iter().zip(pre_checks).enumerate() {
-        match check {
-            Ok(Ok(witness)) => match &item.pushed {
-                Pushed::Goes(far) => {
-                    let _ = witness;
-                    remote_targets.push((idx, far));
-                }
-                Pushed::Nowhere | Pushed::Stays(_) => {
-                    verified[idx] = Some((witness, None));
-                }
-            },
-            Ok(Err(why)) => {
-                outcomes[idx] = Some(Came::Stays(Unremoved::Worktree(why).to_string()));
-            }
-            Err(why) => {
-                outcomes[idx] = Some(Came::Stays(
-                    Unremoved::Worktree(PruneError::Precondition(why)).to_string(),
-                ));
-            }
-        }
-    }
-
-    let mut remote_deleted: Vec<(usize, &RemoteBranch)> = Vec::new();
-    if !remote_targets.is_empty() {
-        let remote_results = at_once(
-            &remote_targets,
-            || (),
-            |(), &(idx, far)| far_branch_deleted(&common, &goes[idx].head, far, &protected),
-        );
-        for (&(idx, far), result) in remote_targets.iter().zip(remote_results) {
-            match result {
-                Ok(Ok(())) => remote_deleted.push((idx, far)),
-                Ok(Err(why)) => {
-                    outcomes[idx] = Some(Came::Stays(
-                        Unremoved::FarBranchStays {
-                            remote: far.remote.clone(),
-                            why,
-                        }
-                        .to_string(),
-                    ));
-                }
-                Err(why) => {
-                    outcomes[idx] = Some(Came::Stays(
-                        Unremoved::FarBranchStays {
-                            remote: far.remote.clone(),
-                            why: PruneError::Precondition(why),
-                        }
-                        .to_string(),
-                    ));
-                }
-            }
-        }
-    }
-
-    if !remote_deleted.is_empty() {
-        match batch_snapshot(&common, &occupied) {
-            Ok((post_occupied, post_all, post_main)) => {
-                let post_checks = at_once(
-                    &remote_deleted,
-                    || (),
-                    |(), &(idx, _)| {
-                        let item = &goes[idx];
-                        verify_listed_worktree_in(
-                            &common,
-                            &item.folder,
-                            &item.branch,
-                            &item.head,
-                            &post_occupied,
-                            &post_all,
-                            post_main.as_deref(),
-                            &rules,
-                        )
-                    },
-                );
-                for (&(idx, far), check) in remote_deleted.iter().zip(post_checks) {
-                    match check {
-                        Ok(Ok(witness)) => {
-                            verified[idx] = Some((witness, Some(far)));
-                        }
-                        Ok(Err(why)) => {
-                            outcomes[idx] = Some(Came::Stays(
-                                Unremoved::FarBranchGone {
-                                    remote: far.remote.clone(),
-                                    why,
-                                }
-                                .to_string(),
-                            ));
-                        }
-                        Err(why) => {
-                            outcomes[idx] = Some(Came::Stays(
-                                Unremoved::FarBranchGone {
-                                    remote: far.remote.clone(),
-                                    why: PruneError::Precondition(why),
-                                }
-                                .to_string(),
-                            ));
-                        }
-                    }
-                }
-            }
-            Err(why) => {
-                for &(idx, far) in &remote_deleted {
-                    outcomes[idx] = Some(Came::Stays(
-                        Unremoved::FarBranchGone {
-                            remote: far.remote.clone(),
-                            why: why.clone(),
-                        }
-                        .to_string(),
-                    ));
-                }
-            }
-        }
-    }
-
-    let mut removed_indices: Vec<usize> = Vec::new();
-    for (idx, slot) in verified.into_iter().enumerate() {
-        let Some((witness, far)) = slot else {
-            continue;
-        };
-        match worktree_removed(&common, witness) {
-            Ok(()) => removed_indices.push(idx),
-            Err(why) => {
-                let unremoved = match far {
-                    Some(far) => Unremoved::FarBranchGone {
-                        remote: far.remote.clone(),
-                        why,
-                    },
-                    None => Unremoved::Worktree(why),
-                };
-                outcomes[idx] = Some(Came::Stays(unremoved.to_string()));
-            }
-        }
-    }
-
-    if !removed_indices.is_empty() {
-        match worktrees(&common) {
-            Ok(after_all) => {
-                for idx in removed_indices {
-                    let came = match branch_deleted_in(&common, &goes[idx], &protected, &after_all)
-                    {
-                        Ok(()) => Came::Gone,
-                        Err(why) => Came::WentBut(why.reason()),
-                    };
-                    outcomes[idx] = Some(came);
-                }
-            }
-            Err(why) => {
-                for idx in removed_indices {
-                    let err =
-                        BranchError::Retry(format!("its branch {} stays: {why}", goes[idx].branch));
-                    outcomes[idx] = Some(Came::WentBut(err.reason()));
-                }
-            }
-        }
-    }
-
-    goes.into_iter()
-        .zip(outcomes)
-        .map(|(item, came)| {
-            let Some(came) = came else {
-                unreachable!("every planned deletion produces an outcome");
-            };
-            Outcome {
-                folder: item.folder.into(),
-                came,
-            }
+    answers
+        .into_iter()
+        .map(|answer| {
+            answer.unwrap_or_else(|why| Err(Unremoved::Worktree(PruneError::Precondition(why))))
         })
         .collect()
 }
@@ -2858,47 +2712,30 @@ pub(crate) fn deleted_as_agreed(
     }
 }
 
-#[cfg(test)]
 fn removed(
     common: &OsDir,
     goes: &Goes,
-    protected: &ProtectedBranches,
     occupied: &impl Fn() -> Result<Occupied, String>,
     rules: &RebuildableRules,
 ) -> Result<(), Unremoved> {
-    assert!(
-        !protected.protects_local(&goes.branch, goes.pushed_remote()),
-        "refusing to prune default branch {}",
-        goes.branch
-    );
-    let verified = stands_as_planned(common, goes, occupied, rules).map_err(Unremoved::Worktree)?;
-    let Pushed::Goes(far) = &goes.pushed else {
-        return worktree_removed(common, verified).map_err(Unremoved::Worktree);
-    };
-    let _ = verified;
-    far_branch_deleted(common, &goes.head, far, protected).map_err(|why| {
-        Unremoved::FarBranchStays {
-            remote: far.remote.clone(),
-            why,
-        }
-    })?;
     stands_as_planned(common, goes, occupied, rules)
         .and_then(|verified| worktree_removed(common, verified))
-        .map_err(|why| Unremoved::FarBranchGone {
-            remote: far.remote.clone(),
-            why,
+        .map_err(|why| match &goes.pushed {
+            Pushed::Goes(far) => Unremoved::FarBranchGone {
+                remote: far.remote.clone(),
+                why,
+            },
+            Pushed::Nowhere | Pushed::Stays(_) => Unremoved::Worktree(why),
         })
 }
 
-#[cfg(test)]
 fn stands_as_planned<'a>(
     common: &OsDir,
     goes: &'a Goes,
     occupied: &impl Fn() -> Result<Occupied, String>,
     rules: &RebuildableRules,
 ) -> Result<VerifiedWorktree<'a>, PruneError> {
-    let occupied = occupied()
-        .map_err(|why| PruneError::Precondition(format!("lune cannot tell its views: {why}")))?;
+    let occupied = occupied().map_err(|why| untold_views(&why))?;
     verify_listed_worktree(
         common,
         &goes.folder,
@@ -3188,7 +3025,6 @@ fn far_branch_deleted(
     .map(drop)
 }
 
-#[cfg(test)]
 fn branch_deleted(
     common: &OsDir,
     goes: &Goes,
@@ -3201,21 +3037,7 @@ fn branch_deleted(
     );
     let listed = worktrees(common)
         .map_err(|why| BranchError::Retry(format!("its branch {} stays: {why}", goes.branch)))?;
-    branch_deleted_in(common, goes, protected, &listed)
-}
-
-fn branch_deleted_in(
-    common: &OsDir,
-    goes: &Goes,
-    protected: &ProtectedBranches,
-    listed: &[Listed],
-) -> Result<(), BranchError> {
-    assert!(
-        !protected.protects_local(&goes.branch, goes.pushed_remote()),
-        "refusing to delete default branch {}",
-        goes.branch
-    );
-    delete_local_tip(common, &goes.branch, &goes.head, listed)
+    delete_local_tip(common, &goes.branch, &goes.head, &listed)
 }
 
 fn delete_local_tip(
@@ -6208,13 +6030,14 @@ mod tests {
                 lunes: Vec::new(),
             })
         };
-        let refused = removed(
+        let refused = far_branches_deleted(
             common,
-            &goes,
+            &[goes],
             &protected_main(),
             &nobody,
             &RebuildableRules::default(),
         )
+        .remove(0)
         .unwrap_err();
         assert!(matches!(
             &refused,
@@ -7259,209 +7082,160 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deleted_batches_occupied_snapshots_for_remote_worktrees_and_keeps_order() {
-        let scratch = tempfile::tempdir().unwrap();
-        let scratch = scratch.path().canonicalize().unwrap();
+    fn nobody_in() -> Result<Occupied, String> {
+        Occupied::of(&empty_local(), Lunes::none())
+    }
+
+    fn repository_with_origin(scratch: &Path) -> PathBuf {
         let (up, repository) = (scratch.join("up"), scratch.join("r"));
+        let up = up.to_str().unwrap();
+        ran(scratch, &["init", "-q", "--bare", "-b", "main", up]);
         ran(
-            &scratch,
-            &["init", "-q", "--bare", "-b", "main", up.to_str().unwrap()],
-        );
-        ran(
-            &scratch,
+            scratch,
             &["init", "-q", "-b", "main", repository.to_str().unwrap()],
         );
         ran(&repository, &["commit", "-q", "--allow-empty", "-m", "one"]);
-        ran(
-            &repository,
-            &["remote", "add", "origin", up.to_str().unwrap()],
-        );
-        let head = oid(String::from_utf8(
-            git::scratch(&repository, &["rev-parse", "HEAD"]).unwrap(),
-        )
-        .unwrap()
-        .trim_end());
+        ran(&repository, &["remote", "add", "origin", up]);
+        repository
+    }
 
-        let names = ["zeta", "alpha", "mu", "beta"];
-        let mut items = Vec::new();
-        let mut folders = Vec::new();
-        for name in names {
-            let folder = scratch.join(format!("wt-{name}"));
-            let at = folder.to_str().unwrap();
-            ran(&repository, &["worktree", "add", "-q", "-b", name, at]);
-            ran(&repository, &["push", "-q", "origin", name]);
-            items.push(Goes {
-                branch: branch(name),
-                head: head.clone(),
-                ..goes(at, Pushed::Goes(on_origin(name)), None)
-            });
-            folders.push(folder);
+    fn goes_on_new_branch(repository: &Path, name: &str, pushed: Pushed) -> Goes {
+        let folder = repository.with_file_name(format!("wt-{name}"));
+        let at = folder.to_str().unwrap();
+        ran(repository, &["worktree", "add", "-q", "-b", name, at]);
+        if let Pushed::Goes(far) = &pushed {
+            ran(repository, &["push", "-q", far.remote.as_str(), name]);
         }
-
-        let common = common_in(&repository);
-        let plan = plan_of(items);
-        let agreed = plan.deletes();
-        let planned = Planned::deletes(plan, common.clone(), protected_main(), false);
-        let Agreement::Agreed(agreed) = AgreedPlan::agree(planned, &agreed) else {
-            panic!("exact agreed plan did not agree");
-        };
-
-        let calls = AtomicUsize::new(0);
-        let outcomes = deleted(
-            agreed,
-            || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Ok(Occupied {
-                    views: Vec::new(),
-                    agents: Vec::new(),
-                    lunes: Vec::new(),
-                })
-            },
-            &PruneConfig::default(),
-        );
-
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        let expected: Vec<Outcome> = folders
-            .iter()
-            .map(|folder| Outcome {
-                folder: folder.to_str().unwrap().to_owned(),
-                came: Came::Gone,
-            })
-            .collect();
-        assert_eq!(outcomes, expected);
-        for folder in &folders {
-            assert!(!folder.exists());
-        }
-        let heads = remote_heads(&common, &remote("origin")).unwrap();
-        for name in names {
-            assert!(!heads.contains_key(name));
+        Goes {
+            branch: branch(name),
+            head: git::head_oid(&dir(at)).unwrap(),
+            ..goes(at, pushed, None)
         }
     }
 
+    fn agreed_in(repository: &Path, goes: Vec<Goes>) -> AgreedPlan {
+        AgreedPlan::from_planned(Planned::deletes(
+            plan_of(goes),
+            common_in(repository),
+            protected_main(),
+            false,
+        ))
+    }
+
+    fn outcomes_of(goes: &[Goes], came: &[Came]) -> Vec<Outcome> {
+        assert_eq!(goes.len(), came.len());
+        goes.iter()
+            .zip(came)
+            .map(|(goes, came)| Outcome {
+                folder: goes.folder.as_str().to_owned(),
+                came: came.clone(),
+            })
+            .collect()
+    }
+
     #[test]
-    fn deleted_calls_occupied_once_for_non_remote_worktrees() {
+    fn deleted_checks_far_branches_from_one_snapshot_and_keeps_order() {
         let scratch = tempfile::tempdir().unwrap();
-        let scratch = scratch.path().canonicalize().unwrap();
-        let repository = scratch.join("r");
-        ran(
-            &scratch,
-            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
-        );
-        ran(&repository, &["commit", "-q", "--allow-empty", "-m", "one"]);
-        let head = oid(String::from_utf8(
-            git::scratch(&repository, &["rev-parse", "HEAD"]).unwrap(),
-        )
-        .unwrap()
-        .trim_end());
-
-        let names = ["one", "two", "three", "four"];
-        let mut items = Vec::new();
-        let mut folders = Vec::new();
-        for name in names {
-            let folder = scratch.join(format!("local-{name}"));
-            let at = folder.to_str().unwrap();
-            ran(&repository, &["worktree", "add", "-q", "-b", name, at]);
-            items.push(Goes {
-                branch: branch(name),
-                head: head.clone(),
-                ..goes(at, Pushed::Nowhere, None)
-            });
-            folders.push(folder);
-        }
-
-        let common = common_in(&repository);
-        let plan = plan_of(items);
-        let agreed = plan.deletes();
-        let planned = Planned::deletes(plan, common, protected_main(), false);
-        let Agreement::Agreed(agreed) = AgreedPlan::agree(planned, &agreed) else {
-            panic!("exact agreed plan did not agree");
-        };
+        let repository = repository_with_origin(&scratch.path().canonicalize().unwrap());
+        let goes = [
+            goes_on_new_branch(&repository, "zeta", Pushed::Goes(on_origin("zeta"))),
+            goes_on_new_branch(&repository, "alpha", Pushed::Nowhere),
+            goes_on_new_branch(&repository, "mu", Pushed::Goes(on_origin("mu"))),
+            goes_on_new_branch(&repository, "beta", Pushed::Goes(on_origin("beta"))),
+        ];
 
         let calls = AtomicUsize::new(0);
         let outcomes = deleted(
-            agreed,
+            agreed_in(&repository, goes.to_vec()),
             || {
                 calls.fetch_add(1, Ordering::Relaxed);
+                nobody_in()
+            },
+            &PruneConfig::default(),
+        );
+
+        assert_eq!(outcomes, outcomes_of(&goes, &vec![Came::Gone; goes.len()]));
+        assert_eq!(calls.into_inner(), 1 + goes.len());
+        let heads = remote_heads(&common_in(&repository), &remote("origin")).unwrap();
+        for goes in &goes {
+            assert!(!goes.folder.as_path().exists());
+            assert!(!heads.contains_key(goes.branch.as_str()));
+        }
+    }
+
+    #[test]
+    fn deleted_keeps_a_worktree_taken_up_while_another_is_removed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repository = repository_with_origin(&scratch.path().canonicalize().unwrap());
+        fs::write(repository.join(".git/info/exclude"), ".env\n").unwrap();
+        let goes = [
+            goes_on_new_branch(&repository, "first", Pushed::Nowhere),
+            goes_on_new_branch(&repository, "viewed", Pushed::Nowhere),
+            goes_on_new_branch(
+                &repository,
+                "far-worked",
+                Pushed::Goes(on_origin("far-worked")),
+            ),
+            goes_on_new_branch(&repository, "env", Pushed::Nowhere),
+            goes_on_new_branch(&repository, "last", Pushed::Nowhere),
+        ];
+        let [first, viewed, far_worked, env, last] = &goes;
+
+        let outcomes = deleted(
+            agreed_in(&repository, goes.to_vec()),
+            || {
+                if first.folder.as_path().exists() {
+                    return nobody_in();
+                }
+                fs::write(env.folder.as_path().join(".env"), "SECRET=1\n").unwrap();
                 Ok(Occupied {
-                    views: Vec::new(),
-                    agents: Vec::new(),
+                    views: vec![viewed.folder.as_path().to_owned()],
+                    agents: vec![far_worked.folder.as_path().to_owned()],
                     lunes: Vec::new(),
                 })
             },
             &PruneConfig::default(),
         );
 
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        let expected: Vec<Outcome> = folders
-            .iter()
-            .map(|folder| Outcome {
-                folder: folder.to_str().unwrap().to_owned(),
-                came: Came::Gone,
-            })
-            .collect();
-        assert_eq!(outcomes, expected);
-        for folder in &folders {
-            assert!(!folder.exists());
+        assert_eq!(
+            outcomes,
+            outcomes_of(
+                &goes,
+                &[
+                    Came::Gone,
+                    Came::Stays(A_VIEW.to_owned()),
+                    Came::Stays(format!("{AN_AGENT}; its branch on origin has gone")),
+                    Came::Stays("it has ignored files: .env".to_owned()),
+                    Came::Gone,
+                ]
+            )
+        );
+        for kept in [viewed, far_worked, env] {
+            assert!(kept.folder.as_path().join(".git").is_file());
         }
+        assert!(!last.folder.as_path().exists());
     }
 
     #[test]
-    fn deleted_runs_remote_branch_deletes_in_parallel_via_at_once() {
+    fn deleted_asks_remotes_to_drop_branches_at_once() {
         use std::os::unix::fs::PermissionsExt as _;
-        use std::time::Instant;
 
         let scratch = tempfile::tempdir().unwrap();
         let scratch = scratch.path().canonicalize().unwrap();
-        let (up, repository) = (scratch.join("up"), scratch.join("r"));
-        ran(
-            &scratch,
-            &["init", "-q", "--bare", "-b", "main", up.to_str().unwrap()],
-        );
-        ran(
-            &scratch,
-            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
-        );
-        ran(&repository, &["commit", "-q", "--allow-empty", "-m", "one"]);
-        ran(
-            &repository,
-            &["remote", "add", "origin", up.to_str().unwrap()],
-        );
-        let head = oid(String::from_utf8(
-            git::scratch(&repository, &["rev-parse", "HEAD"]).unwrap(),
-        )
-        .unwrap()
-        .trim_end());
+        let repository = repository_with_origin(&scratch);
+        let goes = ["par-0", "par-1", "par-2", "par-3"]
+            .map(|name| goes_on_new_branch(&repository, name, Pushed::Goes(on_origin(name))));
+        assert!(goes.len() <= ASKS_AT_ONCE);
 
-        let names = ["par-0", "par-1", "par-2", "par-3", "par-4", "par-5"];
-        let mut items = Vec::new();
-        let mut folders = Vec::new();
-        for name in names {
-            let folder = scratch.join(format!("wt-{name}"));
-            let at = folder.to_str().unwrap();
-            ran(&repository, &["worktree", "add", "-q", "-b", name, at]);
-            ran(&repository, &["push", "-q", "origin", name]);
-            items.push(Goes {
-                branch: branch(name),
-                head: head.clone(),
-                ..goes(at, Pushed::Goes(on_origin(name)), None)
-            });
-            folders.push(folder);
-        }
-
-        let hooks = scratch.join("hooks");
-        let active = scratch.join("active");
-        let seen = scratch.join("seen");
+        let (hooks, met) = (scratch.join("hooks"), scratch.join("met"));
         fs::create_dir(&hooks).unwrap();
-        fs::create_dir(&active).unwrap();
-        fs::create_dir(&seen).unwrap();
+        fs::create_dir(&met).unwrap();
         let hook = hooks.join("pre-push");
         let script = format!(
-            "#!/bin/sh\ntouch \"{}/$$\"\nsleep 0.25\nls \"{}\" | wc -l > \"{}/$$\"\nrm -f \"{}/$$\"\n",
-            active.display(),
-            active.display(),
-            seen.display(),
-            active.display(),
+            "#!/bin/sh\ntouch '{met}'/$$\ntries=0\nwhile [ $(ls '{met}' | wc -l) -lt {all} ]; do\n\
+             tries=$((tries + 1))\n[ $tries -le 400 ] || exit 1\nsleep 0.05\ndone\n",
+            met = met.display(),
+            all = goes.len(),
         );
         fs::write(&hook, script).unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
@@ -7470,196 +7244,57 @@ mod tests {
             &["config", "core.hooksPath", hooks.to_str().unwrap()],
         );
 
-        let common = common_in(&repository);
-        let plan = plan_of(items);
-        let agreed = plan.deletes();
-        let planned = Planned::deletes(plan, common.clone(), protected_main(), false);
-        let Agreement::Agreed(agreed) = AgreedPlan::agree(planned, &agreed) else {
-            panic!("exact agreed plan did not agree");
-        };
-
-        let calls = AtomicUsize::new(0);
-        let started = Instant::now();
         let outcomes = deleted(
-            agreed,
-            || {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Ok(Occupied {
-                    views: Vec::new(),
-                    agents: Vec::new(),
-                    lunes: Vec::new(),
-                })
-            },
+            agreed_in(&repository, goes.to_vec()),
+            nobody_in,
             &PruneConfig::default(),
         );
-        let elapsed = started.elapsed();
 
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        let expected: Vec<Outcome> = folders
-            .iter()
-            .map(|folder| Outcome {
-                folder: folder.to_str().unwrap().to_owned(),
-                came: Came::Gone,
-            })
-            .collect();
-        assert_eq!(outcomes, expected);
-        let max_concurrent = fs::read_dir(&seen)
-            .unwrap()
-            .map(|entry| {
-                fs::read_to_string(entry.unwrap().path())
-                    .unwrap()
-                    .trim()
-                    .parse::<usize>()
-                    .unwrap()
-            })
-            .max()
-            .unwrap_or(0);
-        assert!(
-            max_concurrent >= 2,
-            "expected concurrent remote deletes, saw max concurrency {max_concurrent}"
+        assert_eq!(
+            outcomes,
+            outcomes_of(&goes, &vec![Came::Gone; goes.len()]),
+            "each push waits in its hook until every other push has started"
         );
-        assert!(
-            elapsed < Duration::from_millis(1250),
-            "expected 6 parallel 250ms pushes to finish under 1250ms, took {elapsed:?}"
-        );
-        let heads = remote_heads(&common, &remote("origin")).unwrap();
-        for name in names {
-            assert!(!heads.contains_key(name));
-        }
     }
 
     #[test]
-    fn deleted_surfaces_occupied_errors_for_phase_1_and_phase_3() {
+    fn deleted_says_whether_far_branches_went_when_occupancy_is_lost() {
         let scratch = tempfile::tempdir().unwrap();
-        let scratch = scratch.path().canonicalize().unwrap();
-        let (up, repository) = (scratch.join("up"), scratch.join("r"));
-        ran(
-            &scratch,
-            &["init", "-q", "--bare", "-b", "main", up.to_str().unwrap()],
-        );
-        ran(
-            &scratch,
-            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
-        );
-        ran(&repository, &["commit", "-q", "--allow-empty", "-m", "one"]);
-        ran(
-            &repository,
-            &["remote", "add", "origin", up.to_str().unwrap()],
-        );
-        let head = oid(String::from_utf8(
-            git::scratch(&repository, &["rev-parse", "HEAD"]).unwrap(),
-        )
-        .unwrap()
-        .trim_end());
+        let repository = repository_with_origin(&scratch.path().canonicalize().unwrap());
+        let goes = ["first", "second"]
+            .map(|name| goes_on_new_branch(&repository, name, Pushed::Goes(on_origin(name))));
+        let far_heads = || remote_heads(&common_in(&repository), &remote("origin")).unwrap();
 
-        let first = scratch.join("wt-first");
-        let second = scratch.join("wt-second");
-        for (name, folder) in [("first", &first), ("second", &second)] {
-            let at = folder.to_str().unwrap();
-            ran(&repository, &["worktree", "add", "-q", "-b", name, at]);
-            ran(&repository, &["push", "-q", "origin", name]);
-        }
-
-        let common = common_in(&repository);
-        let make_agreed = || {
-            let items = vec![
-                Goes {
-                    branch: branch("first"),
-                    head: head.clone(),
-                    ..goes(
-                        first.to_str().unwrap(),
-                        Pushed::Goes(on_origin("first")),
-                        None,
-                    )
-                },
-                Goes {
-                    branch: branch("second"),
-                    head: head.clone(),
-                    ..goes(
-                        second.to_str().unwrap(),
-                        Pushed::Goes(on_origin("second")),
-                        None,
-                    )
-                },
-            ];
-            let plan = plan_of(items);
-            let agreed = plan.deletes();
-            let planned = Planned::deletes(plan, common.clone(), protected_main(), false);
-            let Agreement::Agreed(agreed) = AgreedPlan::agree(planned, &agreed) else {
-                panic!("exact agreed plan did not agree");
-            };
-            agreed
-        };
-
-        let phase1_calls = AtomicUsize::new(0);
-        let phase1_outcomes = deleted(
-            make_agreed(),
+        let calls = AtomicUsize::new(0);
+        let lost_before = deleted(
+            agreed_in(&repository, goes.to_vec()),
             || {
-                phase1_calls.fetch_add(1, Ordering::Relaxed);
+                calls.fetch_add(1, Ordering::Relaxed);
                 Err("daemon down".to_owned())
             },
             &PruneConfig::default(),
         );
-        assert_eq!(phase1_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            phase1_outcomes,
-            vec![
-                Outcome {
-                    folder: first.to_str().unwrap().to_owned(),
-                    came: Came::Stays("lune cannot tell its views: daemon down".to_owned()),
-                },
-                Outcome {
-                    folder: second.to_str().unwrap().to_owned(),
-                    came: Came::Stays("lune cannot tell its views: daemon down".to_owned()),
-                },
-            ]
-        );
-        assert!(first.join(".git").is_file());
-        assert!(second.join(".git").is_file());
-        let heads = remote_heads(&common, &remote("origin")).unwrap();
-        assert!(heads.contains_key("first"));
-        assert!(heads.contains_key("second"));
+        let why = Came::Stays("lune cannot tell its views: daemon down".to_owned());
+        assert_eq!(lost_before, outcomes_of(&goes, &[why.clone(), why]));
+        assert_eq!(calls.into_inner(), 1);
+        assert_eq!(far_heads().len(), goes.len());
 
-        let phase3_calls = AtomicUsize::new(0);
-        let phase3_outcomes = deleted(
-            make_agreed(),
-            || {
-                if phase3_calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Ok(Occupied {
-                        views: Vec::new(),
-                        agents: Vec::new(),
-                        lunes: Vec::new(),
-                    })
-                } else {
-                    Err("daemon lost".to_owned())
-                }
+        let calls = AtomicUsize::new(0);
+        let lost_after = deleted(
+            agreed_in(&repository, goes.to_vec()),
+            || match calls.fetch_add(1, Ordering::Relaxed) {
+                0 => nobody_in(),
+                _ => Err("daemon lost".to_owned()),
             },
             &PruneConfig::default(),
         );
-        assert_eq!(phase3_calls.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            phase3_outcomes,
-            vec![
-                Outcome {
-                    folder: first.to_str().unwrap().to_owned(),
-                    came: Came::Stays(
-                        "lune cannot tell its views: daemon lost; its branch on origin has gone"
-                            .to_owned(),
-                    ),
-                },
-                Outcome {
-                    folder: second.to_str().unwrap().to_owned(),
-                    came: Came::Stays(
-                        "lune cannot tell its views: daemon lost; its branch on origin has gone"
-                            .to_owned(),
-                    ),
-                },
-            ]
+        let why = Came::Stays(
+            "lune cannot tell its views: daemon lost; its branch on origin has gone".to_owned(),
         );
-        assert!(first.join(".git").is_file());
-        assert!(second.join(".git").is_file());
-        let heads = remote_heads(&common, &remote("origin")).unwrap();
-        assert!(!heads.contains_key("first"));
-        assert!(!heads.contains_key("second"));
+        assert_eq!(lost_after, outcomes_of(&goes, &[why.clone(), why]));
+        assert!(far_heads().is_empty());
+        for goes in &goes {
+            assert!(goes.folder.as_path().join(".git").is_file());
+        }
     }
 }
