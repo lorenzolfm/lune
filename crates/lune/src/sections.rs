@@ -574,7 +574,7 @@ fn fill_shown(
     assert_eq!(
         rendered.len(),
         span.len(),
-        "a cached span keeps its height at any wall time"
+        "a cached span keeps its height all through its local day"
     );
     for (line, drawn) in span.clone().zip(rendered) {
         if shown.contains(&line) {
@@ -634,6 +634,10 @@ impl SheetGeometry {
             entries: entry_spans,
             headings,
         }
+    }
+
+    fn holds_at(&self, width: usize, wall: SystemTime) -> bool {
+        self.width == width && self.day_start == crate::local_time::day_start(wall)
     }
 
     fn entry_at(&self, line: usize) -> Option<usize> {
@@ -740,11 +744,18 @@ impl<E: Entry> Sheet<E> {
         self.top
     }
 
+    #[must_use]
+    pub fn day_start(&self) -> SystemTime {
+        self.geometry.as_ref().map_or_else(
+            || crate::local_time::day_start(SystemTime::now()),
+            |cached| cached.day_start,
+        )
+    }
+
     fn geometry_at(&mut self, width: usize) -> &SheetGeometry {
         let now = SystemTime::now();
-        let day_start = crate::local_time::day_start(now);
         let geometry = match self.geometry.take() {
-            Some(cached) if cached.width == width && cached.day_start == day_start => cached,
+            Some(cached) if cached.holds_at(width, now) => cached,
             Some(_) | None => SheetGeometry::build(&self.header, &self.entries, width, now),
         };
         self.geometry.insert(geometry)
@@ -829,9 +840,8 @@ impl<E: Entry> Sheet<E> {
                 sinces: Vec::new(),
             };
         }
-        let day_start = crate::local_time::day_start(wall);
         match &self.geometry {
-            Some(cached) if cached.width == width && cached.day_start == day_start => {
+            Some(cached) if cached.holds_at(width, wall) => {
                 self.render_in_geometry(cached, room, wall)
             }
             Some(_) | None => {
@@ -3460,7 +3470,7 @@ mod tests {
         );
 
         let before_viewport = count();
-        let viewport = sheet.render_viewport(32, 6, SystemTime::now(), "");
+        let viewport = sheet.render_viewport(32, 6, sheet.day_start(), "");
         assert_eq!(viewport.lines.len(), 6);
         let formatted = count() - before_viewport;
         assert!(

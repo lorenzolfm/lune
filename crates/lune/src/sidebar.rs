@@ -7968,7 +7968,9 @@ impl SidebarState {
     }
 
     fn section_shown(&self, width: usize, room: usize) -> SectionShown {
-        let sheet = self.sheet_viewport(width, room, SystemTime::UNIX_EPOCH);
+        let sheet = self
+            .sheet_day_start()
+            .and_then(|day_start| self.sheet_viewport(width, room, day_start));
         let (top, lit, lines, sinces) = match sheet {
             Some(viewport) => (
                 viewport.top,
@@ -9041,6 +9043,16 @@ impl SidebarState {
             Showing::Reviews => self.reviews.reveal(width, room, held),
             Showing::Orchestrators => self.orchestrators.reveal(width, room, held),
             Showing::Inbox => self.inbox.reveal(width, room, held),
+        }
+    }
+
+    fn sheet_day_start(&self) -> Option<SystemTime> {
+        match self.showing {
+            Showing::Work => None,
+            Showing::Flows => Some(self.flows.day_start()),
+            Showing::Reviews => Some(self.reviews.day_start()),
+            Showing::Orchestrators => Some(self.orchestrators.day_start()),
+            Showing::Inbox => Some(self.inbox.day_start()),
         }
     }
 
@@ -35291,6 +35303,41 @@ mod tests {
             }
         });
         assert_eq!(toasted(&sidebar), Vec::new());
+    }
+
+    #[test]
+    fn the_view_lays_a_limited_flow_out_on_the_day_it_is_drawn() {
+        let today = local_time::day_start(SystemTime::now());
+        let mut sidebar = own_two_sessions();
+        sidebar.edit(|state| {
+            let known = state.shelves[0].projects_mut().first_mut().unwrap();
+            let mut flow = shown_flow(FlowStatus::Paused {
+                reason: PauseReason::AgentQuotaLimited,
+                taken_over: false,
+                notice_dismissed: false,
+            });
+            flow.limit_resets_at = Some(today + Duration::from_mins(14 * 60 + 30));
+            known.worktrees_mut().first_mut().unwrap().flow = Some(Box::new(flow));
+            state.reflow(test_wall());
+        });
+        sidebar.place_rows(Rect::new(0, 0, 60, 20));
+        sidebar.show_section(Showing::Flows, test_wall());
+        assert_eq!(sidebar.flows.entries().len(), 1);
+
+        let (width, room) = sidebar.sheet_room().unwrap();
+        let noon = today + Duration::from_hours(12);
+        let drawn = sidebar.flows.render_viewport(width, room, noon, NO_FLOWS);
+        let drawn: Vec<String> = drawn.lines.iter().map(ToString::to_string).collect();
+        assert!(
+            drawn
+                .iter()
+                .any(|line| line.contains("waiting for agent quota")),
+            "{drawn:?}"
+        );
+        let SidebarView::Expanded(view) = sidebar.view() else {
+            panic!("a placed sidebar is expanded");
+        };
+        assert_eq!(view.section.lines, drawn);
     }
 
     #[test]
