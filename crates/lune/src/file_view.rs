@@ -7,17 +7,23 @@ use lune_diff::highlight::{Language, SyntaxRole, TokenSpan, highlight_line};
 use lune_protocol::diff::RelativePath;
 use luned::files::{FileBody, ReadFileContent};
 use luned::keys::SingleKeyShortcuts;
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::cursor::{self, CursorPlacement};
 use crate::fuzzy::SingleLine;
 use crate::menu::{self, PaneKey};
 use crate::moonlight;
+use crate::sidebar;
+use crate::sweep;
 
 const SEARCH_QUERY_BYTES_MAX: usize = 128;
+const ERROR_MESSAGE_BYTES_MAX: usize = 2048;
+const ERROR_MESSAGE_SCAN_CHARS_MAX: usize = ERROR_MESSAGE_BYTES_MAX * 4;
+const DEFAULT_ERROR_MESSAGE: &str = "Could not read file";
 const MOUSE_SCROLL_LINES: usize = 3;
 const TAB_SPACES: &str = "    ";
 const HEADER_ROWS: u16 = 1;
@@ -25,6 +31,12 @@ const BANNER_ROWS: u16 = 1;
 const FOOTER_ROWS: u16 = 1;
 const FOOTER_HINTS: &str =
     " j/k scroll · Ctrl-d/Ctrl-u half page · / search · n/N match · g/G top/bottom · e edit ";
+const SEARCH_TYPING_HINTS: &str = "Enter find · Esc cancel";
+const SEARCH_BROWSE_HINTS: &str = "n/N match · Esc clear";
+const SEARCH_BROWSE_EMPTY_HINTS: &str = "Esc clear";
+
+const _: () = assert!(ERROR_MESSAGE_BYTES_MAX >= DEFAULT_ERROR_MESSAGE.len());
+const _: () = assert!(ERROR_MESSAGE_SCAN_CHARS_MAX >= ERROR_MESSAGE_BYTES_MAX);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileAction {
@@ -79,60 +91,273 @@ impl FilePaneContext {
 
 type Query = SingleLine<SEARCH_QUERY_BYTES_MAX>;
 
-#[derive(Clone, Debug, Default)]
-struct FileSearch {
-    query: Query,
-    typing: bool,
-    matches: Vec<usize>,
-    active: usize,
-}
+mod file_search {
+    use luned::keys::SingleKeyShortcuts;
 
-impl FileSearch {
-    fn is_active(&self) -> bool {
-        self.typing || !self.query.is_empty()
+    use super::{
+        CodeLines, Query, SEARCH_BROWSE_EMPTY_HINTS, SEARCH_BROWSE_HINTS, SEARCH_TYPING_HINTS,
+    };
+    use crate::{menu, sidebar, sweep};
+
+    #[derive(Clone, Debug, Default)]
+    enum SearchMatches {
+        #[default]
+        Empty,
+        Found {
+            lines: Vec<usize>,
+            active: usize,
+        },
     }
 
-    fn needle(&self) -> String {
-        self.query.as_str().to_ascii_lowercase()
-    }
-
-    fn recompute(&mut self, lines: &CodeLines) {
-        let needle = self.needle();
-        self.active = 0;
-        self.matches.clear();
-        if needle.is_empty() {
-            return;
+    impl SearchMatches {
+        fn of(lines: Vec<usize>) -> Self {
+            if lines.is_empty() {
+                return Self::Empty;
+            }
+            assert!(
+                lines.windows(2).all(|pair| pair[0] < pair[1]),
+                "search matches are strictly ascending for binary search"
+            );
+            Self::Found { lines, active: 0 }
         }
-        self.matches.extend(
-            lines
+
+        fn is_empty(&self) -> bool {
+            matches!(self, Self::Empty)
+        }
+
+        fn contains(&self, line_index: usize) -> bool {
+            match self {
+                Self::Empty => false,
+                Self::Found { lines, .. } => lines.binary_search(&line_index).is_ok(),
+            }
+        }
+
+        fn current_line(&self) -> Option<usize> {
+            match self {
+                Self::Empty => None,
+                Self::Found { lines, active } => {
+                    assert!(*active < lines.len(), "active search match stays in bounds");
+                    Some(lines[*active])
+                }
+            }
+        }
+
+        fn step(&mut self, forward: bool) {
+            let Self::Found { lines, active } = self else {
+                return;
+            };
+            let len = lines.len();
+            assert!(len > 0, "found search matches are non-empty");
+            assert!(*active < len, "active search match stays in bounds");
+            let by = if forward { 1 } else { len - 1 };
+            *active = (*active + by) % len;
+            assert!(*active < len, "stepped search match stays in bounds");
+        }
+
+        fn count_label(&self) -> String {
+            match self {
+                Self::Empty => "0 matches".to_owned(),
+                Self::Found { lines, active } => {
+                    assert!(*active < lines.len(), "active search match stays in bounds");
+                    format!("{}/{}", *active + 1, lines.len())
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct ActiveSearch {
+        query: Query,
+        matches: SearchMatches,
+    }
+
+    impl ActiveSearch {
+        fn needle(&self) -> String {
+            self.query.as_str().to_ascii_lowercase()
+        }
+
+        fn recompute(&mut self, lines: &CodeLines) {
+            let needle = self.needle();
+            if needle.is_empty() {
+                self.matches = SearchMatches::Empty;
+                return;
+            }
+            let found: Vec<usize> = lines
                 .texts()
                 .enumerate()
                 .filter(|(_, text)| text.to_ascii_lowercase().contains(&needle))
-                .map(|(index, _)| index),
-        );
-    }
-
-    fn current_line(&self) -> Option<usize> {
-        self.matches.get(self.active).copied()
-    }
-
-    fn step(&mut self, forward: bool) {
-        let len = self.matches.len();
-        if len == 0 {
-            return;
+                .map(|(index, _)| index)
+                .collect();
+            self.matches = SearchMatches::of(found);
         }
-        let by = if forward { 1 } else { len - 1 };
-        self.active = (self.active + by) % len;
+
+        fn footer(&self, typing: bool, shortcuts: SingleKeyShortcuts, width: usize) -> String {
+            const QUERY_COLUMNS_MIN: usize = 4;
+            let count = self.matches.count_label();
+            let caret = if typing { "_" } else { "" };
+            let raw_hints = if typing {
+                SEARCH_TYPING_HINTS
+            } else if self.matches.is_empty() {
+                SEARCH_BROWSE_EMPTY_HINTS
+            } else {
+                SEARCH_BROWSE_HINTS
+            };
+            let hints = menu::pane_hints(raw_hints, shortcuts);
+            assert!(!hints.is_empty(), "search footer always retains Esc hint");
+            let status = format!("  ({count})");
+            let prefix = if width > 2 { " /" } else { "/" };
+            let room = width.saturating_sub(prefix.len() + caret.len());
+            let query = self.query.as_str();
+            let budget = if room >= status.len() + sweep::cells(query).min(QUERY_COLUMNS_MIN) {
+                room - status.len()
+            } else {
+                room
+            };
+            let fitted = sidebar::tail(query, budget);
+            format!("{prefix}{fitted}{caret}{status}  {hints} ")
+        }
     }
 
-    fn footer(&self) -> String {
-        let count = if self.matches.is_empty() {
-            "0 matches".to_owned()
-        } else {
-            format!("{}/{}", self.active + 1, self.matches.len())
-        };
-        let caret = if self.typing { "_" } else { "" };
-        format!(" /{}{caret}  ({count})", self.query)
+    #[derive(Clone, Debug, Default)]
+    enum SearchMode {
+        #[default]
+        Inactive,
+        Typing(ActiveSearch),
+        Browsing(ActiveSearch),
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct FileSearch(SearchMode);
+
+    impl FileSearch {
+        pub(super) fn is_typing(&self) -> bool {
+            matches!(self.0, SearchMode::Typing(_))
+        }
+
+        fn active(&self) -> Option<&ActiveSearch> {
+            match &self.0 {
+                SearchMode::Inactive => None,
+                SearchMode::Typing(state) | SearchMode::Browsing(state) => Some(state),
+            }
+        }
+
+        pub(super) fn has_matches(&self) -> bool {
+            self.current_line().is_some()
+        }
+
+        pub(super) fn contains_match(&self, line_index: usize) -> bool {
+            self.active()
+                .is_some_and(|state| state.matches.contains(line_index))
+        }
+
+        pub(super) fn needle(&self) -> String {
+            self.active().map_or_else(String::new, ActiveSearch::needle)
+        }
+
+        pub(super) fn current_line(&self) -> Option<usize> {
+            self.active()?.matches.current_line()
+        }
+
+        pub(super) fn start(&mut self) {
+            let existing = std::mem::take(&mut self.0);
+            self.0 = match existing {
+                SearchMode::Inactive => SearchMode::Typing(ActiveSearch::default()),
+                SearchMode::Typing(state) | SearchMode::Browsing(state) => {
+                    SearchMode::Typing(state)
+                }
+            };
+        }
+
+        pub(super) fn commit(&mut self) {
+            assert!(self.is_typing(), "only a typed search can be committed");
+            if let SearchMode::Typing(state) = std::mem::take(&mut self.0)
+                && !state.query.is_empty()
+            {
+                self.0 = SearchMode::Browsing(state);
+            }
+        }
+
+        pub(super) fn clear(&mut self) -> bool {
+            let was_active = !matches!(self.0, SearchMode::Inactive);
+            self.0 = SearchMode::Inactive;
+            was_active
+        }
+
+        pub(super) fn edit_query(
+            &mut self,
+            lines: &CodeLines,
+            edit: impl FnOnce(&mut Query) -> bool,
+        ) -> bool {
+            let SearchMode::Typing(state) = &mut self.0 else {
+                return false;
+            };
+            if !edit(&mut state.query) {
+                return false;
+            }
+            state.recompute(lines);
+            true
+        }
+
+        pub(super) fn step(&mut self, forward: bool) {
+            match &mut self.0 {
+                SearchMode::Inactive => {}
+                SearchMode::Typing(state) | SearchMode::Browsing(state) => {
+                    state.matches.step(forward);
+                }
+            }
+        }
+
+        pub(super) fn footer(&self, shortcuts: SingleKeyShortcuts, width: usize) -> Option<String> {
+            let state = self.active()?;
+            assert!(self.is_typing() || !state.query.is_empty());
+            Some(state.footer(self.is_typing(), shortcuts, width))
+        }
+    }
+}
+
+use file_search::FileSearch;
+
+#[derive(Clone, Debug)]
+struct ErrorMessage(String);
+
+impl ErrorMessage {
+    fn new(raw: &str) -> Self {
+        let mut out = String::with_capacity(raw.len().min(ERROR_MESSAGE_BYTES_MAX));
+        let mut pending_space = false;
+        for ch in raw.chars().take(ERROR_MESSAGE_SCAN_CHARS_MAX) {
+            if ch.is_control() || ch.is_whitespace() {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            let space_bytes = usize::from(pending_space);
+            if out.len() + space_bytes + ch.len_utf8() > ERROR_MESSAGE_BYTES_MAX {
+                break;
+            }
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+        if out.is_empty() {
+            out.push_str(DEFAULT_ERROR_MESSAGE);
+        }
+        assert!(!out.is_empty(), "sanitized error message is never empty");
+        assert!(
+            out.len() <= ERROR_MESSAGE_BYTES_MAX,
+            "sanitized error message stays within byte bound"
+        );
+        assert!(
+            !out.chars().any(char::is_control),
+            "sanitized error message contains no control characters"
+        );
+        Self(out)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -283,21 +508,18 @@ impl FileText {
     }
 
     fn start_search(&mut self) -> bool {
-        self.search.typing = true;
+        self.search.start();
         true
     }
 
     fn clear_search(&mut self) -> bool {
-        let was_active = self.search.is_active();
-        self.search = FileSearch::default();
-        was_active
+        self.search.clear()
     }
 
     fn edit_query(&mut self, edit: impl FnOnce(&mut Query) -> bool) -> bool {
-        if !edit(&mut self.search.query) {
+        if !self.search.edit_query(&self.lines, edit) {
             return false;
         }
-        self.search.recompute(&self.lines);
         self.jump_to_match();
         true
     }
@@ -307,12 +529,9 @@ impl FileText {
             return false;
         }
         match key.code {
-            KeyCode::Esc => {
-                self.search.typing = false;
-                true
-            }
+            KeyCode::Esc => self.clear_search(),
             KeyCode::Enter => {
-                self.search.typing = false;
+                self.search.commit();
                 self.jump_to_match();
                 true
             }
@@ -370,6 +589,8 @@ impl FileText {
         area: Rect,
         shortcuts: SingleKeyShortcuts,
     ) -> u16 {
+        assert!(area.width > 0, "file text draw requires non-zero width");
+        assert!(area.height > 0, "file text draw requires non-zero height");
         let bottom = area.bottom();
         let place = if self.lines.is_empty() {
             "0 lines".to_owned()
@@ -377,53 +598,68 @@ impl FileText {
             format!("{}/{}", self.cursor + 1, self.lines.len())
         };
         let language = language_label(self.lines.language());
-        draw_header(buffer, area, &format!(" {path}  [{language}]  {place}"));
+        draw_pinned_header(
+            buffer,
+            area,
+            path.as_str(),
+            &format!("[{language}]  {place}"),
+        );
 
         let footer = (area.height > HEADER_ROWS + FOOTER_ROWS).then(|| bottom - FOOTER_ROWS);
         let body_bottom = footer.unwrap_or(bottom);
         if let Some(total_bytes) = self.cut_from {
+            let size = format_byte_size(total_bytes);
             let banner = format!(
-                "Only the start of this file is shown ({total_bytes} bytes){}",
+                "Only the start of this file is shown ({size}){}",
                 edit_hint(shortcuts)
             );
             draw_banner(buffer, area, body_bottom, &banner);
         }
         let body = area.y.saturating_add(self.rows_above()).min(body_bottom);
+        assert!(body <= body_bottom, "body start does not pass body bottom");
         self.viewport_height = usize::from(body_bottom - body).max(1);
         self.clamp_cursor();
 
-        let digits = self.lines.len().max(1).to_string().len().max(3);
-        let needle = self.search.needle();
-        let visible = usize::from(body_bottom - body);
-        let shown = self.lines.iter_highlighted(self.scroll, visible);
-        for (y, (index, line, tokens)) in (body..body_bottom).zip(shown) {
-            let backdrop = if index == self.cursor {
-                Some(moonlight::CURSOR)
-            } else if self.search.matches.binary_search(&index).is_ok() {
-                Some(moonlight::SELECTED)
-            } else {
-                None
-            };
-            let number = if let Some(backdrop) = backdrop {
-                fill_row(buffer, area, y, Style::new().bg(backdrop));
-                moonlight::on(moonlight::MUTE, backdrop)
-            } else {
-                Style::new().fg(moonlight::MUTE)
-            };
-            let mut spans = vec![Span::styled(format!("{:>digits$}  ", index + 1), number)];
-            spans.extend(highlighted_spans(line, tokens, backdrop, &needle));
-            draw_spans(buffer, area, y, &spans);
+        if self.lines.is_empty() {
+            if self.cut_from.is_none() && body < body_bottom {
+                let placeholder = format!(" Empty file{}", edit_hint(shortcuts));
+                let style = Style::new().fg(moonlight::MUTE);
+                buffer.set_stringn(area.x, body, placeholder, usize::from(area.width), style);
+            }
+        } else {
+            let digits = self.lines.len().to_string().len().max(3);
+            let needle = self.search.needle();
+            let visible = usize::from(body_bottom - body);
+            let shown = self.lines.iter_highlighted(self.scroll, visible);
+            for (y, (index, line, tokens)) in (body..body_bottom).zip(shown) {
+                let backdrop = if index == self.cursor {
+                    Some(moonlight::CURSOR)
+                } else if self.search.contains_match(index) {
+                    Some(moonlight::SELECTED)
+                } else {
+                    None
+                };
+                let number = if let Some(backdrop) = backdrop {
+                    fill_row(buffer, area, y, Style::new().bg(backdrop));
+                    moonlight::on(moonlight::MUTE, backdrop)
+                } else {
+                    Style::new().fg(moonlight::MUTE)
+                };
+                let mut spans = vec![Span::styled(format!("{:>digits$}  ", index + 1), number)];
+                let room = usize::from(area.width).saturating_sub(digits + 2);
+                spans.extend(highlighted_spans(line, tokens, backdrop, &needle, room));
+                draw_spans(buffer, area, y, &spans);
+            }
         }
 
         if let Some(footer) = footer {
             let style = Style::new().bg(moonlight::HEADER).fg(moonlight::MUTE);
-            let told = if self.search.is_active() {
-                self.search.footer().into()
-            } else {
-                menu::pane_hints(FOOTER_HINTS, shortcuts)
+            let told = match self.search.footer(shortcuts, usize::from(area.width)) {
+                Some(search_footer) => search_footer.into(),
+                None => menu::pane_hints(FOOTER_HINTS, shortcuts),
             };
             draw_bar(buffer, area, footer, &told, style);
-            if self.search.typing {
+            if self.search.is_typing() {
                 return footer;
             }
         }
@@ -438,7 +674,7 @@ enum FilePaneState {
     Reading,
     Text(Box<FileText>),
     Binary { total_bytes: u64 },
-    Failed(String),
+    Failed(ErrorMessage),
 }
 
 #[derive(Clone, Debug)]
@@ -463,7 +699,7 @@ impl FilePane {
 
     #[must_use]
     pub fn is_capturing_keys(&self) -> bool {
-        matches!(&self.state, FilePaneState::Text(text) if text.search.typing)
+        matches!(&self.state, FilePaneState::Text(text) if text.search.is_typing())
     }
 
     pub fn mark_unread(&mut self) {
@@ -492,14 +728,14 @@ impl FilePane {
                 total_bytes,
                 body: FileBody::Binary,
             }) => FilePaneState::Binary { total_bytes },
-            Err(why) => FilePaneState::Failed(why),
+            Err(why) => FilePaneState::Failed(ErrorMessage::new(&why)),
         };
     }
 
     pub fn pane_context(&self) -> FilePaneContext {
         match &self.state {
             FilePaneState::Text(text) => FilePaneContext::Text {
-                has_matches: !text.search.matches.is_empty(),
+                has_matches: text.search.has_matches(),
             },
             FilePaneState::Unread
             | FilePaneState::Reading
@@ -532,7 +768,7 @@ impl FilePane {
 
     pub fn key(&mut self, key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> FileAction {
         if let FilePaneState::Text(text) = &mut self.state
-            && text.search.typing
+            && text.search.is_typing()
         {
             return FileAction::redraw_if(text.search_key(key));
         }
@@ -554,7 +790,7 @@ impl FilePane {
 
     pub fn paste(&mut self, pasted: &str) -> bool {
         match &mut self.state {
-            FilePaneState::Text(text) if text.search.typing => {
+            FilePaneState::Text(text) if text.search.is_typing() => {
                 text.edit_query(|query| query.push_str(pasted))
             }
             _ => false,
@@ -587,20 +823,37 @@ impl FilePane {
                 area.y
             }
             FilePaneState::Failed(why) => {
-                let header = Style::new().fg(moonlight::RED).add_modifier(Modifier::BOLD);
-                let told = format!("Could not read {path}");
-                buffer.set_stringn(area.x, area.y, told, width, header);
-                if area.height > 1 {
-                    buffer.set_stringn(area.x, area.y + 1, why, width, mute);
+                draw_pinned_header(buffer, area, path.as_str(), "[Error]");
+                let bottom = area.bottom();
+                let footer =
+                    (area.height > HEADER_ROWS + FOOTER_ROWS).then(|| bottom - FOOTER_ROWS);
+                let body_bottom = footer.unwrap_or(bottom);
+                let body = area.y.saturating_add(HEADER_ROWS).min(body_bottom);
+                let (text_x, wrap_width) = if width > 2 {
+                    (area.x + 1, width - 2)
+                } else {
+                    (area.x, width)
+                };
+                let message = why.as_str();
+                assert!(
+                    !message.is_empty(),
+                    "failed file error message is non-empty"
+                );
+                assert!(wrap_width > 0, "error wrap width is positive");
+                for (y, line) in (body..body_bottom).zip(textwrap::wrap(message, wrap_width)) {
+                    buffer.set_stringn(text_x, y, line.as_ref(), wrap_width, mute);
+                }
+                if let Some(footer) = footer {
+                    let style = Style::new().bg(moonlight::HEADER).fg(moonlight::MUTE);
+                    let told = format!(" {}", edit_action_hint(shortcuts));
+                    draw_bar(buffer, area, footer, &told, style);
                 }
                 area.y
             }
             FilePaneState::Binary { total_bytes } => {
-                draw_header(buffer, area, &format!(" {path}  [Binary]"));
-                let banner = format!(
-                    "Binary file ({total_bytes} bytes), no preview{}",
-                    edit_hint(shortcuts)
-                );
+                draw_pinned_header(buffer, area, path.as_str(), "[Binary]");
+                let size = format_byte_size(*total_bytes);
+                let banner = format!("Binary file ({size}), no preview{}", edit_hint(shortcuts));
                 draw_banner(buffer, area, area.bottom(), &banner);
                 area.y
             }
@@ -616,10 +869,14 @@ pub fn tab_label(path: &RelativePath) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
-fn edit_hint(shortcuts: SingleKeyShortcuts) -> String {
+fn edit_action_hint(shortcuts: SingleKeyShortcuts) -> String {
     let key = menu::pane_keys("e", shortcuts)
         .unwrap_or_else(|| menu::space_keys(crate::actions::Action::FileEdit));
-    format!(" · {key} opens it in $EDITOR")
+    format!("{key} opens it in $EDITOR")
+}
+
+fn edit_hint(shortcuts: SingleKeyShortcuts) -> String {
+    format!(" · {}", edit_action_hint(shortcuts))
 }
 
 fn fill_row(buffer: &mut Buffer, area: Rect, y: u16, style: Style) {
@@ -635,9 +892,81 @@ fn draw_bar(buffer: &mut Buffer, area: Rect, y: u16, told: &str, style: Style) {
     buffer.set_stringn(area.x, y, told, usize::from(area.width), style);
 }
 
-fn draw_header(buffer: &mut Buffer, area: Rect, told: &str) {
+fn draw_pinned_header(buffer: &mut Buffer, area: Rect, left: &str, right: &str) {
+    assert!(
+        area.height >= HEADER_ROWS,
+        "pinned header requires at least one row"
+    );
+    let right_width = sweep::cells(right);
+    assert!(right_width > 0, "pinned header requires non-empty metadata");
     let style = Style::new().bg(moonlight::HEADER).fg(moonlight::TEXT);
-    draw_bar(buffer, area, area.y, told, style);
+    fill_row(buffer, area, area.y, style);
+    let width = usize::from(area.width);
+    if width == 0 {
+        return;
+    }
+    if right_width >= width {
+        buffer.set_stringn(area.x, area.y, right, width, style);
+        return;
+    }
+    let right_margin = usize::from(width >= right_width + 2);
+    let right_offset = width - right_width - right_margin;
+    assert!(right_offset < width, "right header fits within width");
+    let right_x = area
+        .x
+        .saturating_add(u16::try_from(right_offset).expect("right offset fits a u16"));
+    buffer.set_stringn(right_x, area.y, right, right_width, style);
+    let gap = if right_offset >= 4 { 2 } else { 1 };
+    let left_budget = right_offset.saturating_sub(1 + gap);
+    if left_budget > 0 {
+        assert!(
+            1 + left_budget < right_offset,
+            "left header text leaves a gap before pinned metadata"
+        );
+        let fitted = sidebar::tail(left, left_budget);
+        buffer.set_stringn(area.x + 1, area.y, fitted, left_budget, style);
+    }
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    const UNITS: [(u64, &str); 3] = [(KIB, "KiB"), (MIB, "MiB"), (GIB, "GiB")];
+    const TENTHS_PROMOTE_MIN: u128 = 10_240;
+    const _: () = assert!(TENTHS_PROMOTE_MIN == 10 * KIB as u128);
+
+    if bytes < KIB {
+        return format!("{bytes} B");
+    }
+    let mut unit_index = if bytes < MIB {
+        0
+    } else if bytes < GIB {
+        1
+    } else {
+        2
+    };
+    let rounded_tenths = |unit: u64| -> u128 {
+        let unit = u128::from(unit);
+        (u128::from(bytes) * 10 + unit / 2) / unit
+    };
+    let mut tenths = rounded_tenths(UNITS[unit_index].0);
+    if tenths >= TENTHS_PROMOTE_MIN && unit_index + 1 < UNITS.len() {
+        unit_index += 1;
+        tenths = rounded_tenths(UNITS[unit_index].0);
+    }
+    assert!(
+        unit_index + 1 == UNITS.len() || tenths < TENTHS_PROMOTE_MIN,
+        "at most one unit promotion is needed after rounding"
+    );
+    let label = UNITS[unit_index].1;
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    if frac == 0 {
+        format!("{whole} {label}")
+    } else {
+        format!("{whole}.{frac} {label}")
+    }
 }
 
 fn draw_banner(buffer: &mut Buffer, area: Rect, bottom: u16, told: &str) {
@@ -704,97 +1033,93 @@ const fn language_label(language: Language) -> &'static str {
     }
 }
 
+fn visible_prefix(line: &str, mut columns: usize) -> &str {
+    if columns >= line.len() {
+        return line;
+    }
+    for (start, grapheme) in line.grapheme_indices(true) {
+        let width = usize::from(grapheme.cell_width());
+        if width > columns {
+            return &line[..start];
+        }
+        columns -= width;
+    }
+    line
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Highlight {
+    Syntax(SyntaxRole),
+    Match,
+}
+
 fn highlighted_spans(
     line: &str,
     tokens: &[TokenSpan],
     bg: Option<Color>,
     needle: &str,
+    columns: usize,
 ) -> Vec<Span<'static>> {
+    let visible = visible_prefix(line, columns);
+    let search_end =
+        line.floor_char_boundary(visible.len().saturating_add(needle.len()).min(line.len()));
+    let folded = if needle.is_empty() {
+        String::new()
+    } else {
+        line[..search_end].to_ascii_lowercase()
+    };
+    let mut hits = folded
+        .match_indices(needle)
+        .filter(|(_, hit)| !hit.is_empty())
+        .peekable();
+    let mut syntax = tokens.iter().peekable();
     let mut spans = Vec::new();
-    let mut pos = 0usize;
-    let query_hit = (!needle.is_empty())
-        .then(|| line.to_ascii_lowercase().find(needle))
-        .flatten()
-        .map(|start| (start, start + needle.len()));
-
-    for token in tokens {
-        let start = token.start.min(line.len());
-        let end = token.end.min(line.len());
-        if start > pos {
-            push_styled_slice(
-                &mut spans,
-                line,
-                pos,
-                start,
-                SyntaxRole::Plain,
-                bg,
-                query_hit,
-            );
-        }
-        if end > start {
-            push_styled_slice(&mut spans, line, start, end, token.role, bg, query_hit);
-            pos = end;
+    let mut start = 0;
+    let mut role = Highlight::Syntax(SyntaxRole::Plain);
+    for (at, grapheme) in visible.grapheme_indices(true) {
+        while syntax.next_if(|token| token.end <= at).is_some() {}
+        while hits
+            .next_if(|(offset, hit)| offset + hit.len() <= at)
+            .is_some()
+        {}
+        let next = if hits
+            .peek()
+            .is_some_and(|(offset, _)| *offset < at + grapheme.len())
+        {
+            Highlight::Match
+        } else {
+            Highlight::Syntax(
+                syntax
+                    .peek()
+                    .filter(|token| token.start <= at)
+                    .map_or(SyntaxRole::Plain, |token| token.role),
+            )
+        };
+        if next != role {
+            if start < at {
+                spans.push(styled_slice(&visible[start..at], role, bg));
+            }
+            start = at;
+            role = next;
         }
     }
-    if pos < line.len() {
-        push_styled_slice(
-            &mut spans,
-            line,
-            pos,
-            line.len(),
-            SyntaxRole::Plain,
-            bg,
-            query_hit,
-        );
+    if start < visible.len() {
+        spans.push(styled_slice(&visible[start..], role, bg));
     }
     spans
 }
 
-fn push_styled_slice(
-    out: &mut Vec<Span<'static>>,
-    line: &str,
-    start: usize,
-    end: usize,
-    role: SyntaxRole,
-    bg: Option<Color>,
-    query_hit: Option<(usize, usize)>,
-) {
-    let base = if let Some(bg) = bg {
-        moonlight::on(role_color(role), bg)
-    } else {
-        Style::new().fg(role_color(role))
-    };
-    let Some((hit_start, hit_end)) = query_hit else {
-        if let Some(slice) = line.get(start..end) {
-            out.push(Span::styled(slice.to_owned(), base));
-        }
-        return;
-    };
-    let overlap_start = start.max(hit_start);
-    let overlap_end = end.min(hit_end);
-    if overlap_start >= overlap_end {
-        if let Some(slice) = line.get(start..end) {
-            out.push(Span::styled(slice.to_owned(), base));
-        }
-        return;
-    }
-    if start < overlap_start
-        && let Some(slice) = line.get(start..overlap_start)
-    {
-        out.push(Span::styled(slice.to_owned(), base));
-    }
-    if let Some(slice) = line.get(overlap_start..overlap_end) {
-        let match_style = Style::new()
+fn styled_slice(text: &str, role: Highlight, bg: Option<Color>) -> Span<'static> {
+    assert_ne!(text, "");
+    let style = match (role, bg) {
+        (Highlight::Syntax(role), Some(bg)) => moonlight::on(role_color(role), bg),
+        (Highlight::Syntax(role), None) => Style::new().fg(role_color(role)),
+        (Highlight::Match, _) => Style::new()
             .fg(moonlight::INK)
             .bg(moonlight::YELLOW)
-            .add_modifier(Modifier::BOLD);
-        out.push(Span::styled(slice.to_owned(), match_style));
-    }
-    if overlap_end < end
-        && let Some(slice) = line.get(overlap_end..end)
-    {
-        out.push(Span::styled(slice.to_owned(), base));
-    }
+            .add_modifier(Modifier::BOLD),
+    };
+    Span::styled(text.to_owned(), style)
 }
 
 #[must_use]
@@ -810,7 +1135,7 @@ pub fn highlight_snippet(
         .map(|raw| {
             let text = sanitize_line(raw);
             let tokens = highlight_line(&text, language);
-            Line::from(highlighted_spans(&text, &tokens, None, ""))
+            Line::from(highlighted_spans(&text, &tokens, None, "", usize::MAX))
         })
         .collect()
 }
@@ -863,7 +1188,8 @@ mod tests {
     use ratatui::style::{Color, Modifier};
 
     use super::{
-        FileAction, FilePane, FilePaneState, editor_argv_for, highlight_snippet, tab_label,
+        FileAction, FilePane, FilePaneState, editor_argv_for, format_byte_size, highlight_snippet,
+        tab_label,
     };
     use crate::moonlight;
 
@@ -933,8 +1259,10 @@ mod tests {
         assert_eq!(pane.start_read(), None, "a read is under way");
         pane.loaded(Err("no such file".to_owned()));
         let rows = drawn(&mut pane, 40, 3, Enabled);
-        assert!(rows[0].contains("Could not read src/main.rs"), "{rows:?}");
+        assert!(rows[0].contains("src/main.rs"), "{rows:?}");
+        assert!(rows[0].contains("[Error]"), "{rows:?}");
         assert!(rows[1].contains("no such file"), "{rows:?}");
+        assert!(rows[2].contains("e opens it in $EDITOR"), "{rows:?}");
         assert_eq!(pane.start_read(), None, "a failed read is not retried");
         pane.mark_unread();
         assert_eq!(pane.start_read(), Some(relative("src/main.rs")));
@@ -945,7 +1273,8 @@ mod tests {
         let mut pane = pane_of("src/main.rs", text(MAIN));
         assert_eq!(tab_label(pane.path()), "main.rs");
         let rows = drawn(&mut pane, 60, 8, Enabled);
-        assert!(rows[0].contains("src/main.rs  [Rust]  1/4"), "{rows:?}");
+        assert!(rows[0].starts_with(" src/main.rs"), "{rows:?}");
+        assert!(rows[0].ends_with("[Rust]  1/4 "), "{rows:?}");
         assert!(rows[2].contains("2      let x = 42;"), "{rows:?}");
 
         let none = KeyModifiers::NONE;
@@ -1024,8 +1353,12 @@ mod tests {
             body: FileBody::Binary,
         };
         let mut pane = pane_of("image.png", binary);
+        let binary_buf = render(&mut pane, 80, 6, Enabled);
+        moonlight::assert_buffer_contrast(&binary_buf, "binary file state");
         let rows = drawn(&mut pane, 80, 6, Enabled);
-        assert!(rows[1].contains("Binary file (4096 bytes)"), "{rows:?}");
+        assert!(rows[0].starts_with(" image.png"), "{rows:?}");
+        assert!(rows[0].ends_with("[Binary] "), "{rows:?}");
+        assert!(rows[1].contains("Binary file (4 KiB)"), "{rows:?}");
         assert!(rows[1].contains("e opens it in $EDITOR"), "{rows:?}");
         let disabled_rows = drawn(&mut pane, 80, 6, Disabled);
         assert!(
@@ -1041,15 +1374,36 @@ mod tests {
             },
         };
         let mut pane = pane_of("big.log", truncated);
+        let truncated_buf = render(&mut pane, 80, 6, Enabled);
+        moonlight::assert_buffer_contrast(&truncated_buf, "truncated file state");
         let rows = drawn(&mut pane, 80, 6, Enabled);
-        assert!(rows[1].contains("999999 bytes"), "{rows:?}");
+        assert!(rows[1].contains("976.6 KiB"), "{rows:?}");
         assert!(rows[2].contains("line 1"), "{rows:?}");
     }
 
     #[test]
     fn a_pane_of_any_size_draws() {
-        for read in [text(MAIN), text("")] {
-            let mut pane = pane_of("src/main.rs", read);
+        let truncated = ReadFileContent {
+            total_bytes: 262_144,
+            body: FileBody::Text {
+                content: MAIN.to_owned(),
+                truncated: true,
+            },
+        };
+        let binary = ReadFileContent {
+            total_bytes: 4096,
+            body: FileBody::Binary,
+        };
+        for read in [
+            Ok(text(MAIN)),
+            Ok(text("")),
+            Ok(truncated),
+            Ok(binary),
+            Err("permission denied while reading file".to_owned()),
+        ] {
+            let mut pane = FilePane::new(relative("src/main.rs"));
+            pane.start_read();
+            pane.loaded(read);
             for height in 0..5 {
                 for width in 0..8 {
                     drawn(&mut pane, width, height, Enabled);
@@ -1238,5 +1592,370 @@ mod tests {
                 Some(highlight_line(line_text, Language::Rust).as_slice())
             );
         }
+    }
+
+    #[test]
+    fn narrow_split_header_left_truncates_path_and_pins_metadata() {
+        let long_path = "workspace/services/billing/crates/lune/src/file_view.rs";
+        let mut pane = pane_of(long_path, text(MAIN));
+
+        let rows_32 = drawn(&mut pane, 32, 6, Enabled);
+        assert!(rows_32[0].starts_with(" …"), "{rows_32:?}");
+        assert!(rows_32[0].contains("file_view.rs"), "{rows_32:?}");
+        assert!(rows_32[0].ends_with("[Rust]  1/4 "), "{rows_32:?}");
+
+        let rows_24 = drawn(&mut pane, 24, 6, Enabled);
+        assert!(rows_24[0].starts_with(" …"), "{rows_24:?}");
+        assert!(rows_24[0].ends_with("[Rust]  1/4 "), "{rows_24:?}");
+
+        let unicode_path = "crates/日本語/深いディレクトリ/ファイル.rs";
+        let mut unicode_pane = pane_of(unicode_path, text(MAIN));
+        let rows_unicode = drawn(&mut unicode_pane, 24, 6, Enabled);
+        assert!(rows_unicode[0].starts_with(" …"), "{rows_unicode:?}");
+        assert!(
+            rows_unicode[0].ends_with("[Rust]  1/4 "),
+            "{rows_unicode:?}"
+        );
+
+        let binary = ReadFileContent {
+            total_bytes: 262_144,
+            body: FileBody::Binary,
+        };
+        let mut bin_pane = pane_of(long_path, binary);
+        let bin_rows = drawn(&mut bin_pane, 24, 6, Enabled);
+        assert!(bin_rows[0].starts_with(" …"), "{bin_rows:?}");
+        assert!(bin_rows[0].ends_with("[Binary] "), "{bin_rows:?}");
+    }
+
+    #[test]
+    fn search_highlights_every_match_on_a_line_while_preserving_syntax_colors() {
+        const SOURCE: &str = "let foo = \"FOO and foo\";\n";
+        let mut pane = pane_of("src/main.rs", text(SOURCE));
+        let none = KeyModifiers::NONE;
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        for typed in "foo".chars() {
+            press(&mut pane, KeyCode::Char(typed), none, Enabled);
+        }
+        press(&mut pane, KeyCode::Enter, none, Enabled);
+
+        let buffer = render(&mut pane, 40, 5, Enabled);
+        moonlight::assert_buffer_contrast(&buffer, "multi-match line search");
+
+        let kw = &buffer[(5, 1)];
+        assert_eq!(kw.symbol(), "l");
+        assert_eq!(kw.fg, moonlight::MAUVE);
+        assert_eq!(kw.bg, moonlight::CURSOR);
+
+        for x in [9u16, 16, 24] {
+            for offset in 0..3 {
+                let cell = &buffer[(x + offset, 1)];
+                assert_eq!(cell.fg, moonlight::INK, "col {}", x + offset);
+                assert_eq!(cell.bg, moonlight::YELLOW, "col {}", x + offset);
+                assert!(cell.modifier.contains(Modifier::BOLD), "col {}", x + offset);
+            }
+        }
+
+        let between = &buffer[(20, 1)];
+        assert_eq!(between.symbol(), "a");
+        assert_eq!(between.fg, moonlight::GREEN);
+        assert_eq!(between.bg, moonlight::CURSOR);
+    }
+
+    #[test]
+    fn escape_cancels_typing_search_in_one_press_and_enter_commits_for_navigation() {
+        const SOURCE: &str = "alpha\nbeta\nalpha\n";
+        let mut pane = pane_of("notes.txt", text(SOURCE));
+        let none = KeyModifiers::NONE;
+
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        assert!(pane.is_capturing_keys());
+        for typed in "alpha".chars() {
+            press(&mut pane, KeyCode::Char(typed), none, Enabled);
+        }
+        assert_eq!(
+            press(&mut pane, KeyCode::Esc, none, Enabled),
+            FileAction::Redraw
+        );
+        assert!(!pane.is_capturing_keys());
+        let after_cancel = drawn(&mut pane, 90, 6, Enabled);
+        assert!(after_cancel[5].contains("j/k scroll"), "{after_cancel:?}");
+        assert!(!after_cancel[5].contains("/alpha"), "{after_cancel:?}");
+
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        for typed in "alpha".chars() {
+            press(&mut pane, KeyCode::Char(typed), none, Enabled);
+        }
+        press(&mut pane, KeyCode::Enter, none, Enabled);
+        assert!(!pane.is_capturing_keys());
+        assert_eq!(
+            press(&mut pane, KeyCode::Char('n'), none, Enabled),
+            FileAction::Redraw
+        );
+        let browsing = drawn(&mut pane, 80, 6, Enabled);
+        assert!(browsing[5].contains("/alpha  (2/2)"), "{browsing:?}");
+        assert_eq!(
+            press(&mut pane, KeyCode::Esc, none, Enabled),
+            FileAction::Redraw
+        );
+        let after_clear = drawn(&mut pane, 90, 6, Enabled);
+        assert!(after_clear[5].contains("j/k scroll"), "{after_clear:?}");
+    }
+
+    #[test]
+    fn search_footer_shows_mode_adapted_hints_while_typing_and_browsing() {
+        let mut pane = pane_of("src/main.rs", text(MAIN));
+        let none = KeyModifiers::NONE;
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        for typed in "let".chars() {
+            press(&mut pane, KeyCode::Char(typed), none, Enabled);
+        }
+        for mode in [Enabled, Alt, Disabled] {
+            let footer = drawn(&mut pane, 80, 8, mode)[7].clone();
+            assert!(
+                footer.contains("Enter find · Esc cancel"),
+                "{mode:?}: {footer}"
+            );
+        }
+
+        press(&mut pane, KeyCode::Enter, none, Enabled);
+        let enabled = drawn(&mut pane, 80, 8, Enabled)[7].clone();
+        assert!(enabled.contains("n/N match · Esc clear"), "{enabled}");
+        let alt = drawn(&mut pane, 80, 8, Alt)[7].clone();
+        assert!(alt.contains("Alt n/N match · Esc clear"), "{alt}");
+        let disabled = drawn(&mut pane, 80, 8, Disabled)[7].clone();
+        assert!(disabled.contains("Esc clear"), "{disabled}");
+        assert!(!disabled.contains("n/N match"), "{disabled}");
+    }
+
+    #[test]
+    fn byte_sizes_format_across_units() {
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(1023), "1023 B");
+        assert_eq!(format_byte_size(1024), "1 KiB");
+        assert_eq!(format_byte_size(1536), "1.5 KiB");
+        assert_eq!(format_byte_size(4096), "4 KiB");
+        assert_eq!(format_byte_size(262_144), "256 KiB");
+        assert_eq!(format_byte_size(999_999), "976.6 KiB");
+        assert_eq!(format_byte_size(1_048_575), "1 MiB");
+        assert_eq!(format_byte_size(1_048_576), "1 MiB");
+        assert_eq!(format_byte_size(1_572_864), "1.5 MiB");
+        assert_eq!(format_byte_size(1_073_741_823), "1 GiB");
+        assert_eq!(format_byte_size(1_073_741_824), "1 GiB");
+        assert_eq!(format_byte_size(u64::MAX), "17179869184 GiB");
+    }
+
+    #[test]
+    fn empty_file_renders_muted_placeholder_with_edit_hint_and_contrast() {
+        let mut pane = pane_of("empty.rs", text(""));
+        let buffer = render(&mut pane, 60, 6, Enabled);
+        moonlight::assert_buffer_contrast(&buffer, "empty file state");
+        let rows = drawn(&mut pane, 60, 6, Enabled);
+        assert!(rows[0].ends_with("[Rust]  0 lines "), "{rows:?}");
+        assert!(rows[1].contains("Empty file"), "{rows:?}");
+        assert!(rows[1].contains("e opens it in $EDITOR"), "{rows:?}");
+        assert_eq!(buffer[(1, 1)].fg, moonlight::MUTE);
+
+        let disabled_rows = drawn(&mut pane, 60, 6, Disabled);
+        assert!(
+            disabled_rows[1].contains("Space l e opens it in $EDITOR"),
+            "{disabled_rows:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_empty_text_does_not_claim_empty_file() {
+        let truncated_empty = ReadFileContent {
+            total_bytes: 12_288,
+            body: FileBody::Text {
+                content: String::new(),
+                truncated: true,
+            },
+        };
+        let mut pane = pane_of("huge.txt", truncated_empty);
+        let rows = drawn(&mut pane, 80, 6, Enabled);
+        assert!(
+            rows[1].contains("Only the start of this file is shown (12 KiB)"),
+            "{rows:?}"
+        );
+        assert!(!rows[2].contains("Empty file"), "{rows:?}");
+    }
+
+    #[test]
+    fn failed_file_renders_header_wrapped_error_edit_hint_and_contrast() {
+        let mut pane = FilePane::new(relative("crates/lune/src/secret.rs"));
+        pane.start_read();
+        pane.loaded(Err(
+            "permission denied while opening file from remote daemon host".to_owned(),
+        ));
+
+        let buffer = render(&mut pane, 36, 6, Enabled);
+        moonlight::assert_buffer_contrast(&buffer, "failed file state");
+        let rows = drawn(&mut pane, 36, 6, Enabled);
+        assert!(rows[0].contains("secret.rs"), "{rows:?}");
+        assert!(rows[0].ends_with("[Error] "), "{rows:?}");
+        let body = rows[1..5].join(" ");
+        assert!(body.contains("permission denied"), "{rows:?}");
+        assert!(body.contains("remote daemon host"), "{rows:?}");
+        assert!(
+            rows[1].contains("permission") && rows[2].contains("from")
+                || rows[2].contains("opening"),
+            "{rows:?}"
+        );
+        assert!(rows[5].contains("e opens it in $EDITOR"), "{rows:?}");
+
+        let disabled_rows = drawn(&mut pane, 60, 6, Disabled);
+        assert!(
+            disabled_rows[5].contains("Space l e opens it in $EDITOR"),
+            "{disabled_rows:?}"
+        );
+    }
+
+    #[test]
+    fn failed_file_sanitizes_control_chars_bounds_length_and_handles_blank_reason() {
+        let mut pane = FilePane::new(relative("src/secret.rs"));
+        pane.start_read();
+        pane.loaded(Err("\x1b[31mrpc\x07\nfailed\x7f".to_owned()));
+
+        let buffer = render(&mut pane, 40, 5, Enabled);
+        moonlight::assert_buffer_contrast(&buffer, "sanitized failed file state");
+        for pos in buffer.area.positions() {
+            assert!(
+                !buffer[pos].symbol().chars().any(char::is_control),
+                "control char leaked at {pos:?}: {:?}",
+                buffer[pos].symbol()
+            );
+        }
+        let rows = drawn(&mut pane, 40, 5, Enabled);
+        assert!(rows[1].contains("[31mrpc failed"), "{rows:?}");
+
+        pane.loaded(Err(" \n\t\x1b ".to_owned()));
+        let fallback = drawn(&mut pane, 40, 5, Enabled);
+        assert!(fallback[1].contains("Could not read file"), "{fallback:?}");
+
+        pane.loaded(Err("x".repeat(super::ERROR_MESSAGE_BYTES_MAX * 4)));
+        let FilePaneState::Failed(message) = &pane.state else {
+            panic!("expected failed state");
+        };
+        assert_eq!(message.as_str().len(), super::ERROR_MESSAGE_BYTES_MAX);
+    }
+
+    #[test]
+    fn pinned_header_preserves_grapheme_clusters_when_truncating() {
+        let nfd_path = "very/long/directory/cafe\u{0301}.rs";
+        let mut nfd_pane = pane_of(nfd_path, text(MAIN));
+        let nfd_rows = drawn(&mut nfd_pane, 19, 4, Enabled);
+        assert!(nfd_rows[0].ends_with("[Rust]  1/4 "), "{nfd_rows:?}");
+        assert!(
+            !nfd_rows[0].contains("…\u{0301}"),
+            "combining accent must not attach to ellipsis: {nfd_rows:?}"
+        );
+        assert!(nfd_rows[0].starts_with(" ….rs"), "{nfd_rows:?}");
+
+        let zwj_path = "very/long/directory/a👩\u{200d}💻.rs";
+        let mut zwj_pane = pane_of(zwj_path, text(MAIN));
+        let zwj_rows = drawn(&mut zwj_pane, 20, 4, Enabled);
+        assert!(zwj_rows[0].ends_with("[Rust]  1/4 "), "{zwj_rows:?}");
+        assert!(
+            !zwj_rows[0].contains("…\u{200d}"),
+            "ZWJ sequence must not be split at ellipsis: {zwj_rows:?}"
+        );
+
+        let vs16_path = "very/long/directory/❤\u{fe0f}.rs";
+        let mut vs16_pane = pane_of(vs16_path, text(MAIN));
+        let vs16_rows = drawn(&mut vs16_pane, 20, 4, Enabled);
+        assert!(vs16_rows[0].ends_with("[Rust]  1/4 "), "{vs16_rows:?}");
+        assert!(
+            !vs16_rows[0].contains("…\u{fe0f}"),
+            "variation selector must not attach to ellipsis: {vs16_rows:?}"
+        );
+    }
+
+    #[test]
+    fn search_footer_hides_match_navigation_on_zero_matches_and_exits_on_empty_enter() {
+        let mut pane = pane_of("src/main.rs", text(MAIN));
+        let none = KeyModifiers::NONE;
+
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        press(&mut pane, KeyCode::Enter, none, Enabled);
+        assert!(!pane.is_capturing_keys());
+        let after_empty_enter = drawn(&mut pane, 90, 6, Enabled);
+        assert!(
+            after_empty_enter[5].contains("j/k scroll"),
+            "{after_empty_enter:?}"
+        );
+
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        for typed in "nomatch".chars() {
+            press(&mut pane, KeyCode::Char(typed), none, Enabled);
+        }
+        press(&mut pane, KeyCode::Enter, none, Enabled);
+        let empty_browse = drawn(&mut pane, 80, 6, Enabled)[5].clone();
+        assert!(
+            empty_browse.contains("/nomatch  (0 matches)"),
+            "{empty_browse}"
+        );
+        assert!(empty_browse.contains("Esc clear"), "{empty_browse}");
+        assert!(!empty_browse.contains("n/N match"), "{empty_browse}");
+    }
+
+    #[test]
+    fn search_highlights_visible_matches_on_a_long_tokenized_line() {
+        let repeated = "let a = 1; ".repeat(2000);
+        let mut pane = pane_of("src/big.rs", text(&repeated));
+        let none = KeyModifiers::NONE;
+        press(&mut pane, KeyCode::Char('/'), none, Enabled);
+        press(&mut pane, KeyCode::Char('a'), none, Enabled);
+        press(&mut pane, KeyCode::Enter, none, Enabled);
+
+        let buffer = render(&mut pane, 80, 5, Enabled);
+        moonlight::assert_buffer_contrast(&buffer, "many tokens and matches");
+        assert_eq!(buffer[(9, 1)].symbol(), "a");
+        assert_eq!(buffer[(9, 1)].fg, moonlight::INK);
+        assert_eq!(buffer[(9, 1)].bg, moonlight::YELLOW);
+        assert_eq!(buffer[(20, 1)].symbol(), "a");
+        assert_eq!(buffer[(20, 1)].fg, moonlight::INK);
+        assert_eq!(buffer[(20, 1)].bg, moonlight::YELLOW);
+    }
+
+    #[test]
+    fn matching_part_of_a_grapheme_keeps_the_entire_cell_and_following_text() {
+        let mut pane = pane_of("notes.txt", text("e e\u{301}!"));
+        press(&mut pane, KeyCode::Char('/'), KeyModifiers::NONE, Enabled);
+        assert!(pane.paste("e"));
+        let buffer = render(&mut pane, 16, 4, Enabled);
+        assert_eq!(buffer[(7, 1)].symbol(), "e\u{301}");
+        assert_eq!(buffer[(7, 1)].bg, moonlight::YELLOW);
+        assert_eq!(buffer[(8, 1)].symbol(), "!");
+        assert_eq!(buffer[(8, 1)].bg, moonlight::CURSOR);
+    }
+
+    #[test]
+    fn visible_matches_include_the_start_of_a_hit_across_the_right_edge() {
+        let line = "abc".repeat(100_000);
+        let spans = super::highlighted_spans(&line, &[], None, "bc", 5);
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[3].content, "b");
+        assert_eq!(spans[3].style.bg, Some(moonlight::YELLOW));
+        assert_eq!(super::visible_prefix("a界b", 2), "a");
+        assert_eq!(super::visible_prefix("a界b", 3), "a界");
+    }
+
+    #[test]
+    fn narrow_search_footer_keeps_the_query_tail_caret_and_count_visible() {
+        let mut pane = pane_of("notes.txt", text("a long query ending in 界"));
+        press(&mut pane, KeyCode::Char('/'), KeyModifiers::NONE, Enabled);
+        assert!(pane.paste("a long query ending in 界"));
+        let footer = &drawn(&mut pane, 20, 4, Enabled)[3];
+        assert!(footer.contains(" /…"), "{footer}");
+        assert!(
+            footer.ends_with("_  (1/1)") && footer.contains('界'),
+            "{footer}"
+        );
+        press(&mut pane, KeyCode::Enter, KeyModifiers::NONE, Enabled);
+        let footer = &drawn(&mut pane, 20, 4, Enabled)[3];
+        assert!(
+            footer.ends_with("  (1/1)") && footer.contains('界'),
+            "{footer}"
+        );
     }
 }
