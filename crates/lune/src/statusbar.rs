@@ -806,9 +806,15 @@ pub fn draw(
     (spots.placed(area), built.cadence)
 }
 
+#[derive(Clone, Copy, Default)]
+struct NoticeWidth {
+    reserved: usize,
+    remaining: usize,
+}
+
 fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: SystemTime) -> Built {
     let Some(notice) = &snapshot.notice else {
-        return fit_segments(snapshot, inner, spinner_frame, wall, 0);
+        return fit_segments(snapshot, inner, spinner_frame, wall, NoticeWidth::default());
     };
     let more = if notice.more > 0 {
         format!(" +{} more", notice.more)
@@ -818,7 +824,11 @@ fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: Sys
     let level_width = notice.level.name().width();
     let full_width = level_width + 1 + cells(&notice.text) + more.width();
     let reserved = full_width.min((inner / 2).min(NOTICE_RESERVE_MAX).max(level_width));
-    let mut built = fit_segments(snapshot, inner, spinner_frame, wall, reserved);
+    let width = NoticeWidth {
+        reserved,
+        remaining: full_width - reserved,
+    };
+    let mut built = fit_segments(snapshot, inner, spinner_frame, wall, width);
     let room = inner.saturating_sub(built.needed_width() + built.notice_gap());
     if room >= level_width {
         let mut right = build_notice(notice, more, room);
@@ -835,13 +845,14 @@ fn fit_segments(
     inner: usize,
     spinner_frame: SpinnerFrame,
     wall: SystemTime,
-    notice_width: usize,
+    notice: NoticeWidth,
 ) -> Built {
+    assert!(notice.reserved <= NOTICE_RESERVE_MAX);
     let needed_width = |built: &Built| {
-        let extra = if notice_width == 0 {
+        let extra = if notice.reserved == 0 {
             0
         } else {
-            built.notice_gap() + notice_width
+            built.notice_gap() + notice.reserved
         };
         built.needed_width() + extra
     };
@@ -849,11 +860,19 @@ fn fit_segments(
     assert_eq!(*minimal, FitTier::Minimal);
     let label_width =
         std::cell::LazyCell::new(|| snapshot.view.as_ref().map(|view| cells(&view.label)));
+    let mut first_truncated = None;
     for tier in FitTier::DETAILED.into_iter().chain(tiers.iter().copied()) {
         let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
         let needed = needed_width(&built);
         if needed <= inner {
-            return built;
+            if notice.remaining <= inner - needed {
+                return built;
+            }
+            if !tier.show_model() {
+                return first_truncated.unwrap_or(built);
+            }
+            first_truncated.get_or_insert(built);
+            continue;
         }
         if tier < FitTier::NoBranch || !tier.show_view() {
             continue;
@@ -3591,6 +3610,33 @@ mod tests {
             );
         }
         assert!(build_update(&snapshot, FitPolicy::Tier(FitTier::Minimal)).is_none());
+    }
+
+    #[test]
+    fn a_notice_can_replace_hardware_without_displacing_workspace_details() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let mut snapshot = workspace_snapshot(wall);
+        snapshot.hardware = Some(in_use(123, 870, Some(554)));
+        let message = "lune's orchestrator ended: Enter on its row starts it again";
+        snapshot.notice = Some(NoticeInfo {
+            level: Level::Warn,
+            text: message.to_owned(),
+            more: 0,
+        });
+        let expected = build(
+            &snapshot,
+            FitPolicy::Tier(FitTier::NoHardware),
+            SpinnerFrame::REST,
+            wall,
+        );
+        let inner =
+            expected.needed_width() + expected.notice_gap() + "warn ".width() + cells(message);
+        let bar = fit(&snapshot, inner, SpinnerFrame::REST, wall);
+        assert_eq!(bar.needed_width(), inner);
+        assert_eq!(bar.left, expected.left);
+        let right = Line::from(bar.right).to_string();
+        assert!(right.contains(message), "{right}");
+        assert!(!right.contains(icons::CPU), "{right}");
     }
 
     #[test]
