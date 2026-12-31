@@ -7,12 +7,15 @@ use crate::v1;
 const NANOS_PER_SEC: i128 = 1_000_000_000;
 const NANOS_PER_SEC_U128: u128 = 1_000_000_000;
 const NANOS_PER_SEC_I32: i32 = 1_000_000_000;
+const NANOS_PER_MILLI_I32: i32 = 1_000_000;
 
 pub const JITTER_DEADBAND: Duration = Duration::from_secs(2);
 
 const _: () = assert!(NANOS_PER_SEC == 1_000_000_000);
 const _: () = assert!(NANOS_PER_SEC_U128 == 1_000_000_000);
 const _: () = assert!(NANOS_PER_SEC_I32 == 1_000_000_000);
+const _: () = assert!(NANOS_PER_MILLI_I32 == 1_000_000);
+const _: () = assert!(NANOS_PER_SEC_I32 % NANOS_PER_MILLI_I32 == 0);
 const _: () = assert!(!JITTER_DEADBAND.is_zero());
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,6 +100,34 @@ impl ClockOffset {
     pub fn rebase_opt_timestamp(self, ts: &mut Option<Timestamp>) {
         if let Some(ts) = ts.as_mut() {
             self.rebase_timestamp(ts);
+        }
+    }
+
+    pub fn rebase_timestamp_millis(self, ts: &mut Timestamp) {
+        if self.nanos == 0 {
+            return;
+        }
+        if ts.seconds < 0
+            || !(0..NANOS_PER_SEC_I32).contains(&ts.nanos)
+            || ts.nanos % NANOS_PER_MILLI_I32 != 0
+        {
+            return;
+        }
+        let Ok(at) = SystemTime::try_from(*ts) else {
+            return;
+        };
+        let rebased = self.rebase_system_time(at);
+        let mut next = Timestamp::from(rebased);
+        if next.seconds >= 0 && (0..NANOS_PER_SEC_I32).contains(&next.nanos) {
+            next.nanos -= next.nanos % NANOS_PER_MILLI_I32;
+            assert_eq!(next.nanos % NANOS_PER_MILLI_I32, 0);
+        }
+        *ts = next;
+    }
+
+    pub fn rebase_opt_timestamp_millis(self, ts: &mut Option<Timestamp>) {
+        if let Some(ts) = ts.as_mut() {
+            self.rebase_timestamp_millis(ts);
         }
     }
 
@@ -242,7 +273,7 @@ impl ClockOffset {
             tabs: _,
             listed_views: _,
         } = worktree;
-        self.rebase_opt_timestamp(used_at);
+        self.rebase_opt_timestamp_millis(used_at);
         if let Some(flow) = flow.as_mut() {
             self.rebase_flow(flow);
         }
@@ -711,5 +742,77 @@ mod tests {
         );
         assert_eq!(after_invalid, valid);
         assert_eq!(skew.current(), valid);
+    }
+
+    #[test]
+    fn rebase_remote_host_preserves_whole_millisecond_worktree_used_at() {
+        let local_now = at(10_000) + Duration::from_nanos(416_454);
+        let server_now = Timestamp::from(at(10_000));
+        let positive = ClockOffset::between(local_now, server_now).unwrap();
+
+        let used_at = Timestamp {
+            seconds: 9_950,
+            nanos: 301_000_000,
+        };
+        let mut host = v1::remote::Host {
+            projects: Some(v1::Projects {
+                held: Some(v1::projects::Held::Kept(v1::projects::Kept {
+                    projects: vec![v1::Project {
+                        id: 1,
+                        holds: Some(v1::project::Holds::Folder(v1::Worktree {
+                            used_at: Some(used_at),
+                            ..v1::Worktree::default()
+                        })),
+                        ..v1::Project::default()
+                    }],
+                    version: None,
+                })),
+            }),
+            ..v1::remote::Host::default()
+        };
+        positive.rebase_remote_host(&mut host);
+
+        let Some(v1::projects::Held::Kept(kept)) = host.projects.as_ref().unwrap().held.as_ref()
+        else {
+            panic!("expected kept projects");
+        };
+        let Some(v1::project::Holds::Folder(worktree)) = kept.projects[0].holds.as_ref() else {
+            panic!("expected folder worktree");
+        };
+        assert_eq!(
+            worktree.used_at,
+            Some(Timestamp {
+                seconds: 9_950,
+                nanos: 301_000_000,
+            })
+        );
+
+        let leading_server = Timestamp::from(at(10_300) + Duration::from_micros(250));
+        let negative = ClockOffset::between(at(10_000), leading_server).unwrap();
+        let mut shifted = Timestamp {
+            seconds: 10_290,
+            nanos: 500_000_000,
+        };
+        negative.rebase_timestamp_millis(&mut shifted);
+        assert_eq!(
+            shifted,
+            Timestamp {
+                seconds: 9_990,
+                nanos: 499_000_000,
+            }
+        );
+
+        let mut malformed = Timestamp {
+            seconds: 9_950,
+            nanos: 301_000_123,
+        };
+        positive.rebase_timestamp_millis(&mut malformed);
+        assert_eq!(
+            malformed,
+            Timestamp {
+                seconds: 9_950,
+                nanos: 301_000_123,
+            }
+        );
     }
 }
