@@ -210,16 +210,26 @@ impl Shown {
     }
 
     fn said(&self, width: usize) -> Line<'static> {
+        const PAUSED: &str = "paused";
+        const SEPARATOR: &str = " · ";
         let paused = self.paused();
         let dim = Style::new().fg(crate::moonlight::MUTE);
         let mark_style = if paused { dim } else { Style::new().fg(ACCENT) };
         let mark = Span::styled(MARK, mark_style);
         let room = width.saturating_sub(2);
+        let cue_width = PAUSED.width() + SEPARATOR.width();
+        if paused && room <= cue_width {
+            return Line::from(vec![
+                mark,
+                Span::raw(" "),
+                Span::styled(cut(PAUSED, room), dim),
+            ]);
+        }
         match self {
             Shown::Fetching { got, .. } => {
                 let (got, of) = (got / 1_000_000, voice::BYTES / 1_000_000);
                 let status = if paused {
-                    format!("paused · voice: {got} of {of} MB")
+                    format!("{PAUSED}{SEPARATOR}voice: {got} of {of} MB")
                 } else {
                     format!("voice: {got} of {of} MB")
                 };
@@ -237,22 +247,17 @@ impl Shown {
                         on: Machine::Remote(on),
                     } => on.to_string(),
                 };
-                let who = cut(&who, room);
-                let rest = room.saturating_sub(who.width() + 3);
+                let name_room = if paused { room - cue_width } else { room };
+                let who = cut(&who, name_room);
+                let rest = name_room.saturating_sub(who.width() + SEPARATOR.width());
                 let name_style = if paused { dim } else { Style::new().fg(NAME) };
                 let name = Span::styled(who, name_style);
                 let mut said = vec![mark, Span::raw(" "), name];
-                if rest > 0 {
-                    let status = if paused {
-                        if text.is_empty() {
-                            "paused".to_owned()
-                        } else {
-                            format!("paused · {text}")
-                        }
-                    } else {
-                        text.clone()
-                    };
-                    said.push(Span::styled(format!(" · {}", cut(&status, rest)), dim));
+                if paused {
+                    said.push(Span::styled(format!("{SEPARATOR}{PAUSED}"), dim));
+                }
+                if rest > 0 && !(paused && text.is_empty()) {
+                    said.push(Span::styled(format!("{SEPARATOR}{}", cut(text, rest)), dim));
                 }
                 Line::from(said)
             }
@@ -607,18 +612,25 @@ pub fn heard(written: &str, bytes_max: usize) -> String {
         }
         let line = unlinked(line);
         let mut said = String::with_capacity(line.len());
+        let mut open_parentheses = Vec::new();
         for word in line.split_whitespace() {
             match unspeakable(word) {
                 None => {
                     if !said.is_empty() {
                         said.push(' ');
                     }
+                    for (index, bracket) in word.match_indices(['(', ')']) {
+                        if bracket == "(" {
+                            open_parentheses.push(said.len() + index);
+                        } else {
+                            open_parentheses.clear();
+                        }
+                    }
                     said.push_str(word);
                 }
                 Some(ends) => {
                     if word.contains(')')
-                        && let Some(open) = said.rfind('(')
-                        && !said[open..].contains(')')
+                        && let Some(open) = open_parentheses.pop()
                     {
                         said.truncate(open);
                         said.truncate(said.trim_end().len());
@@ -644,24 +656,22 @@ pub fn heard(written: &str, bytes_max: usize) -> String {
 fn unlinked(line: &str) -> String {
     let mut kept = String::with_capacity(line.len());
     let mut rest = line;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find("](") else {
-            break;
-        };
-        let text = &after[..close];
-        if text.contains(['[', ']']) {
-            kept.push_str(&rest[..=open]);
-            rest = after;
+    while let Some((before, target)) = rest.split_once("](") {
+        let Some((prefix, label)) = before
+            .rsplit_once('[')
+            .filter(|(_, label)| !label.contains(']'))
+        else {
+            kept.push_str(before);
+            kept.push_str("](");
+            rest = target;
             continue;
-        }
-        let target = &after[close + 2..];
-        let Some(end) = target.find(')') else {
+        };
+        let Some((_, after)) = target.split_once(')') else {
             break;
         };
-        kept.push_str(&rest[..open]);
-        kept.push_str(text);
-        rest = &target[end + 1..];
+        kept.push_str(prefix);
+        kept.push_str(label);
+        rest = after;
     }
     kept.push_str(rest);
     kept
@@ -1710,6 +1720,27 @@ mod tests {
     }
 
     #[test]
+    fn repeated_brackets_and_parentheses_preserve_only_the_spoken_parts() {
+        let brackets = "[".repeat(32_768);
+        assert_eq!(
+            unlinked(&format!("{brackets}[label](url)")),
+            format!("{brackets}label")
+        );
+        assert_eq!(
+            unlinked("[x] stray](text) [keep](url) [unfinished](target"),
+            "[x] stray](text) keep [unfinished](target"
+        );
+        assert_eq!(
+            heard("Done (outer (inner f3ba9a55) f3ba9a55).", 100),
+            "Done."
+        );
+        assert_eq!(
+            heard("Keep (this) and (that) f3ba9a55).", 100),
+            "Keep (this) and (that)."
+        );
+    }
+
+    #[test]
     fn a_scheme_s_mark_alone_is_left_out_too() {
         assert_eq!(
             heard("The `://` part, (://) or **:**//, ends.", 4096),
@@ -1937,7 +1968,7 @@ mod tests {
 
     #[cfg(feature = "voice")]
     #[test]
-    fn brief_and_ask_strip_fences_links_urls_paths_and_hex_ids() {
+    fn written_readings_strip_fences_links_urls_paths_and_hex_ids() {
         let written = "## Summary\n\
                        - Fixed [issue #1034](https://github.com/lorenzolfm/lune/issues/1034) in \
                        crates/lune/src/aloud.rs as f3ba9a55.\n\
@@ -1958,6 +1989,22 @@ mod tests {
         let next = aloud.queue.next(Instant::now()).expect("ask waits");
         assert_eq!(next.whose, Whose::Ask);
         assert_eq!(next.spoken, expected);
+
+        assert_eq!(aloud.agent("claude", written, AgentRead::Queue), Ok(()));
+        let next = aloud.queue.next(Instant::now()).expect("agent waits");
+        assert_eq!(next.whose, Whose::Agent(AgentName::of("claude")));
+        assert_eq!(next.spoken, expected);
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_written_answer_keeps_speaking_past_the_talk_limit() {
+        let (mut aloud, _quiet) = aloud_reading();
+        let answer = "Read the whole answer. ".repeat(64);
+        assert!(answer.len() > crate::talk::HEARD_BYTES_MAX);
+        assert_eq!(aloud.ask(&answer), Ok(()));
+        let next = aloud.queue.next(Instant::now()).expect("ask waits");
+        assert_eq!(next.spoken, answer.trim_end());
     }
 
     #[cfg(feature = "voice")]
@@ -2062,13 +2109,17 @@ mod tests {
             },
         ];
         for shown in cases {
-            for width in [0u16, 6, 12, 20, 28, 40, 48] {
+            for width in 0u16..=48 {
                 let (line, spots) = shown.line(usize::from(width));
                 let area = Rect::new(0, 0, width, 1);
                 let mut buffer = Buffer::empty(area);
                 buffer.set_line(0, 0, &line, width);
                 let row: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
-                if width >= 40 {
+                let minimum = match shown {
+                    Shown::Reading { .. } => 20,
+                    Shown::Fetching { .. } => 14,
+                };
+                if width >= minimum {
                     assert!(row.contains("paused"), "width {width}: {row:?}");
                 }
                 let placed = spots.placed(area);
