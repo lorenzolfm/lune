@@ -1980,4 +1980,80 @@ mod tests {
             assert!(ResumeCwdSource::of_daemon(Some(&bad)).is_err());
         }
     }
+
+    #[test]
+    fn resume_record_mux_round_trips_cwd_sources_and_placements() {
+        let reported_at = ReportedAt::from_parts(1_800_000_000, 123_456_789).unwrap();
+        let make_record = |placement, cwd| {
+            ResumeRecord::new(
+                pid(42),
+                ProcStart::parse("start-42".to_owned()).unwrap(),
+                1000,
+                ProcessName::from_os("claude"),
+                Some(ProcessExe::parse("/usr/bin/claude".to_owned()).unwrap()),
+                Some(ProcessArgv::bounded(vec!["claude".to_owned()])),
+                placement,
+                ResumeArgv::parse(vec!["claude".to_owned()]).unwrap(),
+                cwd,
+                reported_at,
+            )
+        };
+
+        let cases = [
+            (
+                Some(ResumeCwdSource::Explicit(
+                    ResumeCwd::parse("/tmp/work").unwrap(),
+                )),
+                Some(mux::resume_record::Cwd::ExplicitCwd("/tmp/work".to_owned())),
+                ProcessPlacement::Root,
+                mux::ProcessPlacement::Root,
+            ),
+            (
+                Some(ResumeCwdSource::Inferred(
+                    ResumeCwd::parse("/tmp/inferred").unwrap(),
+                )),
+                Some(mux::resume_record::Cwd::InferredCwd(
+                    "/tmp/inferred".to_owned(),
+                )),
+                ProcessPlacement::ShellHosted,
+                mux::ProcessPlacement::ShellHosted,
+            ),
+            (
+                None,
+                None,
+                ProcessPlacement::Wrapped,
+                mux::ProcessPlacement::Wrapped,
+            ),
+        ];
+
+        for (cwd, expected_wire_cwd, placement, expected_wire_placement) in cases {
+            let record = make_record(placement, cwd);
+            let raw = record.to_mux();
+            assert_eq!(raw.cwd, expected_wire_cwd);
+            assert_eq!(raw.placement, i32::from(expected_wire_placement));
+            assert_eq!(ResumeRecord::of_mux(raw), Ok(record));
+        }
+
+        let base = make_record(ProcessPlacement::Root, None).to_mux();
+        assert!(ResumeRecord::of_mux(base.clone()).is_ok());
+
+        for bad_cwd in [
+            mux::resume_record::Cwd::ExplicitCwd(String::new()),
+            mux::resume_record::Cwd::ExplicitCwd("relative/explicit".to_owned()),
+            mux::resume_record::Cwd::ExplicitCwd("/tmp/bad\nexplicit".to_owned()),
+            mux::resume_record::Cwd::InferredCwd(String::new()),
+            mux::resume_record::Cwd::InferredCwd("relative/inferred".to_owned()),
+            mux::resume_record::Cwd::InferredCwd("/tmp/bad\ninferred".to_owned()),
+        ] {
+            let mut raw = base.clone();
+            raw.cwd = Some(bad_cwd);
+            assert!(ResumeRecord::of_mux(raw).is_err());
+        }
+
+        for bad_placement in [i32::from(mux::ProcessPlacement::Unspecified), -1, 99] {
+            let mut raw = base.clone();
+            raw.placement = bad_placement;
+            assert!(ResumeRecord::of_mux(raw).is_err());
+        }
+    }
 }
