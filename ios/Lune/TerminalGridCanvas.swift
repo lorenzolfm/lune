@@ -102,41 +102,177 @@ enum TerminalViewport {
     }
 }
 
+struct TerminalRowCacheKey: Equatable {
+    let size: CGFloat
+    let cell: CGSize
+    let displayScale: CGFloat
+    let colorScheme: ColorScheme
+    let colorSchemeContrast: ColorSchemeContrast
+    let legibilityWeight: LegibilityWeight?
+    let layoutDirection: LayoutDirection
+}
+
+@MainActor
+final class TerminalRowCache {
+    struct CachedRun {
+        let resolved: GraphicsContext.ResolvedText
+        let textOffset: CGPoint
+        let centered: Bool
+        let backgroundRect: CGRect
+        let background: Color?
+    }
+
+    struct CachedRow {
+        let runs: [CachedRun]
+    }
+
+    private var key: TerminalRowCacheKey?
+    private var rowsByVersion: [UInt64: CachedRow] = [:]
+    private var liveVersionScratch: Set<UInt64> = []
+    private var staleKeysScratch: [UInt64] = []
+    private(set) var resolvedRowCount = 0
+
+    var cachedRowCount: Int {
+        rowsByVersion.count
+    }
+
+    static func styledText(for run: Run, font: Font) -> Text {
+        var text = Text(run.text).font(font).foregroundStyle(Color(run.foreground))
+        if run.bold { text = text.bold() }
+        if run.italic { text = text.italic() }
+        if run.underlined { text = text.underline() }
+        if run.struck { text = text.strikethrough() }
+        return text
+    }
+
+    func prepare(for nextKey: TerminalRowCacheKey) {
+        guard key != nextKey else { return }
+        rowsByVersion.removeAll(keepingCapacity: true)
+        key = nextKey
+    }
+
+    func cachedRow(
+        for row: Row,
+        version: UInt64,
+        font: Font,
+        cell: CGSize,
+        in context: GraphicsContext
+    ) -> CachedRow {
+        if let cached = rowsByVersion[version] {
+            return cached
+        }
+        var cachedRuns: [CachedRun] = []
+        cachedRuns.reserveCapacity(row.runs.count)
+        for run in row.runs {
+            let left = CGFloat(run.column) * cell.width
+            let runWidth = CGFloat(run.width) * cell.width
+            let backgroundRect = CGRect(x: left, y: 0, width: runWidth, height: cell.height)
+            let centered = run.width == 2 && run.text.count == 1
+            let textOffset =
+                if centered {
+                    CGPoint(x: left + runWidth / 2, y: cell.height / 2)
+                } else {
+                    CGPoint(x: left, y: 0)
+                }
+            let resolved = context.resolve(Self.styledText(for: run, font: font))
+            cachedRuns.append(
+                CachedRun(
+                    resolved: resolved,
+                    textOffset: textOffset,
+                    centered: centered,
+                    backgroundRect: backgroundRect,
+                    background: run.background.map(Color.init)))
+        }
+        let cached = CachedRow(runs: cachedRuns)
+        rowsByVersion[version] = cached
+        resolvedRowCount += 1
+        return cached
+    }
+
+    func evictStale(keeping liveVersions: [UInt64]) {
+        guard !rowsByVersion.isEmpty else { return }
+        liveVersionScratch.removeAll(keepingCapacity: true)
+        for version in liveVersions {
+            liveVersionScratch.insert(version)
+        }
+        staleKeysScratch.removeAll(keepingCapacity: true)
+        for version in rowsByVersion.keys where !liveVersionScratch.contains(version) {
+            staleKeysScratch.append(version)
+        }
+        for version in staleKeysScratch {
+            rowsByVersion.removeValue(forKey: version)
+        }
+    }
+
+    static func draw(
+        _ row: CachedRow,
+        at index: Int,
+        cell: CGSize,
+        in context: GraphicsContext
+    ) {
+        let top = CGFloat(index) * cell.height
+        for run in row.runs {
+            if let background = run.background {
+                let place = run.backgroundRect.offsetBy(dx: 0, dy: top)
+                context.fill(Path(place), with: .color(background))
+            }
+            let point = CGPoint(x: run.textOffset.x, y: top + run.textOffset.y)
+            context.draw(
+                run.resolved,
+                at: point,
+                anchor: run.centered ? .center : .topLeading)
+        }
+    }
+}
+
 struct GridCanvas: View {
     let store: TerminalGridStore
     let size: CGFloat
     let cell: CGSize
     let visibleRows: Range<Int>?
 
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.legibilityWeight) private var legibilityWeight
+    @Environment(\.layoutDirection) private var layoutDirection
+    @State private var cache = TerminalRowCache()
+
+    init(
+        store: TerminalGridStore,
+        size: CGFloat,
+        cell: CGSize,
+        visibleRows: Range<Int>?
+    ) {
+        self.store = store
+        self.size = size
+        self.cell = cell
+        self.visibleRows = visibleRows
+    }
+
     var body: some View {
         let font = Font.system(size: size, design: .monospaced)
         let revision = store.revision
+        let cacheKey = TerminalRowCacheKey(
+            size: size,
+            cell: cell,
+            displayScale: displayScale,
+            colorScheme: colorScheme,
+            colorSchemeContrast: colorSchemeContrast,
+            legibilityWeight: legibilityWeight,
+            layoutDirection: layoutDirection)
         Canvas { context, _ in
             _ = revision
+            cache.prepare(for: cacheKey)
             let drawn = store.clampedRows(for: visibleRows)
             for index in drawn {
                 let row = store.row(at: index)
-                let top = CGFloat(index) * cell.height
-                for run in row.runs {
-                    let place = CGRect(
-                        x: CGFloat(run.column) * cell.width, y: top,
-                        width: CGFloat(run.width) * cell.width, height: cell.height)
-                    if let background = run.background {
-                        context.fill(Path(place), with: .color(Color(background)))
-                    }
-                    var text = Text(run.text).font(font).foregroundStyle(Color(run.foreground))
-                    if run.bold { text = text.bold() }
-                    if run.italic { text = text.italic() }
-                    if run.underlined { text = text.underline() }
-                    if run.struck { text = text.strikethrough() }
-                    if run.width == 2 && run.text.count == 1 {
-                        context.draw(
-                            text, at: CGPoint(x: place.midX, y: place.midY), anchor: .center)
-                    } else {
-                        context.draw(text, at: place.origin, anchor: .topLeading)
-                    }
-                }
+                let version = store.rowVersion(at: index)
+                let cached = cache.cachedRow(
+                    for: row, version: version, font: font, cell: cell, in: context)
+                TerminalRowCache.draw(cached, at: index, cell: cell, in: context)
             }
+            cache.evictStale(keeping: store.rowVersions)
             if let cursor = store.cursor {
                 let cursorColor = Color(store.foreground)
                 context.stroke(

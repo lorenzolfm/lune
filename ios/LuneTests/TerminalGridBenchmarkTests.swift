@@ -1,5 +1,6 @@
 import Foundation
 import LunePhone
+import SwiftUI
 import Testing
 
 @testable import Lune
@@ -92,5 +93,194 @@ struct TerminalGridBenchmarkTests {
             #expect(store.row(at: index).text == baseline.rows[index].text)
         }
         #expect(storeElapsed < baselineElapsed)
+    }
+}
+
+extension TerminalGridBenchmarkTests {
+    private struct RenderTarget {
+        let cache: TerminalRowCache
+        let key: TerminalRowCacheKey
+        let font: Font
+        let cell: CGSize
+
+        init(cache: TerminalRowCache, size: CGFloat) {
+            let cell = TerminalFont.cell(size)
+            self.cache = cache
+            self.cell = cell
+            self.font = Font.system(size: size, design: .monospaced)
+            self.key = TerminalRowCacheKey(
+                size: size,
+                cell: cell,
+                displayScale: 2,
+                colorScheme: .dark,
+                colorSchemeContrast: .standard,
+                legibilityWeight: nil,
+                layoutDirection: .leftToRight)
+        }
+    }
+
+    private struct RenderBenchmarkResult {
+        var didRender = false
+        var baselineResolutions = 0
+        var cachedResolutions = 0
+        var cachedEntries = 0
+        var baselineElapsed = Duration.zero
+        var cachedElapsed = Duration.zero
+    }
+
+    private static func drawUncached(
+        store: TerminalGridStore,
+        rows: Range<Int>,
+        font: Font,
+        in context: GraphicsContext
+    ) -> Int {
+        for index in rows {
+            for run in store.row(at: index).runs {
+                _ = context.resolve(TerminalRowCache.styledText(for: run, font: font))
+            }
+        }
+        return rows.count
+    }
+
+    private static func drawCached(
+        store: TerminalGridStore,
+        rows: Range<Int>,
+        target: RenderTarget,
+        in context: GraphicsContext
+    ) {
+        target.cache.prepare(for: target.key)
+        for index in rows {
+            let cached = target.cache.cachedRow(
+                for: store.row(at: index),
+                version: store.rowVersion(at: index),
+                font: target.font,
+                cell: target.cell,
+                in: context)
+            TerminalRowCache.draw(cached, at: index, cell: target.cell, in: context)
+        }
+        target.cache.evictStale(keeping: store.rowVersions)
+    }
+
+    private static func verifyScrollAndResizeSteps(
+        store: TerminalGridStore,
+        target: RenderTarget,
+        in context: GraphicsContext
+    ) {
+        let rowTotal = store.rowCount
+        let rows = 0..<rowTotal
+        store.apply(
+            GridDelta(
+                scroll: .up(rows: 1),
+                rows: [ChangedRow(index: UInt16(rowTotal - 1), row: Self.makeRow("scrolled-up"))],
+                cursor: nil, scrolledBack: 0, scrollback: 100))
+        drawCached(store: store, rows: rows, target: target, in: context)
+        #expect(target.cache.resolvedRowCount == rowTotal + 2)
+        #expect(target.cache.cachedRowCount == rowTotal)
+
+        store.apply(
+            GridDelta(
+                scroll: .down(rows: 2),
+                rows: [
+                    ChangedRow(index: 0, row: Self.makeRow("scrolled-down-0")),
+                    ChangedRow(index: 1, row: Self.makeRow("scrolled-down-1")),
+                ],
+                cursor: nil, scrolledBack: 2, scrollback: 100))
+        drawCached(store: store, rows: rows, target: target, in: context)
+        #expect(target.cache.resolvedRowCount == rowTotal + 4)
+        #expect(target.cache.cachedRowCount == rowTotal)
+
+        let resized = RenderTarget(cache: target.cache, size: 14)
+        drawCached(store: store, rows: rows, target: resized, in: context)
+        #expect(target.cache.resolvedRowCount == rowTotal * 2 + 4)
+        #expect(target.cache.cachedRowCount == rowTotal)
+    }
+
+    @Test func cachedRowRenderSkipsUnchangedAndScrolledRows() {
+        let rowTotal = 20
+        let initialRows = (0..<rowTotal).map { Self.makeRow("row-\($0)") }
+        let store = TerminalGridStore(
+            TerminalGrid(
+                width: Self.columns, rows: initialRows, cursor: nil, scrolledBack: 0,
+                scrollback: 100, foreground: Rgb(red: 255, green: 255, blue: 255),
+                background: Rgb(red: 0, green: 0, blue: 0)))
+        let target = RenderTarget(cache: TerminalRowCache(), size: 12)
+        var didRender = false
+        let renderer = ImageRenderer(
+            content: Canvas { context, _ in
+                didRender = true
+                let rows = 0..<rowTotal
+                Self.drawCached(store: store, rows: rows, target: target, in: context)
+                #expect(target.cache.resolvedRowCount == rowTotal)
+                #expect(target.cache.cachedRowCount == rowTotal)
+
+                Self.drawCached(store: store, rows: rows, target: target, in: context)
+                #expect(target.cache.resolvedRowCount == rowTotal)
+
+                store.apply(
+                    GridDelta(
+                        scroll: nil, rows: [ChangedRow(index: 3, row: Self.makeRow("edited-3"))],
+                        cursor: nil, scrolledBack: 0, scrollback: 100))
+                Self.drawCached(store: store, rows: rows, target: target, in: context)
+                #expect(target.cache.resolvedRowCount == rowTotal + 1)
+                #expect(target.cache.cachedRowCount == rowTotal)
+
+                Self.verifyScrollAndResizeSteps(store: store, target: target, in: context)
+            }
+            .frame(width: 640, height: 640))
+        _ = renderer.cgImage
+        #expect(didRender)
+    }
+
+    private static func measureRenderBenchmark(
+        deltas: [GridDelta],
+        visibleRows: Range<Int>,
+        in context: GraphicsContext
+    ) -> RenderBenchmarkResult {
+        let clock = ContinuousClock()
+        let target = RenderTarget(cache: TerminalRowCache(), size: 12)
+        var result = RenderBenchmarkResult(didRender: true)
+        let baselineStore = TerminalGridStore(Self.makeGrid())
+        result.baselineElapsed = clock.measure {
+            result.baselineResolutions += drawUncached(
+                store: baselineStore, rows: visibleRows, font: target.font, in: context)
+            for delta in deltas {
+                baselineStore.apply(delta)
+                result.baselineResolutions += drawUncached(
+                    store: baselineStore, rows: visibleRows, font: target.font, in: context)
+            }
+        }
+        let cachedStore = TerminalGridStore(Self.makeGrid())
+        result.cachedElapsed = clock.measure {
+            drawCached(store: cachedStore, rows: visibleRows, target: target, in: context)
+            for delta in deltas {
+                cachedStore.apply(delta)
+                drawCached(store: cachedStore, rows: visibleRows, target: target, in: context)
+            }
+        }
+        result.cachedResolutions = target.cache.resolvedRowCount
+        result.cachedEntries = target.cache.cachedRowCount
+        return result
+    }
+
+    @Test func cachedRowRenderingOutperformsUncachedBaselineAcrossOneThousandDeltas() {
+        let deltas = Self.makeDeltas()
+        let visibleRows = (Self.rowCount - 40)..<Self.rowCount
+        let expectedDeltaResolutions = deltas.filter { delta in
+            delta.rows.contains { visibleRows.contains(Int($0.index)) }
+        }.count
+        var result = RenderBenchmarkResult()
+        let renderer = ImageRenderer(
+            content: Canvas { context, _ in
+                result = Self.measureRenderBenchmark(
+                    deltas: deltas, visibleRows: visibleRows, in: context)
+            }
+            .frame(width: 640, height: 640))
+        _ = renderer.cgImage
+        #expect(result.didRender)
+        #expect(result.baselineResolutions == visibleRows.count * (Self.frameCount + 1))
+        #expect(result.cachedResolutions == visibleRows.count + expectedDeltaResolutions)
+        #expect(result.cachedResolutions < result.baselineResolutions)
+        #expect(result.cachedEntries == visibleRows.count)
+        #expect(result.cachedElapsed < result.baselineElapsed)
     }
 }

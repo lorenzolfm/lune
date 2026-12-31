@@ -301,6 +301,26 @@ struct TerminalScreenTests {
         #expect(scoped.spokenLines[2] == "updated, cursor at column 4")
     }
 
+    @Test func pinchScaleClampsLiveVisualTransformToFontBounds() {
+        let font = TerminalFont(dynamicTypeSize: .large)
+        let base = font.points(for: .automatic)
+
+        #expect(font.pinchScale(for: .automatic, magnification: 1) == 1)
+        #expect(font.pinchScale(for: .automatic, magnification: 0) == 1)
+        #expect(font.pinchScale(for: .automatic, magnification: -2) == 1)
+        #expect(font.pinchScale(for: .automatic, magnification: .nan) == 1)
+        #expect(font.pinchScale(for: .automatic, magnification: .infinity) == 1)
+
+        let zoomIn = font.pinchScale(for: .automatic, magnification: 1.5)
+        #expect(abs(zoomIn - 1.5) < 0.0001)
+
+        let maxScale = font.pinchScale(for: .automatic, magnification: 100)
+        #expect(abs(maxScale - (font.largest / base)) < 0.0001)
+
+        let minScale = font.pinchScale(for: .automatic, magnification: 0.001)
+        #expect(abs(minScale - (TerminalFont.smallest / base)) < 0.0001)
+    }
+
     @Test func pinchGestureStateStartsAtOneAndUpdatesOnlyForValidMagnification() throws {
         let store = sampleStore()
         let font = TerminalFont(dynamicTypeSize: .large)

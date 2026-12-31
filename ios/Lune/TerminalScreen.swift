@@ -62,14 +62,15 @@ struct TerminalScreen: View {
     var body: some View {
         GeometryReader { outer in
             let size = font.points(for: textSize)
-            let shown = font.shownPoints(for: textSize, magnification: pinched)
-            let cell = TerminalFont.cell(shown)
+            let cell = TerminalFont.cell(size)
+            let pinchScale = font.pinchScale(for: textSize, magnification: pinched)
             let cells = TerminalFont.cells(in: outer.size, fontSize: size)
             let measured = isActive ? cells : viewport
             ScrollViewReader { reader in
                 ScrollView([.horizontal, .vertical]) {
                     ZStack(alignment: .topLeading) {
-                        GridCanvas(store: store, size: shown, cell: cell, visibleRows: visibleRows)
+                        GridCanvas(store: store, size: size, cell: cell, visibleRows: visibleRows)
+                            .scaleEffect(pinchScale, anchor: .topLeading)
                         TerminalCursorAnchor(
                             store: store,
                             cell: cell,

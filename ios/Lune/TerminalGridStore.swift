@@ -5,6 +5,8 @@ import Observation
 @MainActor
 final class TerminalGridStore {
     @ObservationIgnored private var rows: [Row]
+    @ObservationIgnored private(set) var rowVersions: [UInt64]
+    @ObservationIgnored private var nextRowVersion: UInt64
 
     private(set) var revision: UInt64 = 0
     private(set) var cursor: TerminalCursor?
@@ -20,7 +22,11 @@ final class TerminalGridStore {
 
     init(_ grid: TerminalGrid) {
         Self.validate(grid)
+        var initialNextVersion: UInt64 = 1
         self.rows = grid.rows
+        self.rowVersions = Self.freshRowVersions(
+            count: grid.rows.count, next: &initialNextVersion)
+        self.nextRowVersion = initialNextVersion
         self.cursor = grid.cursor
         self.hasCursor = grid.cursor != nil
         self.scrolledBack = grid.scrolledBack
@@ -45,6 +51,7 @@ final class TerminalGridStore {
 
     func apply(_ delta: GridDelta) {
         TerminalGrid.applyRows(delta, to: &rows, width: width)
+        applyRowVersions(delta)
         updateCursor(delta.cursor)
         updateScrollback(scrolledBack: delta.scrolledBack, scrollback: delta.scrollback)
         revision &+= 1
@@ -54,6 +61,7 @@ final class TerminalGridStore {
     func replace(with next: TerminalGrid) {
         Self.validate(next)
         rows = next.rows
+        rowVersions = Self.freshRowVersions(count: next.rows.count, next: &nextRowVersion)
         updateCursor(next.cursor)
         updateScrollback(scrolledBack: next.scrolledBack, scrollback: next.scrollback)
         if width != next.width { width = next.width }
@@ -67,6 +75,13 @@ final class TerminalGridStore {
     func row(at index: Int) -> Row {
         precondition(rows.indices.contains(index), "terminal row index out of bounds")
         return rows[index]
+    }
+
+    func rowVersion(at index: Int) -> UInt64 {
+        precondition(
+            rowVersions.indices.contains(index),
+            "terminal row version index out of bounds")
+        return rowVersions[index]
     }
 
     func drawnRows(for visibleRows: Range<Int>?) -> Range<Int> {
@@ -99,6 +114,42 @@ final class TerminalGridStore {
         rows.withUnsafeBufferPointer(body)
     }
 
+    private func applyRowVersions(_ delta: GridDelta) {
+        switch delta.scroll {
+        case nil:
+            break
+        case .up(let count):
+            let shift = Int(count)
+            for index in 0..<(rowVersions.count - shift) {
+                rowVersions[index] = rowVersions[index + shift]
+            }
+        case .down(let count):
+            let shift = Int(count)
+            for index in stride(from: rowVersions.count - 1, through: shift, by: -1) {
+                rowVersions[index] = rowVersions[index - shift]
+            }
+        }
+        for changed in delta.rows {
+            rowVersions[Int(changed.index)] = allocateRowVersion()
+        }
+    }
+
+    private func allocateRowVersion() -> UInt64 {
+        let version = nextRowVersion
+        nextRowVersion &+= 1
+        return version
+    }
+
+    private static func freshRowVersions(count: Int, next: inout UInt64) -> [UInt64] {
+        var versions: [UInt64] = []
+        versions.reserveCapacity(count)
+        for _ in 0..<count {
+            versions.append(next)
+            next &+= 1
+        }
+        return versions
+    }
+
     private func updateCursor(_ next: TerminalCursor?) {
         if cursor != next { cursor = next }
         let nextHasCursor = next != nil
@@ -122,6 +173,9 @@ final class TerminalGridStore {
         assert(width > 0, "terminal width must be positive")
         assert(!rows.isEmpty, "terminal rows must not be empty")
         assert(rowCount == rows.count, "terminal rowCount must match rows.count")
+        assert(
+            rowVersions.count == rows.count,
+            "terminal rowVersions count must match rows.count")
         assert(scrolledBack <= scrollback, "terminal scrolledBack must not exceed scrollback")
         assert(isScrolledBack == (scrolledBack > 0), "isScrolledBack must match scrolledBack")
         assert(atOldest == (scrolledBack == scrollback), "atOldest must match scrollback bounds")

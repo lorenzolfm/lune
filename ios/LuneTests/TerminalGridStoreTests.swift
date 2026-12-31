@@ -223,3 +223,46 @@ struct TerminalGridStoreTests {
         #expect(attachedView === secondView)
     }
 }
+
+extension TerminalGridStoreTests {
+    @Test func rowVersionsShiftOnScrollAndUpdateOnlyChangedRows() {
+        let store = TerminalGridStore(makeGrid(["a", "b", "c", "d"]))
+        let initial = store.rowVersions
+        #expect(Set(initial).count == 4)
+
+        store.apply(
+            GridDelta(
+                scroll: nil, rows: [ChangedRow(index: 1, row: Row(runs: [], text: "B"))],
+                cursor: nil, scrolledBack: 0, scrollback: 0))
+        let edited = store.rowVersions
+        #expect(edited[0] == initial[0] && edited[2] == initial[2] && edited[3] == initial[3])
+        #expect(edited[1] > (initial.max() ?? 0))
+
+        store.apply(
+            GridDelta(
+                scroll: .up(rows: 1),
+                rows: [ChangedRow(index: 3, row: Row(runs: [], text: "e"))],
+                cursor: nil, scrolledBack: 0, scrollback: 1))
+        let scrolledUp = store.rowVersions
+        #expect(Array(scrolledUp[0..<3]) == Array(edited[1..<4]))
+        #expect(scrolledUp[3] > edited[1])
+
+        store.apply(
+            GridDelta(
+                scroll: .down(rows: 2),
+                rows: [
+                    ChangedRow(index: 0, row: Row(runs: [], text: "x")),
+                    ChangedRow(index: 1, row: Row(runs: [], text: "y")),
+                ],
+                cursor: nil, scrolledBack: 2, scrollback: 2))
+        let scrolledDown = store.rowVersions
+        #expect(scrolledDown[0] > scrolledUp[3] && scrolledDown[1] > scrolledDown[0])
+        #expect(Array(scrolledDown[2..<4]) == Array(scrolledUp[0..<2]))
+
+        let seen = Set(initial + edited + scrolledUp + scrolledDown)
+        store.replace(with: makeGrid(["p", "q", "r"]))
+        let replaced = store.rowVersions
+        #expect(replaced.count == 3 && Set(replaced).count == 3)
+        #expect(Set(replaced).isDisjoint(with: seen))
+    }
+}
