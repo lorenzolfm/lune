@@ -3578,3 +3578,68 @@ fn footer_enter_hint_tracks_unfold_passive_unfocused_and_scrolled_rows() {
         "expected resolve hidden when Need row scrolled off screen: {scrolled_footer}"
     );
 }
+
+#[test]
+fn dashboard_quiet_flow_queued_and_held_colours_match_indicators_and_recolour() {
+    use lune_protocol::moonlight::{ColorScheme, Contrast};
+    use ratatui::style::Color;
+
+    let queued = FlowLine {
+        badge: "queued".to_owned(),
+        status: FlowStatus::Queued,
+        detail: Some("2 ahead".to_owned()),
+        ..running_flow("alpha-ship", "wt-alpha")
+    };
+    let held = FlowLine {
+        badge: "held".to_owned(),
+        status: FlowStatus::Held {
+            notice_dismissed: true,
+        },
+        detail: Some("waiting for deploy".to_owned()),
+        ..running_flow("beta-land", "wt-beta")
+    };
+    let board = board_single(Vec::new(), vec![queued, held], Vec::new());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+
+    let area = Rect::new(0, 0, 140, 32);
+    let buf = screen_buffer(&mut pane, area.width, area.height, true);
+
+    let find_word_fg = |buffer: &Buffer, row_needle: &str, word: &str| -> Color {
+        for y in 0..area.height {
+            let row: String = (0..area.width)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect();
+            if row.contains(row_needle)
+                && let Some(byte_col) = row.find(word)
+            {
+                let col = unicode_width::UnicodeWidthStr::width(&row[..byte_col]);
+                return buffer.cell((u16::try_from(col).unwrap(), y)).unwrap().fg;
+            }
+        }
+        panic!("missing {word:?} on row containing {row_needle:?}");
+    };
+
+    let queued_fg = find_word_fg(&buf, "alpha-ship", "queued");
+    let held_fg = find_word_fg(&buf, "beta-land", "held");
+    assert_eq!(
+        queued_fg,
+        crate::indicators::SemanticStatus::Queued.colour()
+    );
+    assert_eq!(queued_fg, moonlight::MUTE);
+    assert_eq!(held_fg, crate::indicators::SemanticStatus::Held.colour());
+    assert_eq!(held_fg, moonlight::YELLOW);
+
+    let mut light = buf.clone();
+    moonlight::Look::Moonlight(ColorScheme::Light, Contrast::Standard).recolour(&mut light);
+    assert_ne!(find_word_fg(&light, "alpha-ship", "queued"), queued_fg);
+    assert_ne!(find_word_fg(&light, "beta-land", "held"), held_fg);
+
+    let mut colourless = buf;
+    moonlight::Look::Colourless.recolour(&mut colourless);
+    assert_eq!(
+        find_word_fg(&colourless, "alpha-ship", "queued"),
+        Color::Reset
+    );
+    assert_eq!(find_word_fg(&colourless, "beta-land", "held"), Color::Reset);
+}

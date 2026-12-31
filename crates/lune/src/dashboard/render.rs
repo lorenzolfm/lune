@@ -15,7 +15,7 @@ use unicode_width::UnicodeWidthStr as _;
 
 use crate::review_findings::sanitize_display;
 use crate::statusbar;
-use crate::{icons, menu, moonlight, sidebar};
+use crate::{icons, indicators, menu, moonlight, sidebar};
 
 use super::model::{
     ActiveAgentState, AgentItem, AutomationDetail, AutomationItem, AutomationTarget, BoardView,
@@ -1873,7 +1873,7 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
             segs.push(Seg::new(switch_cell(item.flow.harness_next), mute()));
             let inline = match item.status {
                 QuietFlowStatus::Queued => Some((
-                    Style::new().fg(moonlight::YELLOW),
+                    indicators::SemanticStatus::Queued.style(),
                     item.flow
                         .detail
                         .as_deref()
@@ -1882,7 +1882,7 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
                         .map(str::to_owned),
                 )),
                 QuietFlowStatus::Held => Some((
-                    mute(),
+                    indicators::SemanticStatus::Held.style(),
                     item.flow
                         .detail
                         .as_deref()
