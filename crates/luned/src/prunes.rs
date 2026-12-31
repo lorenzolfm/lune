@@ -3094,6 +3094,48 @@ pub(crate) fn sweep_merged(
     })
 }
 
+enum IdleProbe {
+    Clean,
+    Skipped,
+    Idle(Vec<Vec<u8>>),
+}
+
+fn probe_idle_worktree(folder: &Dir, idle_for: Duration, now: SystemTime) -> IdleProbe {
+    let Ok(admin) = worktree_git_dir(folder.as_path()) else {
+        return IdleProbe::Skipped;
+    };
+    if !matches!(git_operation_in(&admin), Ok(None)) {
+        return IdleProbe::Skipped;
+    }
+    let mut git = Git::at(folder, "status");
+    git.args([
+        "--porcelain",
+        "-z",
+        "--untracked-files=normal",
+        "--ignored=matching",
+    ]);
+    let Ok(said) = git_says(git.run(GIT_SAYS), "status") else {
+        return IdleProbe::Skipped;
+    };
+    let Ok(entries) = parse_status_z(&said) else {
+        return IdleProbe::Skipped;
+    };
+    let ignored_paths: Vec<Vec<u8>> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            StatusEntry::Ignored(path) => Some((*path).to_vec()),
+            StatusEntry::Changed(_) => None,
+        })
+        .collect();
+    if ignored_paths.is_empty() {
+        return IdleProbe::Clean;
+    }
+    if !worktree_is_idle(folder, &admin, &entries, idle_for, now) {
+        return IdleProbe::Skipped;
+    }
+    IdleProbe::Idle(ignored_paths)
+}
+
 pub(crate) fn strip_idle_caches(
     dir: &Dir,
     idle_for: Duration,
@@ -3108,6 +3150,7 @@ pub(crate) fn strip_idle_caches(
     let listed = worktrees(&common).map_err(|why| why.to_string())?;
     let main_worktree = find_main_worktree(&listed, &common);
     let mut report = CacheStripReport::default();
+    let mut candidates = Vec::new();
     for tree in &listed {
         if tree.prunable
             || tree.main
@@ -3135,43 +3178,22 @@ pub(crate) fn strip_idle_caches(
             report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         }
-        let Ok(admin) = worktree_git_dir(folder.as_path()) else {
-            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
-            continue;
+        candidates.push(folder);
+    }
+    let probed = at_once(
+        &candidates,
+        || (),
+        |(), folder: &&Dir| probe_idle_worktree(folder, idle_for, now),
+    );
+    for (folder, probe) in candidates.into_iter().zip(probed) {
+        let ignored_paths = match probe {
+            Ok(IdleProbe::Idle(ignored_paths)) => ignored_paths,
+            Ok(IdleProbe::Clean) => continue,
+            Ok(IdleProbe::Skipped) | Err(_) => {
+                report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
+                continue;
+            }
         };
-        if !matches!(git_operation_in(&admin), Ok(None)) {
-            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
-            continue;
-        }
-        let mut git = Git::at(folder, "status");
-        git.args([
-            "--porcelain",
-            "-z",
-            "--untracked-files=normal",
-            "--ignored=matching",
-        ]);
-        let Ok(said) = git_says(git.run(GIT_SAYS), "status") else {
-            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
-            continue;
-        };
-        let Ok(entries) = parse_status_z(&said) else {
-            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
-            continue;
-        };
-        let ignored_paths: Vec<&[u8]> = entries
-            .iter()
-            .filter_map(|entry| match entry {
-                StatusEntry::Ignored(path) => Some(*path),
-                StatusEntry::Changed(_) => None,
-            })
-            .collect();
-        if ignored_paths.is_empty() {
-            continue;
-        }
-        if !worktree_is_idle(folder, &admin, &entries, idle_for, now) {
-            report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
-            continue;
-        }
         let Ok(root) = rustix::fs::open(
             folder.as_path(),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -3184,15 +3206,16 @@ pub(crate) fn strip_idle_caches(
             report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
             continue;
         };
+        let mut fresh_occupied = None;
         for raw_path in ignored_paths {
-            let entry = match open_disposable_ignored(&root, &root_stat, raw_path, &rules) {
+            let entry = match open_disposable_ignored(&root, &root_stat, &raw_path, &rules) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => continue,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     log::say(&format!(
                         "cleanup: could not inspect cache {} in {folder}: {error}",
-                        display_path(raw_path)
+                        display_path(&raw_path)
                     ));
                     continue;
                 }
@@ -3211,11 +3234,16 @@ pub(crate) fn strip_idle_caches(
                 report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
                 break;
             }
-            let Ok(fresh_occupied) = occupied() else {
-                report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
-                break;
+            let current_occupied = if let Some(current) = &fresh_occupied {
+                current
+            } else {
+                let Ok(current) = occupied() else {
+                    report.skipped_worktrees = report.skipped_worktrees.saturating_add(1);
+                    break;
+                };
+                fresh_occupied.insert(current)
             };
-            if fresh_occupied
+            if current_occupied
                 .why_in_real(folder.as_path(), Some(&fresh_real))
                 .is_some()
             {
@@ -3231,7 +3259,7 @@ pub(crate) fn strip_idle_caches(
                 Err(error) => {
                     log::say(&format!(
                         "cleanup: could not strip cache {} in {folder}: {error}",
-                        display_path(raw_path)
+                        display_path(&raw_path)
                     ));
                 }
             }
@@ -6736,6 +6764,270 @@ mod tests {
         assert_eq!(report_idle.stripped_entries, 1);
         assert_eq!(report_idle.skipped_worktrees, 0);
         assert!(!wt_readonly.join("node_modules").exists());
+    }
+
+    #[test]
+    fn strip_idle_caches_checks_occupancy_at_most_once_per_worktree_with_disposable_entries() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let repository = scratch.join("repo");
+        let wt = scratch.join("wt-multi-cache");
+
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
+        );
+        fs::write(
+            repository.join(".gitignore"),
+            "node_modules/\ntarget/\ndist/\nresult\n.env\n",
+        )
+        .unwrap();
+        ran(&repository, &["add", ".gitignore"]);
+        ran(&repository, &["commit", "-q", "-m", "init"]);
+        ran(
+            &repository,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/multi-cache",
+                wt.to_str().unwrap(),
+            ],
+        );
+
+        fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+        fs::write(wt.join("node_modules/pkg/index.js"), "export default 1;\n").unwrap();
+        fs::create_dir_all(wt.join("target")).unwrap();
+        fs::write(
+            wt.join("target").join(CACHEDIR_TAG),
+            format!("{}\n", std::str::from_utf8(CACHEDIR_SIGNATURE).unwrap()),
+        )
+        .unwrap();
+        fs::write(wt.join("target/artifact.o"), vec![b'x'; 128]).unwrap();
+        fs::create_dir_all(wt.join("dist")).unwrap();
+        fs::write(
+            wt.join("dist").join(CACHEDIR_TAG),
+            format!("{}\n", std::str::from_utf8(CACHEDIR_SIGNATURE).unwrap()),
+        )
+        .unwrap();
+        fs::write(wt.join("dist/bundle.js"), "console.log(1);\n").unwrap();
+        std::os::unix::fs::symlink("/tmp/nix-store-result-demo", wt.join("result")).unwrap();
+        fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+
+        let repo_dir = Dir::parse(repository.to_str().unwrap()).unwrap();
+        let future_now = SystemTime::now() + Duration::from_hours(8 * 24);
+        let idle_for = Duration::from_hours(7 * 24);
+        let occupied_calls = AtomicUsize::new(0);
+        let report = strip_idle_caches(
+            &repo_dir,
+            idle_for,
+            future_now,
+            || {
+                occupied_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Occupied {
+                    views: Vec::new(),
+                    agents: Vec::new(),
+                    lunes: Vec::new(),
+                })
+            },
+            &PruneConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.stripped_entries, 4);
+        assert_eq!(report.skipped_worktrees, 0);
+        assert!(occupied_calls.load(Ordering::Relaxed) <= 2);
+        assert!(!wt.join("node_modules").exists());
+        assert!(!wt.join("target").exists());
+        assert!(!wt.join("dist").exists());
+        assert!(fs::symlink_metadata(wt.join("result")).is_err());
+        assert!(wt.join(".env").exists());
+    }
+
+    #[test]
+    fn strip_idle_caches_skips_extra_occupancy_checks_for_non_disposable_ignored_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let repository = scratch.join("repo");
+        let wt = scratch.join("wt-env-only");
+
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
+        );
+        fs::write(repository.join(".gitignore"), ".env\nnotes.local\n").unwrap();
+        ran(&repository, &["add", ".gitignore"]);
+        ran(&repository, &["commit", "-q", "-m", "init"]);
+        ran(
+            &repository,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/env-only",
+                wt.to_str().unwrap(),
+            ],
+        );
+        fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(wt.join("notes.local"), "keep me\n").unwrap();
+
+        let repo_dir = Dir::parse(repository.to_str().unwrap()).unwrap();
+        let future_now = SystemTime::now() + Duration::from_hours(8 * 24);
+        let idle_for = Duration::from_hours(7 * 24);
+        let occupied_calls = AtomicUsize::new(0);
+        let report = strip_idle_caches(
+            &repo_dir,
+            idle_for,
+            future_now,
+            || {
+                occupied_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Occupied {
+                    views: Vec::new(),
+                    agents: Vec::new(),
+                    lunes: Vec::new(),
+                })
+            },
+            &PruneConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.stripped_entries, 0);
+        assert_eq!(report.skipped_worktrees, 0);
+        assert_eq!(occupied_calls.load(Ordering::Relaxed), 1);
+        assert!(wt.join(".env").exists());
+        assert!(wt.join("notes.local").exists());
+    }
+
+    #[test]
+    fn strip_idle_caches_aborts_worktree_when_hoisted_occupancy_check_becomes_occupied() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let repository = scratch.join("repo");
+        let wt = scratch.join("wt-becomes-occupied");
+
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
+        );
+        fs::write(repository.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
+        ran(&repository, &["add", ".gitignore"]);
+        ran(&repository, &["commit", "-q", "-m", "init"]);
+        ran(
+            &repository,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/becomes-occupied",
+                wt.to_str().unwrap(),
+            ],
+        );
+        fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+        fs::write(wt.join("node_modules/pkg/index.js"), "1\n").unwrap();
+        fs::create_dir_all(wt.join("target")).unwrap();
+        fs::write(
+            wt.join("target").join(CACHEDIR_TAG),
+            format!("{}\n", std::str::from_utf8(CACHEDIR_SIGNATURE).unwrap()),
+        )
+        .unwrap();
+
+        let repo_dir = Dir::parse(repository.to_str().unwrap()).unwrap();
+        let future_now = SystemTime::now() + Duration::from_hours(8 * 24);
+        let idle_for = Duration::from_hours(7 * 24);
+        let occupied_calls = AtomicUsize::new(0);
+        let wt_occupied = wt.clone();
+        let report = strip_idle_caches(
+            &repo_dir,
+            idle_for,
+            future_now,
+            move || {
+                let call = occupied_calls.fetch_add(1, Ordering::Relaxed);
+                let views = if call == 0 {
+                    Vec::new()
+                } else {
+                    vec![wt_occupied.clone()]
+                };
+                Ok(Occupied {
+                    views,
+                    agents: Vec::new(),
+                    lunes: Vec::new(),
+                })
+            },
+            &PruneConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.stripped_entries, 0);
+        assert_eq!(report.skipped_worktrees, 1);
+        assert!(wt.join("node_modules").exists());
+        assert!(wt.join("target").exists());
+    }
+
+    #[test]
+    fn strip_idle_caches_handles_twelve_idle_worktrees() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let repository = scratch.join("repo");
+
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
+        );
+        fs::write(repository.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
+        ran(&repository, &["add", ".gitignore"]);
+        ran(&repository, &["commit", "-q", "-m", "init"]);
+
+        let worktree_count = 12;
+        let mut paths = Vec::with_capacity(worktree_count);
+        for index in 0..worktree_count {
+            let wt = scratch.join(format!("wt-{index:02}"));
+            let branch = format!("feat/idle-{index:02}");
+            ran(
+                &repository,
+                &["worktree", "add", "-q", "-b", &branch, wt.to_str().unwrap()],
+            );
+            fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+            fs::write(wt.join("node_modules/pkg/index.js"), "1\n").unwrap();
+            fs::create_dir_all(wt.join("target")).unwrap();
+            fs::write(
+                wt.join("target").join(CACHEDIR_TAG),
+                format!("{}\n", std::str::from_utf8(CACHEDIR_SIGNATURE).unwrap()),
+            )
+            .unwrap();
+            fs::write(wt.join("target/artifact.o"), vec![b'x'; 128]).unwrap();
+            paths.push(wt);
+        }
+
+        let repo_dir = Dir::parse(repository.to_str().unwrap()).unwrap();
+        let future_now = SystemTime::now() + Duration::from_hours(8 * 24);
+        let idle_for = Duration::from_hours(7 * 24);
+        let occupied_calls = AtomicUsize::new(0);
+        let report = strip_idle_caches(
+            &repo_dir,
+            idle_for,
+            future_now,
+            || {
+                occupied_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Occupied {
+                    views: Vec::new(),
+                    agents: Vec::new(),
+                    lunes: Vec::new(),
+                })
+            },
+            &PruneConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.stripped_entries, worktree_count * 2);
+        assert_eq!(report.skipped_worktrees, 0);
+        assert_eq!(occupied_calls.load(Ordering::Relaxed), worktree_count + 1);
+        for wt in paths {
+            assert!(!wt.join("node_modules").exists());
+            assert!(!wt.join("target").exists());
+        }
     }
 
     #[test]
