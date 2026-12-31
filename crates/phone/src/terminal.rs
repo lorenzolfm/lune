@@ -4898,6 +4898,14 @@ mod tests {
     #[derive(Clone)]
     struct RejectDaemonRouter {
         status: Status,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RejectDaemonRouter {
+        fn new(status: Status, paths: Arc<Mutex<Vec<String>>>) -> RejectDaemonRouter {
+            assert_ne!(status.code(), Code::Ok);
+            RejectDaemonRouter { status, paths }
+        }
     }
 
     impl tonic::server::NamedService for RejectDaemonRouter {
@@ -4914,22 +4922,81 @@ mod tests {
             Poll::Ready(Ok(()))
         }
 
-        fn call(&mut self, _req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+        fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            let path = req.uri().path().to_owned();
+            assert_ne!(path, "");
+            self.paths.lock().unwrap().push(path);
             let status = self.status.clone();
+            assert_ne!(status.code(), Code::Ok);
             Box::pin(async move { Ok(status.into_http()) })
         }
     }
 
+    async fn rejected_size_hold(status: Status) -> (HoldStart, HoldEnd, HoldResize) {
+        assert_ne!(status.code(), Code::Ok);
+        let key = crate::model::terminal_key_from_parts("box", 2, 60_000_000_000).unwrap();
+        let initial = TerminalSize::of(80, 24).unwrap().domain();
+        let resized = TerminalSize::of(90, 30).unwrap();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(RejectDaemonRouter::new(status, Arc::clone(&paths)))
+                .serve_with_incoming(TcpIncoming(listener)),
+        );
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let rpc = Rpc::new(
+            channel,
+            crate::waits::NonZeroDuration::new(std::time::Duration::from_secs(5)).unwrap(),
+        );
+        let hold = SizeHold::open(rpc, &Handle::current(), None, &key, initial);
+        let started = hold.started().await;
+        let ended = hold.ended().await;
+        let resize = hold.resize(&resized).unwrap();
+        hold.release();
+        assert_eq!(hold.ended().await, ended);
+
+        server.abort();
+        let stopped = server.await;
+        assert!(
+            stopped
+                .as_ref()
+                .is_err_and(tokio::task::JoinError::is_cancelled),
+            "rejecting server must stop on abort, got {stopped:?}"
+        );
+        assert_eq!(
+            *paths.lock().unwrap(),
+            vec!["/lune.v1.Daemon/HoldSize".to_owned()]
+        );
+
+        (started, ended, resize)
+    }
+
     #[test]
-    fn hold_size_unimplemented_reports_unsupported_while_other_errors_refuse() {
+    fn hold_size_unimplemented_reports_unsupported_while_refusals_and_losses_surface() {
         assert_eq!(
             HoldEnd::of(&Status::unimplemented("legacy daemon")),
             HoldEnd::Unsupported
         );
-        let HoldEnd::Refused { why } = HoldEnd::of(&Status::failed_precondition("not held")) else {
-            panic!("failed_precondition must map to HoldEnd::Refused");
-        };
-        assert!(why.contains("not held"), "{why}");
+        assert_eq!(
+            HoldEnd::of(&Status::failed_precondition("not held")),
+            HoldEnd::Refused {
+                why: "not held".to_owned(),
+            }
+        );
+        assert_eq!(
+            HoldEnd::of(&Status::unavailable("daemon down")),
+            HoldEnd::Lost {
+                why: "daemon down".to_owned(),
+            }
+        );
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -4937,69 +5004,32 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let key = crate::model::terminal_key_from_parts("box", 2, 60_000_000_000).unwrap();
-            let size = TerminalSize::of(80, 24).unwrap().domain();
-
-            let listener_unimpl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr_unimpl = listener_unimpl.local_addr().unwrap();
-            let server_unimpl = tokio::spawn(
-                tonic::transport::Server::builder()
-                    .add_service(RejectDaemonRouter {
-                        status: Status::unimplemented("legacy daemon"),
-                    })
-                    .serve_with_incoming(TcpIncoming(listener_unimpl)),
-            );
-
-            let channel_unimpl =
-                tonic::transport::Endpoint::from_shared(format!("http://{addr_unimpl}"))
-                    .unwrap()
-                    .connect()
-                    .await
-                    .unwrap();
-            let rpc_unimpl = Rpc::new(
-                channel_unimpl,
-                crate::waits::NonZeroDuration::new(std::time::Duration::from_secs(5)).unwrap(),
-            );
-            let hold_unimpl = SizeHold::open(rpc_unimpl, &Handle::current(), None, &key, size);
-            assert_eq!(
-                hold_unimpl.started().await,
-                HoldStart::Ended {
-                    end: HoldEnd::Unsupported
-                }
-            );
-            assert_eq!(hold_unimpl.ended().await, HoldEnd::Unsupported);
-
-            let listener_refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr_refused = listener_refused.local_addr().unwrap();
-            let server_refused = tokio::spawn(
-                tonic::transport::Server::builder()
-                    .add_service(RejectDaemonRouter {
-                        status: Status::failed_precondition("not held"),
-                    })
-                    .serve_with_incoming(TcpIncoming(listener_refused)),
-            );
-
-            let channel_refused =
-                tonic::transport::Endpoint::from_shared(format!("http://{addr_refused}"))
-                    .unwrap()
-                    .connect()
-                    .await
-                    .unwrap();
-            let rpc_refused = Rpc::new(
-                channel_refused,
-                crate::waits::NonZeroDuration::new(std::time::Duration::from_secs(5)).unwrap(),
-            );
-            let hold_refused = SizeHold::open(rpc_refused, &Handle::current(), None, &key, size);
-            let HoldStart::Ended {
-                end: HoldEnd::Refused { why },
-            } = hold_refused.started().await
-            else {
-                panic!("failed_precondition must surface HoldEnd::Refused");
-            };
-            assert!(why.contains("not held"), "{why}");
-
-            server_unimpl.abort();
-            server_refused.abort();
+            let cases = [
+                (Status::unimplemented("legacy daemon"), HoldEnd::Unsupported),
+                (
+                    Status::failed_precondition("not held"),
+                    HoldEnd::Refused {
+                        why: "not held".to_owned(),
+                    },
+                ),
+                (
+                    Status::unavailable("daemon down"),
+                    HoldEnd::Lost {
+                        why: "daemon down".to_owned(),
+                    },
+                ),
+            ];
+            for (status, expected) in cases {
+                let (started, ended, resize) = rejected_size_hold(status).await;
+                assert_eq!(
+                    started,
+                    HoldStart::Ended {
+                        end: expected.clone(),
+                    }
+                );
+                assert_eq!(ended, expected);
+                assert_eq!(resize, HoldResize::Ended);
+            }
         });
     }
 
