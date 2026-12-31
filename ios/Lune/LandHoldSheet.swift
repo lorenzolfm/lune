@@ -179,6 +179,14 @@ struct LandHoldSheet<Options: View>: View {
         luned.machineReaches.first { $0.name == seat.machine }
     }
 
+    private var sheetReach: LandHoldSheetReach {
+        let reach = LandHoldSheetReach(machine: seat.machine, reach: targetReach)
+        assert(
+            reach.isReached == luned.isMachineReached(seat.machine),
+            "sheet reachability must match indexed machine reachability")
+        return reach
+    }
+
     private var activeFlows: [FlowEntry] {
         (luned.model?.flows ?? []).landingBefore(seat)
     }
@@ -191,16 +199,13 @@ struct LandHoldSheet<Options: View>: View {
     }
 
     var body: some View {
-        let sheetReach = LandHoldSheetReach(machine: seat.machine, reach: targetReach)
-        assert(
-            sheetReach.isReached == luned.isMachineReached(seat.machine),
-            "sheet reachability must match indexed machine reachability")
+        let reach = sheetReach
         let flows = activeFlows
         let afterResolution = after.resolved(among: flows)
-        let submission = sheetReach.isReached ? hold(for: afterResolution) : nil
+        let submission = reach.isReached ? hold(for: afterResolution) : nil
         NavigationStack {
             MoonList {
-                switch sheetReach {
+                switch reach {
                 case .reached:
                     EmptyView()
                 case .away(let away):
