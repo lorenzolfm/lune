@@ -744,6 +744,15 @@ function validateContrast(blocks, elements) {
   }
 }
 
+function hasVisibleBorder(value) {
+  if (!value) return false;
+  const match = /^(\d+(?:\.\d+)?)(?:px|em|rem)\s+(solid|dashed|dotted|double|groove|ridge|inset|outset)\s+(\S+)$/i.exec(value.trim());
+  if (!match) return false;
+  const width = Number(match[1]);
+  const color = match[3].toLowerCase();
+  return Number.isFinite(width) && width > 0 && color !== "transparent";
+}
+
 function validateForcedColors(blocks, document) {
   const root = document.documentElement;
   const header = document.querySelector("header");
@@ -753,6 +762,10 @@ function validateForcedColors(blocks, document) {
     assert(matched.length > 0, "missing scrim plate for forced-colors check: " + selector);
     return matched.map((element) => [selector, element]);
   });
+  const buttons = document.querySelectorAll("button");
+  assert(buttons.length > 0, "missing button elements for forced-colors check");
+  const cropBars = document.querySelectorAll(".crop b");
+  assert(cropBars.length > 0, "missing .crop b elements for forced-colors check");
   const modes = [
     { live: false, lightsky: false, label: "static" },
     { live: true, lightsky: false, label: "live night" },
@@ -774,6 +787,18 @@ function validateForcedColors(blocks, document) {
             selector + " must resolve to Canvas under forced-colors at " + where);
           assert.equal(read(element, ["border"]), "1px solid CanvasText",
             selector + " must have a CanvasText border under forced-colors at " + where);
+        }
+        for (const button of buttons) {
+          const border = read(button, ["border"]);
+          assert(hasVisibleBorder(border),
+            "button \"" + button.textContent.trim() + "\" must have a visible border under forced-colors at " + where + ", got: " + border);
+        }
+        if (mode.live) {
+          for (const bar of cropBars) {
+            const borderLeft = read(bar, ["border-left", "border"]);
+            assert(hasVisibleBorder(borderLeft),
+              ".crop b must have a visible border-left under forced-colors at " + where + ", got: " + borderLeft);
+          }
         }
       }
     }
