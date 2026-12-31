@@ -335,33 +335,25 @@ struct TerminalScreenTests {
         }
     }
 
-    @Test func pinchCompletionCommitsTextSizeAndCancellationPreservesAutomaticSize() {
+    @Test func aFinishedPinchKeepsTheSizeItShowed() {
         let font = TerminalFont(dynamicTypeSize: .large)
-        var textSize = TerminalTextSize.automatic
-        var pinched: CGFloat = 1
+        let magnification: CGFloat = 1.5
+        let shown = font.shownPoints(for: .automatic, magnification: magnification)
 
-        TerminalScreen.updatePinch(1.5, into: &pinched)
-        #expect(pinched == 1.5)
-        #expect(textSize.isAutomatic)
-        #expect(font.shownPoints(for: textSize, magnification: pinched) == font.readable * 1.5)
-        #expect(font.points(for: textSize) == font.readable)
+        let committed = font.pinched(from: .automatic, by: magnification)
 
-        pinched = 1
-        #expect(textSize.isAutomatic)
-        #expect(font.shownPoints(for: textSize, magnification: pinched) == font.readable)
+        #expect(!committed.isAutomatic)
+        #expect(font.points(for: committed) == shown)
+        #expect(font.shownPoints(for: committed, magnification: 1) == shown)
+    }
 
-        TerminalScreen.updatePinch(1.5, into: &pinched)
-        textSize = font.pinched(from: textSize, by: pinched)
-        pinched = 1
-        #expect(!textSize.isAutomatic)
-        #expect(font.points(for: textSize) == font.readable * 1.5)
-        let shown = font.shownPoints(for: textSize, magnification: pinched)
-        #expect(shown == font.points(for: textSize))
+    @Test(arguments: [CGFloat.nan, .infinity, -.infinity, 0, -2])
+    func aPinchFinishedAtAnInvalidMagnificationKeepsTheTextSize(magnification: CGFloat) {
+        let font = TerminalFont(dynamicTypeSize: .large)
+        let manual = font.zoomedIn(from: .automatic)
 
-        let committed = textSize
-        for invalid in [CGFloat.nan, .infinity, -.infinity, 0, -2] {
-            textSize = font.pinched(from: textSize, by: invalid)
-            #expect(textSize == committed)
-        }
+        #expect(!manual.isAutomatic)
+        #expect(font.pinched(from: manual, by: magnification) == manual)
+        #expect(font.pinched(from: .automatic, by: magnification) == .automatic)
     }
 }
