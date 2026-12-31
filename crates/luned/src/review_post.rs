@@ -5,6 +5,8 @@ use std::io::{self, Write as _};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::flows::GitOid;
@@ -54,6 +56,8 @@ const REVIEW_COMMENT_PAGES_MAX: usize = 64;
 
 const GITHUB_API_ERRORS_MAX: usize = 4;
 
+const REPLY_WORKERS_MAX: usize = 4;
+
 pub const SAVE_WARNING_BYTES_MAX: usize = 2048;
 
 const GH_UNAUTHENTICATED: i32 = 4;
@@ -68,6 +72,8 @@ const _: () = assert!(REVIEW_DIRS_MAX > 0);
 const _: () = assert!(POSTED_COMMENTS_MAX >= FINDINGS_MAX);
 const _: () = assert!(REVIEW_COMMENT_PAGES_MAX > 0);
 const _: () = assert!(GITHUB_API_ERRORS_MAX > 0);
+const _: () = assert!(REPLY_WORKERS_MAX >= 1);
+const _: () = assert!(REPLY_WORKERS_MAX <= THREAD_REPLIES_MAX);
 const _: () = assert!(SAVE_WARNING_BYTES_MAX > 0);
 
 #[must_use]
@@ -1421,7 +1427,6 @@ pub fn post_at(
     let mut first_review_url: Option<ReviewLink> = None;
     let mut matched_findings = BTreeMap::new();
     let mut matched_replies = BTreeMap::new();
-    let mut any_posted = false;
 
     if let Some(payload_file) = review_payload_file.as_ref() {
         let created = match submit_review_file(page, dir, payload_file.path()) {
@@ -1456,82 +1461,29 @@ pub fn post_at(
         };
         assert_eq!(matched_findings.len(), postable.len());
         first_review_url = Some(review_url);
-        any_posted = true;
     }
 
-    for (reply, payload_file) in postable_replies.iter().zip(&reply_payload_files) {
-        let created = match submit_reply_file(
-            page,
-            dir,
-            reply.comment_id().get(),
-            payload_file.path(),
-        ) {
-            Ok(created) => created,
-            Err(Unposted::Refused(why)) if !any_posted => {
-                clear_refused_pending_post(
-                    &review_path,
-                    page,
-                    reviewed_head,
-                    PostKind::Reply,
-                    &why,
-                );
-                return Err(Unposted::Refused(why));
-            }
-            Err(Unposted::Refused(why)) => {
-                if let Err(save_err) = persist_posted_items(
-                    &review_path,
-                    page,
-                    reviewed_head,
-                    &matched_findings,
-                    &matched_replies,
-                    None,
-                ) {
-                    log::say(&format!(
-                        "partial review post saved failed after reply {} was refused ({why}): {save_err}",
-                        reply.id()
-                    ));
-                }
-                return Err(Unposted::InDoubt(why));
-            }
-            Err(Unposted::InDoubt(why)) => {
-                if any_posted {
-                    let remaining = PendingPost::of(Vec::new(), vec![reply.id().clone()]).ok();
-                    if let Err(save_err) = persist_posted_items(
-                        &review_path,
-                        page,
-                        reviewed_head,
-                        &matched_findings,
-                        &matched_replies,
-                        remaining,
-                    ) {
-                        log::say(&format!(
-                            "partial review post save failed while reply {} is in doubt ({why}): {save_err}",
-                            reply.id()
-                        ));
-                    }
-                }
-                return Err(Unposted::InDoubt(why));
-            }
-        };
-
-        let reply_url = match ReviewLink::parse_for_pull(&created.html_url, page) {
-            Ok(link) => link,
-            Err(why) => match first_review_url.clone() {
-                Some(fallback) => {
-                    log::say(&format!(
-                        "ignoring invalid posted reply URL for {}: {why}",
-                        reply.id()
-                    ));
-                    fallback
-                }
-                None => return Err(Unposted::InDoubt(why)),
+    if !postable_replies.is_empty() {
+        let outcomes = submit_replies_with(
+            &postable_replies,
+            &reply_payload_files,
+            |reply, payload_path| {
+                submit_reply_file(page, dir, reply.comment_id().get(), payload_path)
             },
+        );
+        let context = ReplyPostContext {
+            review_path: &review_path,
+            page,
+            reviewed_head,
+            matched_findings: &matched_findings,
         };
-        if first_review_url.is_none() {
-            first_review_url = Some(reply_url.clone());
-        }
-        matched_replies.insert(reply.id().clone(), reply_url);
-        any_posted = true;
+        reduce_reply_outcomes(
+            &context,
+            &postable_replies,
+            outcomes,
+            &mut first_review_url,
+            &mut matched_replies,
+        )?;
     }
 
     let review_url = first_review_url.expect("at least one comment or reply was posted");
@@ -1571,6 +1523,179 @@ pub fn post_at(
     .expect("posted counts are bounded and non-zero");
 
     Ok(PostOutcome::Posted(posted))
+}
+
+struct ReplyPostContext<'a> {
+    review_path: &'a Path,
+    page: &'a GitHubPullPage,
+    reviewed_head: &'a GitOid,
+    matched_findings: &'a BTreeMap<FindingId, ReviewLink>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn submit_replies_with<F>(
+    replies: &[ReplyCandidate],
+    payload_files: &[NamedTempFile],
+    submit: F,
+) -> Vec<Option<Result<RawCreatedReply, Unposted>>>
+where
+    F: Fn(&ReplyCandidate, &Path) -> Result<RawCreatedReply, Unposted> + Sync,
+{
+    assert_eq!(replies.len(), payload_files.len());
+    assert!(replies.len() <= THREAD_REPLIES_MAX);
+
+    let count = replies.len();
+    let workers = count.min(REPLY_WORKERS_MAX);
+    assert!(workers >= 1);
+    let next_index = Mutex::new(0_usize);
+    let results: Mutex<Vec<Option<Result<RawCreatedReply, Unposted>>>> =
+        Mutex::new((0..count).map(|_| None).collect());
+
+    let drain = || {
+        for _ in 0..count {
+            let index = {
+                let mut next = locked(&next_index);
+                let index = *next;
+                if index == count {
+                    return;
+                }
+                *next = index + 1;
+                index
+            };
+            let outcome = submit(&replies[index], payload_files[index].path());
+            if outcome.is_err() {
+                *locked(&next_index) = count;
+            }
+            locked(&results)[index] = Some(outcome);
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 1..workers {
+            let spawned = thread::Builder::new()
+                .name("review reply worker".to_owned())
+                .spawn_scoped(scope, drain);
+            if let Err(error) = spawned {
+                log::say(&format!("could not spawn review reply worker: {error}"));
+                break;
+            }
+        }
+        drain();
+    });
+
+    let outcomes = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(outcomes.len(), count);
+    assert!(outcomes[0].is_some());
+    outcomes
+}
+
+fn reduce_reply_outcomes(
+    context: &ReplyPostContext<'_>,
+    postable_replies: &[ReplyCandidate],
+    outcomes: Vec<Option<Result<RawCreatedReply, Unposted>>>,
+    first_review_url: &mut Option<ReviewLink>,
+    matched_replies: &mut BTreeMap<FindingId, ReviewLink>,
+) -> Result<(), Unposted> {
+    assert_eq!(outcomes.len(), postable_replies.len());
+
+    let mut in_doubt_ids = Vec::new();
+    let mut first_in_doubt: Option<(FindingId, String)> = None;
+    let mut first_refused: Option<(FindingId, String)> = None;
+
+    for (reply, outcome) in postable_replies.iter().zip(outcomes) {
+        let Some(outcome) = outcome else {
+            continue;
+        };
+        match outcome {
+            Ok(created) => match ReviewLink::parse_for_pull(&created.html_url, context.page) {
+                Ok(reply_url) => {
+                    if first_review_url.is_none() {
+                        *first_review_url = Some(reply_url.clone());
+                    }
+                    matched_replies.insert(reply.id().clone(), reply_url);
+                }
+                Err(why) => {
+                    if let Some(fallback) = first_review_url.clone() {
+                        log::say(&format!(
+                            "ignoring invalid posted reply URL for {}: {why}",
+                            reply.id()
+                        ));
+                        matched_replies.insert(reply.id().clone(), fallback);
+                    } else {
+                        log::say(&format!("reply {} is in doubt: {why}", reply.id()));
+                        in_doubt_ids.push(reply.id().clone());
+                        if first_in_doubt.is_none() {
+                            first_in_doubt = Some((reply.id().clone(), why));
+                        }
+                    }
+                }
+            },
+            Err(Unposted::Refused(why)) => {
+                log::say(&format!("reply {} was refused: {why}", reply.id()));
+                if first_refused.is_none() {
+                    first_refused = Some((reply.id().clone(), why));
+                }
+            }
+            Err(Unposted::InDoubt(why)) => {
+                log::say(&format!("reply {} is in doubt: {why}", reply.id()));
+                in_doubt_ids.push(reply.id().clone());
+                if first_in_doubt.is_none() {
+                    first_in_doubt = Some((reply.id().clone(), why));
+                }
+            }
+        }
+    }
+
+    if let Some((reply_id, why)) = first_in_doubt {
+        if first_review_url.is_some() {
+            let remaining = PendingPost::of(Vec::new(), in_doubt_ids)
+                .expect("in-doubt replies are a non-empty, distinct part of the pending replies");
+            if let Err(save_err) = persist_posted_items(
+                context.review_path,
+                context.page,
+                context.reviewed_head,
+                context.matched_findings,
+                matched_replies,
+                Some(remaining),
+            ) {
+                log::say(&format!(
+                    "partial review post save failed while reply {reply_id} is in doubt ({why}): {save_err}"
+                ));
+            }
+        }
+        return Err(Unposted::InDoubt(why));
+    }
+
+    if let Some((reply_id, why)) = first_refused {
+        if first_review_url.is_none() {
+            clear_refused_pending_post(
+                context.review_path,
+                context.page,
+                context.reviewed_head,
+                PostKind::Reply,
+                &why,
+            );
+            return Err(Unposted::Refused(why));
+        }
+        if let Err(save_err) = persist_posted_items(
+            context.review_path,
+            context.page,
+            context.reviewed_head,
+            context.matched_findings,
+            matched_replies,
+            None,
+        ) {
+            log::say(&format!(
+                "partial review post save failed after reply {reply_id} was refused ({why}): {save_err}"
+            ));
+        }
+        return Err(Unposted::InDoubt(why));
+    }
+
+    assert_eq!(matched_replies.len(), postable_replies.len());
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2328,6 +2453,7 @@ fn unrun(program: &str, command: &Command, error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt as _;
+    use std::sync::atomic::Ordering;
 
     use super::*;
 
@@ -2991,5 +3117,414 @@ mod tests {
         fs::write(&review_path, corrupted).unwrap();
         clear_refused_pending_post(&review_path, &page, &sha, PostKind::Reply, "HTTP 403");
         assert_eq!(fs::read_to_string(&review_path).unwrap(), corrupted);
+    }
+
+    fn sample_reply_candidate(id: &str, comment_id: u64, body: &str) -> ReplyCandidate {
+        ReplyCandidate::new(
+            FindingId::parse(id).unwrap(),
+            NonZeroU64::new(comment_id).unwrap(),
+            Some(ReviewPath::parse("src/lib.rs").unwrap()),
+            NonZeroU32::new(10),
+            FindingBody::parse(body).unwrap(),
+        )
+    }
+
+    fn sample_reply_files(replies: &[ReplyCandidate]) -> Vec<NamedTempFile> {
+        replies
+            .iter()
+            .map(|reply| {
+                write_payload_tempfile(&ReplyPayload {
+                    body: reply.body().as_str(),
+                })
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn write_reply_report_with_pending(
+        review_path: &Path,
+        replies: &[ReplyCandidate],
+    ) -> ReviewReport {
+        let items: Vec<String> = replies
+            .iter()
+            .map(|reply| {
+                format!(
+                    r#"{{"id":"{}","comment_id":{},"path":"src/lib.rs","line":10,"status":"addressed","reason":"fixed","body":"{}"}}"#,
+                    reply.id().as_str(),
+                    reply.comment_id().get(),
+                    reply.body().as_str()
+                )
+            })
+            .collect();
+        let raw = format!(
+            r#"{{"head_sha":"{SHA_A}","findings":[],"thread_replies":[{}]}}"#,
+            items.join(",")
+        );
+        let mut report = ReviewReport::parse(&raw).unwrap();
+        let reply_ids: Vec<FindingId> = replies.iter().map(|r| r.id().clone()).collect();
+        report.begin_post_items(Vec::new(), reply_ids).unwrap();
+        write_review_report(review_path, &report).unwrap();
+        report
+    }
+
+    #[test]
+    fn submit_replies_with_runs_workers_in_parallel_up_to_reply_workers_max() {
+        let replies: Vec<ReplyCandidate> = (0..REPLY_WORKERS_MAX)
+            .map(|i| {
+                sample_reply_candidate(
+                    &format!("r{}", i + 1),
+                    u64::try_from(i + 100).unwrap(),
+                    "looks good",
+                )
+            })
+            .collect();
+        let files = sample_reply_files(&replies);
+        let barrier = std::sync::Barrier::new(REPLY_WORKERS_MAX);
+        let entered = std::sync::atomic::AtomicUsize::new(0);
+
+        let outcomes = submit_replies_with(&replies, &files, |reply, payload_path| {
+            assert!(payload_path.is_file());
+            entered.fetch_add(1, Ordering::SeqCst);
+            barrier.wait();
+            Ok(RawCreatedReply {
+                html_url: format!(
+                    "https://github.com/acme/widget/pull/42#discussion_r{}",
+                    reply.comment_id().get()
+                ),
+            })
+        });
+
+        assert_eq!(entered.load(Ordering::SeqCst), REPLY_WORKERS_MAX);
+        assert_eq!(outcomes.len(), REPLY_WORKERS_MAX);
+        for (reply, outcome) in replies.iter().zip(outcomes) {
+            let created = outcome.unwrap().unwrap();
+            assert_eq!(
+                created.html_url,
+                format!(
+                    "https://github.com/acme/widget/pull/42#discussion_r{}",
+                    reply.comment_id().get()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn submit_replies_with_leaves_queued_replies_unattempted_after_errors() {
+        let count = REPLY_WORKERS_MAX * 3;
+        let replies: Vec<ReplyCandidate> = (0..count)
+            .map(|i| {
+                sample_reply_candidate(
+                    &format!("r{}", i + 1),
+                    u64::try_from(i + 300).unwrap(),
+                    "reply body",
+                )
+            })
+            .collect();
+        let files = sample_reply_files(&replies);
+        let barrier = std::sync::Barrier::new(REPLY_WORKERS_MAX);
+        let attempted = std::sync::atomic::AtomicUsize::new(0);
+
+        let outcomes = submit_replies_with(&replies, &files, |_, _| {
+            attempted.fetch_add(1, Ordering::SeqCst);
+            barrier.wait();
+            Err(Unposted::Refused("HTTP 422 stop".to_owned()))
+        });
+
+        assert_eq!(attempted.load(Ordering::SeqCst), REPLY_WORKERS_MAX);
+        assert_eq!(outcomes.len(), count);
+        assert!(outcomes[..REPLY_WORKERS_MAX].iter().all(Option::is_some));
+        assert!(outcomes[REPLY_WORKERS_MAX..].iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn reduce_reply_outcomes_picks_deterministic_first_review_url_under_reversed_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = sample_page();
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let review_path = dir.path().join(REVIEW_JSON_FILE);
+        let replies = vec![
+            sample_reply_candidate("r1", 101, "first"),
+            sample_reply_candidate("r2", 102, "second"),
+            sample_reply_candidate("r3", 103, "third"),
+            sample_reply_candidate("r4", 104, "fourth"),
+        ];
+        write_reply_report_with_pending(&review_path, &replies);
+        let files = sample_reply_files(&replies);
+        assert!(replies.len() <= REPLY_WORKERS_MAX);
+        let successor_done: Vec<std::sync::Barrier> = (1..replies.len())
+            .map(|_| std::sync::Barrier::new(2))
+            .collect();
+
+        let outcomes = submit_replies_with(&replies, &files, |reply, _| {
+            let index = replies
+                .iter()
+                .position(|candidate| candidate.id() == reply.id())
+                .unwrap();
+            if let Some(done) = successor_done.get(index) {
+                done.wait();
+            }
+            if let Some(predecessor) = index.checked_sub(1) {
+                successor_done[predecessor].wait();
+            }
+            Ok(RawCreatedReply {
+                html_url: format!(
+                    "https://github.com/acme/widget/pull/42#discussion_r{}",
+                    reply.comment_id().get()
+                ),
+            })
+        });
+
+        let matched_findings = BTreeMap::new();
+        let context = ReplyPostContext {
+            review_path: &review_path,
+            page: &page,
+            reviewed_head: &sha,
+            matched_findings: &matched_findings,
+        };
+        let mut first_review_url = None;
+        let mut matched_replies = BTreeMap::new();
+
+        reduce_reply_outcomes(
+            &context,
+            &replies,
+            outcomes,
+            &mut first_review_url,
+            &mut matched_replies,
+        )
+        .unwrap();
+
+        assert_eq!(
+            first_review_url.as_ref().map(ReviewLink::url),
+            Some("https://github.com/acme/widget/pull/42#discussion_r101")
+        );
+        assert_eq!(matched_replies.len(), 4);
+    }
+
+    #[test]
+    fn reduce_reply_outcomes_clears_pending_post_when_all_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = sample_page();
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let review_path = dir.path().join(REVIEW_JSON_FILE);
+        let replies = vec![
+            sample_reply_candidate("r1", 101, "first"),
+            sample_reply_candidate("r2", 102, "second"),
+        ];
+        write_reply_report_with_pending(&review_path, &replies);
+
+        let outcomes = vec![
+            Some(Err(Unposted::Refused("HTTP 422 first".to_owned()))),
+            Some(Err(Unposted::Refused("HTTP 422 second".to_owned()))),
+        ];
+        let matched_findings = BTreeMap::new();
+        let context = ReplyPostContext {
+            review_path: &review_path,
+            page: &page,
+            reviewed_head: &sha,
+            matched_findings: &matched_findings,
+        };
+        let mut first_review_url = None;
+        let mut matched_replies = BTreeMap::new();
+
+        let err = reduce_reply_outcomes(
+            &context,
+            &replies,
+            outcomes,
+            &mut first_review_url,
+            &mut matched_replies,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Unposted::Refused(ref why) if why == "HTTP 422 first"));
+        let saved = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
+        assert!(saved.pending_post().is_none());
+        assert_eq!(saved.already_posted_replies_count(), 0);
+    }
+
+    #[test]
+    fn reduce_reply_outcomes_persists_partial_posted_and_clears_pending_on_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = sample_page();
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let review_path = dir.path().join(REVIEW_JSON_FILE);
+        let replies = vec![
+            sample_reply_candidate("r1", 101, "first"),
+            sample_reply_candidate("r2", 102, "second"),
+            sample_reply_candidate("r3", 103, "third"),
+        ];
+        write_reply_report_with_pending(&review_path, &replies);
+
+        let outcomes = vec![
+            Some(Ok(RawCreatedReply {
+                html_url: "https://github.com/acme/widget/pull/42#discussion_r101".to_owned(),
+            })),
+            Some(Err(Unposted::Refused("HTTP 422 rejected".to_owned()))),
+            None,
+        ];
+        let matched_findings = BTreeMap::new();
+        let context = ReplyPostContext {
+            review_path: &review_path,
+            page: &page,
+            reviewed_head: &sha,
+            matched_findings: &matched_findings,
+        };
+        let mut first_review_url = None;
+        let mut matched_replies = BTreeMap::new();
+
+        let err = reduce_reply_outcomes(
+            &context,
+            &replies,
+            outcomes,
+            &mut first_review_url,
+            &mut matched_replies,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Unposted::InDoubt(ref why) if why == "HTTP 422 rejected"));
+        let saved = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
+        assert!(saved.pending_post().is_none());
+        assert_eq!(saved.already_posted_replies_count(), 1);
+    }
+
+    #[test]
+    fn reduce_reply_outcomes_persists_multi_id_pending_post_on_partial_in_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = sample_page();
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let review_path = dir.path().join(REVIEW_JSON_FILE);
+        let replies = vec![
+            sample_reply_candidate("r1", 101, "first"),
+            sample_reply_candidate("r2", 102, "second"),
+            sample_reply_candidate("r3", 103, "third"),
+            sample_reply_candidate("r4", 104, "fourth"),
+        ];
+        write_reply_report_with_pending(&review_path, &replies);
+
+        let outcomes = vec![
+            Some(Ok(RawCreatedReply {
+                html_url: "https://github.com/acme/widget/pull/42#discussion_r101".to_owned(),
+            })),
+            Some(Err(Unposted::InDoubt("timeout on r2".to_owned()))),
+            Some(Err(Unposted::InDoubt("timeout on r3".to_owned()))),
+            None,
+        ];
+        let matched_findings = BTreeMap::new();
+        let context = ReplyPostContext {
+            review_path: &review_path,
+            page: &page,
+            reviewed_head: &sha,
+            matched_findings: &matched_findings,
+        };
+        let mut first_review_url = None;
+        let mut matched_replies = BTreeMap::new();
+
+        let err = reduce_reply_outcomes(
+            &context,
+            &replies,
+            outcomes,
+            &mut first_review_url,
+            &mut matched_replies,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Unposted::InDoubt(ref why) if why == "timeout on r2"));
+        let saved = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
+        assert_eq!(saved.already_posted_replies_count(), 1);
+        let pending = saved.pending_post().unwrap();
+        let pending_reply_ids: Vec<&str> =
+            pending.reply_ids().iter().map(FindingId::as_str).collect();
+        assert_eq!(pending_reply_ids, vec!["r2", "r3"]);
+    }
+
+    #[test]
+    fn reduce_reply_outcomes_treats_unparseable_url_without_fallback_as_in_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = sample_page();
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let review_path = dir.path().join(REVIEW_JSON_FILE);
+        let replies = vec![
+            sample_reply_candidate("r1", 101, "first"),
+            sample_reply_candidate("r2", 102, "second"),
+        ];
+        write_reply_report_with_pending(&review_path, &replies);
+
+        let outcomes = vec![
+            Some(Ok(RawCreatedReply {
+                html_url: "https://evil.example/acme/widget/pull/42#discussion_r101".to_owned(),
+            })),
+            Some(Ok(RawCreatedReply {
+                html_url: "https://github.com/acme/widget/pull/42#discussion_r102".to_owned(),
+            })),
+        ];
+        let matched_findings = BTreeMap::new();
+        let context = ReplyPostContext {
+            review_path: &review_path,
+            page: &page,
+            reviewed_head: &sha,
+            matched_findings: &matched_findings,
+        };
+        let mut first_review_url = None;
+        let mut matched_replies = BTreeMap::new();
+
+        let err = reduce_reply_outcomes(
+            &context,
+            &replies,
+            outcomes,
+            &mut first_review_url,
+            &mut matched_replies,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Unposted::InDoubt(_)));
+        let saved = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
+        assert_eq!(saved.already_posted_replies_count(), 1);
+        let pending = saved.pending_post().unwrap();
+        let pending_reply_ids: Vec<&str> =
+            pending.reply_ids().iter().map(FindingId::as_str).collect();
+        assert_eq!(pending_reply_ids, vec!["r1"]);
+    }
+
+    #[test]
+    fn reduce_reply_outcomes_leaves_pending_post_intact_when_none_posted_and_in_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = sample_page();
+        let sha = GitOid::parse(SHA_A).unwrap();
+        let review_path = dir.path().join(REVIEW_JSON_FILE);
+        let replies = vec![
+            sample_reply_candidate("r1", 101, "first"),
+            sample_reply_candidate("r2", 102, "second"),
+        ];
+        write_reply_report_with_pending(&review_path, &replies);
+
+        let outcomes = vec![
+            Some(Err(Unposted::Refused("HTTP 422 first".to_owned()))),
+            Some(Err(Unposted::InDoubt("timeout second".to_owned()))),
+        ];
+        let matched_findings = BTreeMap::new();
+        let context = ReplyPostContext {
+            review_path: &review_path,
+            page: &page,
+            reviewed_head: &sha,
+            matched_findings: &matched_findings,
+        };
+        let mut first_review_url = None;
+        let mut matched_replies = BTreeMap::new();
+
+        let err = reduce_reply_outcomes(
+            &context,
+            &replies,
+            outcomes,
+            &mut first_review_url,
+            &mut matched_replies,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Unposted::InDoubt(ref why) if why == "timeout second"));
+        let saved = ReviewReport::parse(&fs::read_to_string(&review_path).unwrap()).unwrap();
+        assert_eq!(saved.already_posted_replies_count(), 0);
+        let pending = saved.pending_post().unwrap();
+        let pending_reply_ids: Vec<&str> =
+            pending.reply_ids().iter().map(FindingId::as_str).collect();
+        assert_eq!(pending_reply_ids, vec!["r1", "r2"]);
     }
 }
