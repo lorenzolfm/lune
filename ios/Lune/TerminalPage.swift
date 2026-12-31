@@ -20,17 +20,6 @@ struct TerminalPage: View {
     }
 }
 
-struct TerminalRetryButton: View {
-    let retry: () -> Void
-
-    var body: some View {
-        Button(action: retry) {
-            Text("Retry")
-                .touchTarget()
-        }
-    }
-}
-
 struct TerminalContent: View {
     let terminal: TerminalKey
     let isActive: Bool
@@ -39,6 +28,8 @@ struct TerminalContent: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var seeing = Seeing.opening
     @State private var opens: UInt64 = 0
+    @State private var autoRetry = TerminalAutoRetry()
+    @State private var activeShow: UUID?
     @State private var typing = false
     @State private var ctrl = false
     @State private var keystrokes: UInt64 = 0
@@ -58,6 +49,14 @@ struct TerminalContent: View {
     private var sizeHolding: TerminalRun {
         lifecycle.sizeHolding(
             sizeMode: sizeMode, isShown: isShown, hasViewport: viewport != nil)
+    }
+
+    private var retryRun: TerminalRetryRun {
+        autoRetry.run(
+            viewing: lifecycle.viewing,
+            seeing: seeing,
+            isShowing: activeShow != nil,
+            hasRoute: luned.reachedRoute(to: terminal) != nil)
     }
 
     private var font: TerminalFont {
@@ -100,7 +99,11 @@ struct TerminalContent: View {
                 }
             }
             .onChange(of: phase) { _, now in
-                if now != .active { forgetHiddenViewport() }
+                if now == .active {
+                    autoRetry.reset()
+                } else {
+                    forgetHiddenViewport()
+                }
             }
             .onDisappear { forgetHiddenViewport() }
             .onChange(of: viewport) { _, updated in
@@ -108,12 +111,16 @@ struct TerminalContent: View {
                 resizeHold(hold, to: updated)
             }
             .onChange(of: luned.reachedRoute(to: terminal)) { _, route in
-                if route != nil, phase == .active, seeing.awaitsFrames {
-                    retry()
+                if route != nil {
+                    autoRetry.reset()
+                    if phase == .active, seeing.awaitsFrames {
+                        reopen()
+                    }
                 }
             }
             .task(id: lifecycle.viewing) { await show() }
             .task(id: sizeHolding) { await holdSize() }
+            .task(id: retryRun) { await retryEnded(retryRun) }
     }
 
     @ViewBuilder
@@ -179,9 +186,31 @@ struct TerminalContent: View {
 
 extension TerminalContent {
     private func retry() {
+        autoRetry.reset()
+        reopen()
+    }
+
+    private func reopen() {
+        if case .closed = seeing {
+            preconditionFailure("cannot reopen a closed terminal")
+        }
         seeing = seeing.store.map(Seeing.reopening) ?? .opening
         sizeMode = sizeMode.retried
         opens += 1
+    }
+
+    private func retryEnded(_ scheduled: TerminalRetryRun) async {
+        guard case .scheduled(_, _, let delay) = scheduled else { return }
+        do {
+            try await Task.sleep(for: delay)
+        } catch {
+            return
+        }
+        guard !Task.isCancelled, retryRun == scheduled else { return }
+        let recorded = autoRetry.recordAttempt()
+        assert(recorded, "a scheduled retry must have remaining attempts")
+        guard recorded else { return }
+        reopen()
     }
 
     private func forgetHiddenViewport() {
@@ -257,6 +286,13 @@ extension TerminalContent {
     private func show() async {
         guard case .running = lifecycle.viewing else { return }
         if case .closed = seeing { return }
+        let attempt = UUID()
+        activeShow = attempt
+        defer {
+            if activeShow == attempt {
+                activeShow = nil
+            }
+        }
         let view: TerminalView
         do {
             view = try luned.terminal(terminal)
@@ -312,6 +348,7 @@ extension TerminalContent {
     private func applyShown(_ grid: TerminalGrid, through view: TerminalView) {
         if let next = seeing.shown(grid, through: view) {
             seeing = next
+            autoRetry.reset()
         }
     }
 

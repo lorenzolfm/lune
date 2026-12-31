@@ -20,6 +20,64 @@ struct TerminalLifecycle {
     }
 }
 
+enum TerminalRetryRun: Equatable {
+    case idle
+    case scheduled(attempt: Int, opens: UInt64, delay: Duration)
+}
+
+struct TerminalAutoRetry: Equatable {
+    static let defaultDelays: [Duration] = [
+        .milliseconds(500),
+        .seconds(1),
+        .seconds(2),
+    ]
+
+    let delays: [Duration]
+    private(set) var attempts: Int = 0
+
+    init(delays: [Duration] = TerminalAutoRetry.defaultDelays) {
+        precondition(!delays.isEmpty, "auto-retry delays must not be empty")
+        precondition(delays.allSatisfy { $0 > .zero }, "auto-retry delays must be positive")
+        self.delays = delays
+    }
+
+    var maxAttempts: Int { delays.count }
+
+    var canRetry: Bool { attempts < delays.count }
+
+    func run(
+        viewing: TerminalRun,
+        seeing: Seeing,
+        isShowing: Bool,
+        hasRoute: Bool
+    ) -> TerminalRetryRun {
+        assert(attempts >= 0)
+        assert(attempts <= delays.count)
+        guard case .running(let opens) = viewing else { return .idle }
+        guard !isShowing, hasRoute, seeing.isEnded, attempts < delays.count else {
+            return .idle
+        }
+        let delay = delays[attempts]
+        assert(delay > .zero)
+        return .scheduled(attempt: attempts, opens: opens, delay: delay)
+    }
+
+    mutating func recordAttempt() -> Bool {
+        assert(attempts >= 0)
+        assert(attempts <= delays.count)
+        guard attempts < delays.count else { return false }
+        let before = attempts
+        attempts += 1
+        assert(attempts == before + 1)
+        assert(attempts <= delays.count)
+        return true
+    }
+
+    mutating func reset() {
+        attempts = 0
+    }
+}
+
 enum Seeing {
     case opening
     case shown(TerminalGridStore, through: TerminalView)
@@ -34,6 +92,10 @@ enum Seeing {
         case .ended(_, let last): last
         case .opening, .closed: nil
         }
+    }
+
+    var isEnded: Bool {
+        if case .ended = self { true } else { false }
     }
 
     var awaitsFrames: Bool {

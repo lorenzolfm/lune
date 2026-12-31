@@ -226,6 +226,78 @@ struct TerminalStateTests {
     }
 }
 
+extension TerminalStateTests {
+    @Test func autoRetryRetriesEndedTerminalDuringFastDaemonRestartAndStopsAtBound() {
+        var retry = TerminalAutoRetry()
+        let ended = Seeing.ended("connection reset", last: TerminalGridStore(sampleGrid()))
+
+        for (index, delay) in TerminalAutoRetry.defaultDelays.enumerated() {
+            let opens = UInt64(index + 1)
+            let viewing = TerminalLifecycle(
+                isActive: true, isSceneActive: true, opens: opens
+            ).viewing
+            #expect(retry.canRetry)
+            #expect(
+                retry.run(viewing: viewing, seeing: ended, isShowing: false, hasRoute: true)
+                    == .scheduled(attempt: index, opens: opens, delay: delay))
+            #expect(retry.recordAttempt())
+        }
+
+        #expect(retry.attempts == retry.maxAttempts)
+        #expect(!retry.canRetry)
+        #expect(
+            retry.run(
+                viewing: .running(opens: 99), seeing: ended, isShowing: false, hasRoute: true)
+                == .idle)
+        #expect(!retry.recordAttempt())
+    }
+
+    @Test func autoRetryResumesAfterResetAndRespectsActivityRouteAndInFlightShow() {
+        var retry = TerminalAutoRetry()
+        let ended = Seeing.ended("timeout", last: nil)
+        for _ in 0..<retry.maxAttempts {
+            #expect(retry.recordAttempt())
+        }
+        #expect(!retry.canRetry)
+        #expect(
+            retry.run(viewing: .idle, seeing: ended, isShowing: false, hasRoute: true) == .idle)
+
+        retry.reset()
+        #expect(retry.attempts == 0)
+        #expect(retry.canRetry)
+        let inactive = TerminalLifecycle(isActive: false, isSceneActive: true, opens: 1).viewing
+        let background = TerminalLifecycle(isActive: true, isSceneActive: false, opens: 1).viewing
+        let active = TerminalLifecycle(isActive: true, isSceneActive: true, opens: 1).viewing
+        #expect(
+            retry.run(viewing: inactive, seeing: ended, isShowing: false, hasRoute: true) == .idle)
+        #expect(
+            retry.run(viewing: background, seeing: ended, isShowing: false, hasRoute: true)
+                == .idle)
+        #expect(
+            retry.run(viewing: active, seeing: ended, isShowing: false, hasRoute: false) == .idle)
+        #expect(
+            retry.run(viewing: active, seeing: ended, isShowing: true, hasRoute: true) == .idle)
+        #expect(
+            retry.run(viewing: active, seeing: ended, isShowing: false, hasRoute: true)
+                == .scheduled(attempt: 0, opens: 1, delay: TerminalAutoRetry.defaultDelays[0]))
+    }
+
+    @Test func autoRetryIgnoresClosedAndNonEndedStates() {
+        let retry = TerminalAutoRetry()
+        let store = TerminalGridStore(sampleGrid())
+        let nonEnded: [Seeing] = [.closed, .opening, .paused(store), .reopening(store)]
+
+        for seeing in nonEnded {
+            #expect(!seeing.isEnded)
+            #expect(
+                retry.run(
+                    viewing: .running(opens: 1), seeing: seeing, isShowing: false, hasRoute: true)
+                    == .idle)
+        }
+        #expect(Seeing.ended("lost", last: nil).isEnded)
+    }
+}
+
 private func gridWithRows(_ texts: [String]) -> TerminalGrid {
     TerminalGrid(
         width: 80,

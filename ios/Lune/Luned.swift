@@ -33,7 +33,8 @@ final class Luned: OvernightQueueFetching {
     private var visits: Visits
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
-    private var watching = false
+    private var watchState: WatchState = .idle
+    private var watching: Bool { watchState == .watching }
     var push = LunedPushState()
     @ObservationIgnored private let refreshGate = RefreshGate()
     @ObservationIgnored private let hostRefreshGates = HostRefreshGates()
@@ -104,16 +105,20 @@ final class Luned: OvernightQueueFetching {
     }
 
     func watch() {
-        guard !watching else { return }
-        watching = true
+        guard watchState != .watching else { return }
+        let resuming = watchState == .paused
+        let beforeWatches = watches
+        watchState = .watching
         watches += 1
         for index in wires.indices {
-            if case .refused = wires[index].wire {
+            if resuming || wires[index].isRefused {
                 restart(at: index)
             } else {
                 start(wires[index])
             }
         }
+        assert(watchState == .watching)
+        assert(watches > beforeWatches)
         gatherNow()
     }
 
@@ -162,6 +167,7 @@ final class Luned: OvernightQueueFetching {
 
     private func restart(at index: Int) {
         precondition(watching)
+        precondition(wires.indices.contains(index))
         let old = wires[index]
         if case .watching(let core, _) = old.wire { core.stop() }
         let next = reaching(old.host, last: old.telling)
@@ -217,7 +223,7 @@ final class Luned: OvernightQueueFetching {
     }
 
     func unwatch() {
-        watching = false
+        if watchState == .watching { watchState = .paused }
         watches += 1
         push.clearAll()
         finishRefreshes()
@@ -229,6 +235,8 @@ final class Luned: OvernightQueueFetching {
             updated[index].wire = .watching(core: core, heard: heard.unwatched)
         }
         wires = updated
+        assert(watchState != .watching)
+        assert(reaches.allSatisfy { !$0.reached.isReached })
         keep()
         visitsPersistence.flush()
         gatherNow()
@@ -369,8 +377,6 @@ extension Luned {
             switch heard {
             case .reaching(let last):
                 return .lost(last, why: why, since: lastReached[host])
-            case .stale(let telling):
-                return .lost(telling, why: why, since: lastReached[host])
             case .told(let telling):
                 let since = Date.now
                 lastReached[host] = since

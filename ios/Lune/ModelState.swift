@@ -29,16 +29,21 @@ struct WatchedReach: Identifiable, Equatable {
     }
 }
 
+enum WatchState {
+    case idle
+    case watching
+    case paused
+}
+
 enum Heard {
     case reaching(Telling?)
     case told(Telling)
-    case stale(Telling)
     case lost(Telling?, why: Explained, since: Date?)
 
     var unwatched: Heard {
         switch self {
         case .reaching: self
-        case .told(let telling), .stale(let telling): .stale(telling)
+        case .told(let telling): .reaching(telling)
         case .lost: self
         }
     }
@@ -54,19 +59,23 @@ struct Reach: Identifiable {
     let host: String
     var wire: Wire
 
+    var isRefused: Bool {
+        if case .refused = wire { true } else { false }
+    }
+
     var reached: Reached {
         switch wire {
         case .refused(let why, _, let since): .unreached(why: why, since: since)
         case .watching(_, .lost(_, let why, let since)): .unreached(why: why, since: since)
         case .watching(_, .reaching): .reaching
-        case .watching(_, .told), .watching(_, .stale): .reached
+        case .watching(_, .told): .reached
         }
     }
 
     var telling: Telling? {
         switch wire {
         case .refused(_, let last, _), .watching(_, .reaching(let last)): last
-        case .watching(_, .told(let telling)), .watching(_, .stale(let telling)): telling
+        case .watching(_, .told(let telling)): telling
         case .watching(_, .lost(let telling, _, _)): telling
         }
     }
