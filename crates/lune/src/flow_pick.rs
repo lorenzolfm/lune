@@ -230,12 +230,16 @@ fn picked_lines(flow: &ActiveFlow, lit: bool, width: usize) -> Vec<Line<'static>
     let inner = width.saturating_sub(moonlight::SELECTION_GUTTER).max(1);
     let name = Style::new().fg(moonlight::TEXT);
     let mut lines = menu::wrap(&flow.title, inner, name);
-    if let [only] = lines.as_mut_slice()
-        && only.width() + GAP + flow.place.width() <= inner
-    {
-        only.push_span(Span::raw(" ".repeat(GAP)));
+    if !flow.place.trim().is_empty() {
         let dim = Style::new().fg(moonlight::MUTE);
-        only.push_span(Span::styled(flow.place.clone(), dim));
+        if let Some(last) = lines.last_mut()
+            && last.width() + GAP + flow.place.width() <= inner
+        {
+            last.push_span(Span::raw(" ".repeat(GAP)));
+            last.push_span(Span::styled(flow.place.clone(), dim));
+        } else {
+            lines.extend(menu::wrap(&flow.place, inner, dim));
+        }
     }
     moonlight::selection_lines(lines, state, state.box_ground()).collect()
 }
@@ -354,6 +358,7 @@ mod tests {
             .join(" ");
         for flow in active() {
             assert!(words.contains(&flow.title), "{words}");
+            assert!(words.contains(&flow.place), "{words}");
         }
         assert!(narrow.iter().all(|line| line.width() <= 16));
         pick.step(2, "");
@@ -361,5 +366,111 @@ mod tests {
         assert_eq!(short.len(), 2);
         assert!(short[1].to_string().contains("Cache proofs"));
         assert_eq!(spots.at(Position::new(0, 1)), Some(&wt(3)));
+    }
+
+    #[test]
+    fn single_line_title_wraps_overflowing_place_onto_a_muted_continuation_row() {
+        let flows = vec![ActiveFlow {
+            worktree: wt(2),
+            title: "Ship the release flow".to_owned(),
+            place: "lune · issue-1603".to_owned(),
+        }];
+        let pick = FlowPick::new(wt(1), Waits::ToStart, &flows);
+        let (lines, spots) = pick.lines("", 30, 8);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            said(&lines),
+            ["▸  Ship the release flow", "lune · issue-1603"]
+        );
+        assert!(lines[0].to_string().starts_with("▸ "));
+        assert!(lines[1].to_string().starts_with("  "));
+        assert!(!lines[1].to_string().contains('▸'));
+        assert_eq!(lines[0].style.bg, Some(moonlight::SELECTION_BOX));
+        assert_eq!(lines[1].style.bg, Some(moonlight::SELECTION_BOX));
+        let muted = moonlight::readable_on(moonlight::MUTE, moonlight::SELECTION_BOX);
+        assert!(
+            lines[1]
+                .spans
+                .iter()
+                .any(|span| span.content.contains("lune · issue-1603")
+                    && span.style.fg == Some(muted))
+        );
+        assert!(lines.iter().all(|line| line.width() <= 30));
+        assert_eq!(spots.at(Position::new(0, 0)), Some(&wt(2)));
+        assert_eq!(spots.at(Position::new(0, 1)), Some(&wt(2)));
+    }
+
+    #[test]
+    fn wrapped_title_appends_place_inline_when_the_last_line_has_room() {
+        let flows = vec![ActiveFlow {
+            worktree: wt(2),
+            title: "Order ship flows across multiple repos".to_owned(),
+            place: "lune · pr-4".to_owned(),
+        }];
+        let pick = FlowPick::optional(wt(1), Waits::ToLand, &flows);
+        let (lines, spots) = pick.lines("", 34, 8);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            said(&lines),
+            ["Order ship flows across", "multiple repos  lune · pr-4"]
+        );
+        assert!(
+            lines[1]
+                .spans
+                .iter()
+                .any(|span| span.content == "lune · pr-4" && span.style.fg == Some(moonlight::MUTE))
+        );
+        assert!(lines.iter().all(|line| line.width() <= 34));
+        assert_eq!(spots.at(Position::new(0, 0)), Some(&wt(2)));
+        assert_eq!(spots.at(Position::new(0, 1)), Some(&wt(2)));
+    }
+
+    #[test]
+    fn wrapped_title_wraps_place_onto_a_muted_row_when_the_last_line_is_full() {
+        let flows = vec![ActiveFlow {
+            worktree: wt(2),
+            title: "Order ship flows across multiple repositories".to_owned(),
+            place: "garimpo · issue-1610".to_owned(),
+        }];
+        let pick = FlowPick::optional(wt(1), Waits::ToLand, &flows);
+        let (lines, spots) = pick.lines("", 30, 8);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            said(&lines),
+            [
+                "Order ship flows across",
+                "multiple repositories",
+                "garimpo · issue-1610",
+            ]
+        );
+        assert!(lines[2].spans.iter().any(|span| {
+            span.content.contains("garimpo · issue-1610")
+                && span.style.fg.or(lines[2].style.fg) == Some(moonlight::MUTE)
+        }));
+        assert!(lines.iter().all(|line| line.width() <= 30));
+        for row in 0..3 {
+            assert_eq!(spots.at(Position::new(0, row)), Some(&wt(2)));
+        }
+    }
+
+    #[test]
+    fn blank_place_adds_no_trailing_gap_or_empty_row() {
+        let flows = vec![
+            ActiveFlow {
+                worktree: wt(2),
+                title: "Order ship flows".to_owned(),
+                place: String::new(),
+            },
+            ActiveFlow {
+                worktree: wt(3),
+                title: "Split the tests check".to_owned(),
+                place: "   ".to_owned(),
+            },
+        ];
+        let pick = FlowPick::optional(wt(1), Waits::ToStart, &flows);
+        let (lines, _) = pick.lines("", 60, 8);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].to_string().ends_with("Order ship flows"));
+        assert!(lines[1].to_string().ends_with("Split the tests check"));
     }
 }
