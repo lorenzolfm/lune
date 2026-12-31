@@ -44,10 +44,16 @@ pub fn named_once(remotes: &[Remote]) -> Vec<Option<Destination>> {
     named_once.collect()
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Added {
     Named,
     Already,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forgotten {
+    Removed,
+    Absent,
 }
 
 pub fn add(destination: &Destination) -> Result<Added, String> {
@@ -57,7 +63,7 @@ pub fn add(destination: &Destination) -> Result<Added, String> {
     add_to(&file()?, destination)
 }
 
-pub fn forget(destination: &Destination) -> Result<bool, String> {
+pub fn forget(destination: &Destination) -> Result<Forgotten, String> {
     forget_in(&file()?, destination)
 }
 
@@ -97,21 +103,21 @@ fn add_to(file: &Path, destination: &Destination) -> Result<Added, String> {
     })
 }
 
-fn forget_in(file: &Path, destination: &Destination) -> Result<bool, String> {
+fn forget_in(file: &Path, destination: &Destination) -> Result<Forgotten, String> {
     changed(file, |text| {
         let names = |line: &&str| {
             line.parse::<Destination>()
                 .is_ok_and(|it| it == *destination)
         };
         if !text.lines().any(|line| names(&line)) {
-            return Ok((false, None));
+            return Ok((Forgotten::Absent, None));
         }
         let mut kept = String::new();
         for line in text.lines().filter(|line| !names(line)) {
             kept.push_str(line);
             kept.push('\n');
         }
-        Ok((true, Some(kept)))
+        Ok((Forgotten::Removed, Some(kept)))
     })
 }
 
@@ -189,8 +195,8 @@ mod tests {
             "nixos\n-oops\n  me@vps\npi\n"
         );
 
-        assert_eq!(forget_in(&file, &machine("me@vps")), Ok(true));
-        assert_eq!(forget_in(&file, &machine("me@vps")), Ok(false));
+        assert_eq!(forget_in(&file, &machine("me@vps")), Ok(Forgotten::Removed));
+        assert_eq!(forget_in(&file, &machine("me@vps")), Ok(Forgotten::Absent));
         assert_eq!(fs::read_to_string(&file).unwrap(), "nixos\n-oops\npi\n");
         let mut left = fs::read_dir(file.parent().unwrap())
             .unwrap()
