@@ -406,6 +406,9 @@ impl Dictation {
         let Stage::Hearing(hearing) = &self.stage else {
             return None;
         };
+        if matches!(hearing.key, Key::Done(_)) {
+            return None;
+        }
         let Model::Listening(since) = hearing.model else {
             return None;
         };
@@ -515,6 +518,7 @@ impl Hearing {
 
     fn finish(&mut self, ending: Ending) {
         self.key = Key::Done(ending);
+        self.levels.clear();
         self.listening.finish();
     }
 
@@ -571,20 +575,18 @@ impl Hearing {
             }
             (Key::Done(_), _) => vec![(Hint::Esc, "Cancel")],
         };
-        let heard = match self.model {
-            Model::Listening(since) => now.steady.saturating_duration_since(since),
-            Model::Opening | Model::Loading => Duration::ZERO,
+        let right = if matches!(self.key, Key::Done(_)) {
+            String::new()
+        } else {
+            let heard = match self.model {
+                Model::Listening(since) => now.steady.saturating_duration_since(since),
+                Model::Opening | Model::Loading => Duration::ZERO,
+            };
+            let seconds = heard.as_secs();
+            let bars: String = self.levels.iter().map(|level| bar(*level)).collect();
+            format!("● {}:{:02} {bars}", seconds / 60, seconds % 60)
         };
-        let seconds = heard.as_secs();
-        let bars: String = self.levels.iter().map(|level| bar(*level)).collect();
-        (
-            (
-                lines,
-                keys,
-                format!("● {}:{:02} {bars}", seconds / 60, seconds % 60),
-            ),
-            spinner,
-        )
+        ((lines, keys, right), spinner)
     }
 }
 
@@ -1493,5 +1495,119 @@ mod tests {
             }),
             "{lines:?}"
         );
+    }
+
+    fn drawn_cadence(dictation: &Dictation, width: u16, height: u16, now: Moment) -> Cadence {
+        let area = Rect::new(0, 0, width, height);
+        let mut buffer = Buffer::empty(area);
+        dictation
+            .draw(&mut buffer, area, now, SingleKeyShortcuts::Enabled)
+            .0
+    }
+
+    #[test]
+    fn finishing_clears_recording_indicator_and_stops_timer_ticks() {
+        let at = Instant::now();
+        let (mut dictation, stop) = hearing(false, at);
+        dictation.spoken(Spoken::Listening, at);
+        for level in [0.0, 0.5, 1.0] {
+            dictation.spoken(Spoken::Level(level), at);
+        }
+        dictation.spoken(Spoken::Words("Open a tab".to_owned()), at);
+
+        let before_stop = at + Duration::from_secs(64);
+        let active_drawn = shown(&dictation, 60, 9, before_stop).join("\n");
+        assert!(active_drawn.contains("● 1:04 ▁▅█"), "{active_drawn}");
+
+        assert_eq!(
+            dictation.key(
+                &alt_r(KeyEventKind::Press),
+                before_stop,
+                SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Changed
+        );
+        assert_eq!(stop.try_recv(), Ok(()));
+        assert!(dictation.hearing_now());
+        assert!(dictation.turning());
+
+        let after_stop = before_stop + Duration::from_secs(3);
+        let finished_lines = shown(&dictation, 60, 10, after_stop);
+        let finished_drawn = finished_lines.join("\n");
+        assert!(finished_drawn.contains(WRITING), "{finished_drawn}");
+        assert!(
+            finished_drawn.contains("<ESC> - Cancel"),
+            "{finished_drawn}"
+        );
+        assert!(!finished_drawn.contains('●'), "{finished_drawn}");
+        assert!(!finished_drawn.contains("1:04"), "{finished_drawn}");
+        assert!(!finished_drawn.contains("1:07"), "{finished_drawn}");
+        for glyph in BARS {
+            assert!(!finished_drawn.contains(glyph), "{finished_drawn}");
+        }
+
+        let moment = Moment {
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(160),
+            steady: after_stop,
+        };
+        let later = Moment {
+            system: moment.system,
+            steady: after_stop + Duration::from_secs(5),
+        };
+        let reduced =
+            sidebar::with_reduced_motion(true, || drawn_cadence(&dictation, 60, 10, moment));
+        assert!(!reduced.spinning());
+        assert_eq!(reduced.wait(moment, moment), None);
+        assert!(!reduced.due(moment, later));
+
+        let normal =
+            sidebar::with_reduced_motion(false, || drawn_cadence(&dictation, 60, 10, moment));
+        assert!(normal.spinning());
+    }
+
+    #[test]
+    fn late_spoken_events_after_finish_do_not_restore_recording_indicator_or_timer() {
+        let at = Instant::now();
+        let (mut dictation, stop) = hearing(false, at);
+        dictation.spoken(Spoken::Listening, at);
+        dictation.spoken(Spoken::Level(1.0), at);
+        assert_eq!(
+            dictation.key(
+                &alt_r(KeyEventKind::Press),
+                at + Duration::from_secs(5),
+                SingleKeyShortcuts::Enabled
+            ),
+            Keyed::Changed
+        );
+        assert_eq!(stop.try_recv(), Ok(()));
+
+        let late = at + Duration::from_secs(7);
+        assert_eq!(dictation.spoken(Spoken::Listening, late), None);
+        assert_eq!(dictation.spoken(Spoken::CutIn, late), None);
+        assert_eq!(dictation.spoken(Spoken::Level(0.8), late), None);
+
+        let check_at = at + Duration::from_secs(10);
+        let drawn = shown(&dictation, 60, 10, check_at).join("\n");
+        assert!(drawn.contains(WRITING), "{drawn}");
+        assert!(!drawn.contains('●'), "{drawn}");
+        assert!(!drawn.contains("0:03"), "{drawn}");
+        assert!(!drawn.contains("0:10"), "{drawn}");
+        for glyph in BARS {
+            assert!(!drawn.contains(glyph), "{drawn}");
+        }
+
+        let moment = Moment {
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(160),
+            steady: check_at,
+        };
+        let later = Moment {
+            system: moment.system,
+            steady: check_at + Duration::from_secs(5),
+        };
+        let reduced =
+            sidebar::with_reduced_motion(true, || drawn_cadence(&dictation, 60, 10, moment));
+        assert!(!reduced.spinning());
+        assert_eq!(reduced.wait(moment, moment), None);
+        assert!(!reduced.due(moment, later));
     }
 }
