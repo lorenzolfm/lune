@@ -3059,7 +3059,7 @@ pub(super) fn draw_automation_overlay(
     area: Rect,
     shortcuts: SingleKeyShortcuts,
 ) -> Rect {
-    draw_overlay_footer(buffer, area, shortcuts);
+    draw_overlay_footer(buffer, area, &overlay.state, shortcuts);
     let body = Rect::new(
         area.x,
         area.y.saturating_add(1),
@@ -3091,6 +3091,15 @@ pub(super) fn draw_automation_overlay(
                 Style::new().fg(moonlight::RED).add_modifier(Modifier::BOLD),
             ))];
             push_wrapped_text(&mut lines, error, inner_w, Style::new().fg(moonlight::RED));
+            if let Some(retry_keys) = menu::pane_keys("r/Enter", shortcuts) {
+                lines.push(Line::default());
+                push_wrapped_text(
+                    &mut lines,
+                    &format!("Press {retry_keys} to retry, or Esc to close."),
+                    inner_w,
+                    mute(),
+                );
+            }
             (&target.name, target.paused, lines)
         }
         OverlayState::Loaded(detail) => (
@@ -3280,9 +3289,16 @@ fn wrapped(body: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
-fn draw_overlay_footer(buffer: &mut Buffer, area: Rect, shortcuts: SingleKeyShortcuts) {
+fn draw_overlay_footer(
+    buffer: &mut Buffer,
+    area: Rect,
+    state: &OverlayState,
+    shortcuts: SingleKeyShortcuts,
+) {
     let wide = area.width >= 70;
+    let failed = matches!(state, OverlayState::Failed(_));
     let items = [
+        ("r/Enter", " retry", failed),
         ("j/k", " scroll", true),
         ("PgUp/PgDn", " page", wide),
         ("g/G", " top/bottom", wide),

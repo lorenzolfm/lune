@@ -3709,6 +3709,228 @@ fn automation_detail_overlay_renders_full_multiline_output_scrolls_and_closes() 
 }
 
 #[test]
+fn failed_automation_overlay_renders_retry_hints_and_retries_inline() {
+    let screen_with_shortcuts =
+        |pane: &mut DashboardPane, width: u16, height: u16, shortcuts: SingleKeyShortcuts| {
+            let area = Rect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(area);
+            pane.draw(&mut buffer, area, true, shortcuts);
+            (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol().to_owned())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+
+    let work = Work {
+        machines: vec![MachineWork {
+            on: Machine::Local,
+            name: "here".to_owned(),
+            reach: Reach::Here,
+            agents: Vec::new(),
+            flows: Vec::new(),
+            pulls: Vec::new(),
+            reviews: Vec::new(),
+            asks: Vec::new(),
+            automations: vec![sample_automation("auto-1", "daily-triage", false)],
+        }],
+        github_budget: None,
+    };
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(Board::new(
+        work,
+        &hardware::Poll::default(),
+        wall(),
+    )));
+    let _ = screen(&mut pane, 100, 24);
+    let _ = pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled);
+    let _ = pane.key(&press(KeyCode::Down), SingleKeyShortcuts::Enabled);
+
+    let target = AutomationTarget {
+        on: Machine::Local,
+        id: "auto-1".to_owned(),
+        name: "daily-triage".to_owned(),
+        paused: false,
+    };
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled),
+        DashboardAction::InspectAutomation(target.clone())
+    );
+
+    for (key, shortcuts) in [
+        (press(KeyCode::Char('r')), SingleKeyShortcuts::Enabled),
+        (
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            SingleKeyShortcuts::Enabled,
+        ),
+        (press(KeyCode::Enter), SingleKeyShortcuts::Enabled),
+    ] {
+        assert_eq!(
+            pane.key(&key, shortcuts),
+            DashboardAction::None,
+            "retry key {key:?} must be ignored while Loading"
+        );
+    }
+
+    assert!(pane.automation_detail_loaded(&target, &Err("daemon timed out".to_owned())));
+
+    let enabled_frame =
+        screen_with_shortcuts(&mut pane, 100, 24, SingleKeyShortcuts::Enabled).join("\n");
+    assert!(
+        enabled_frame.contains("Failed to load automation details:"),
+        "{enabled_frame}"
+    );
+    assert!(
+        enabled_frame.contains("daemon timed out"),
+        "{enabled_frame}"
+    );
+    assert!(
+        enabled_frame.contains("Press r/Enter to retry, or Esc to close."),
+        "{enabled_frame}"
+    );
+    assert_eq!(
+        enabled_frame.lines().last().map(str::trim),
+        Some("r/Enter retry · j/k scroll · PgUp/PgDn page · g/G top/bottom · Esc close"),
+        "{enabled_frame}"
+    );
+
+    let narrow_frame =
+        screen_with_shortcuts(&mut pane, 50, 24, SingleKeyShortcuts::Enabled).join("\n");
+    assert_eq!(
+        narrow_frame.lines().last().map(str::trim),
+        Some("r/Enter retry · j/k scroll · Esc close"),
+        "{narrow_frame}"
+    );
+
+    let alt_frame = screen_with_shortcuts(&mut pane, 100, 24, SingleKeyShortcuts::Alt).join("\n");
+    assert!(
+        alt_frame.contains("Press Alt R/Enter to retry, or Esc to close."),
+        "{alt_frame}"
+    );
+    assert_eq!(
+        alt_frame.lines().last().map(str::trim),
+        Some(
+            "Alt R/Enter retry · Alt j/k scroll · PgUp/PgDn page · Alt g/G top/bottom · Esc close"
+        ),
+        "{alt_frame}"
+    );
+
+    let disabled_frame =
+        screen_with_shortcuts(&mut pane, 100, 24, SingleKeyShortcuts::Disabled).join("\n");
+    assert!(
+        disabled_frame.contains("Press Enter to retry, or Esc to close."),
+        "{disabled_frame}"
+    );
+    assert_eq!(
+        disabled_frame.lines().last().map(str::trim),
+        Some("Enter retry · PgUp/PgDn page · Esc close"),
+        "{disabled_frame}"
+    );
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('r')), SingleKeyShortcuts::Disabled),
+        DashboardAction::None
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('r')), SingleKeyShortcuts::Alt),
+        DashboardAction::None
+    );
+
+    let retry_cases = [
+        (press(KeyCode::Char('r')), SingleKeyShortcuts::Enabled),
+        (
+            KeyEvent::new(KeyCode::Char('R'), KeyModifiers::ALT),
+            SingleKeyShortcuts::Alt,
+        ),
+        (
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            SingleKeyShortcuts::Disabled,
+        ),
+        (press(KeyCode::Enter), SingleKeyShortcuts::Disabled),
+    ];
+    for (retry_key, shortcuts) in retry_cases {
+        assert_eq!(
+            pane.key(&press(KeyCode::Down), SingleKeyShortcuts::Enabled),
+            DashboardAction::Redraw
+        );
+        assert_eq!(
+            pane.key(&retry_key, shortcuts),
+            DashboardAction::InspectAutomation(target.clone()),
+            "retry failed for {retry_key:?} in {shortcuts:?}"
+        );
+        assert_eq!(
+            pane.key(&retry_key, shortcuts),
+            DashboardAction::None,
+            "repeated retry key must be debounced while Loading"
+        );
+        let loading = screen_with_shortcuts(&mut pane, 100, 24, shortcuts).join("\n");
+        assert!(loading.contains("Loading automation details"), "{loading}");
+        assert!(
+            !loading.lines().last().unwrap_or_default().contains("retry"),
+            "loading footer must omit retry: {loading}"
+        );
+        assert!(pane.automation_detail_loaded(&target, &Err("still unavailable".to_owned())));
+    }
+
+    let detail = AutomationDetail {
+        id: "auto-1".to_owned(),
+        name: "daily-triage".to_owned(),
+        project: "/repo".to_owned(),
+        prompt: "Inspect failures and report".to_owned(),
+        schedule_label: "daily 09:00".to_owned(),
+        timezone: "UTC".to_owned(),
+        paused: false,
+        quiet: false,
+        session_mode: luned::api::AutomationSessionMode::Fresh,
+        missed_run_grace_minutes: 15,
+        precheck: None,
+        precheck_timeout_secs: 30,
+        next_run_at: Some(wall() + Duration::from_mins(45)),
+        last_run_at: None,
+        last_run_status: luned::api::AutomationRunStatus::Unspecified,
+        recent_runs: Vec::new(),
+    };
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter), SingleKeyShortcuts::Enabled),
+        DashboardAction::InspectAutomation(target.clone())
+    );
+    assert!(pane.automation_detail_loaded(&target, &Ok(detail)));
+
+    let loaded_frame = screen(&mut pane, 100, 24).join("\n");
+    assert!(
+        loaded_frame.contains("Inspect failures and report"),
+        "{loaded_frame}"
+    );
+    assert_eq!(
+        loaded_frame.lines().last().map(str::trim),
+        Some("j/k scroll · PgUp/PgDn page · g/G top/bottom · Esc close"),
+        "{loaded_frame}"
+    );
+    for key in [
+        press(KeyCode::Char('r')),
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        press(KeyCode::Enter),
+    ] {
+        assert_eq!(
+            pane.key(&key, SingleKeyShortcuts::Enabled),
+            DashboardAction::None,
+            "retry key {key:?} must be ignored while Loaded"
+        );
+    }
+
+    assert!(pane.automation_detail_loaded(&target, &Err("transient error".to_owned())));
+    assert_eq!(
+        pane.key(&press(KeyCode::Esc), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert!(!pane.is_capturing_keys());
+}
+
+#[test]
 fn footer_enter_hint_tracks_unfold_passive_unfocused_and_scrolled_rows() {
     let mut pane = DashboardPane::default();
     pane.show(Arc::new(mock_fixture()));
