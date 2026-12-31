@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io;
 use std::os::unix::fs::FileTypeExt as _;
@@ -121,15 +121,14 @@ fn collect_with(
             probe_binary(BinaryProbe {
                 program: "git",
                 requirement: Requirement::Required,
-                missing_detail: "not found in PATH (required)",
+                missing_detail: "not found in PATH (required; install `git` and add it to PATH)",
             })
         });
         let gh_chain = scope.spawn(|| {
             let gh = probe_binary(BinaryProbe {
                 program: "gh",
                 requirement: Requirement::Optional,
-                missing_detail:
-                    "not found in PATH (optional; needed for GitHub pull requests and issues)",
+                missing_detail: "not found in PATH (optional; needed for GitHub pull requests and issues; install `gh` and add it to PATH)",
             });
             let auth = if gh.status == Status::Pass {
                 probe_gh_auth()
@@ -142,14 +141,14 @@ fn collect_with(
             probe_binary(BinaryProbe {
                 program: "zoxide",
                 requirement: Requirement::Optional,
-                missing_detail: "not found in PATH (optional; needed for directory discovery)",
+                missing_detail: "not found in PATH (optional; needed for directory discovery; install `zoxide` and add it to PATH)",
             })
         });
         let eza = scope.spawn(|| {
             probe_binary(BinaryProbe {
                 program: "eza",
                 requirement: Requirement::Optional,
-                missing_detail: "not found in PATH (optional; needed for directory listing)",
+                missing_detail: "not found in PATH (optional; needed for directory listing; install `eza` and add it to PATH)",
             })
         });
         let harnesses = Harness::ALL.map(|harness| {
@@ -157,7 +156,8 @@ fn collect_with(
                 probe_binary(BinaryProbe {
                     program: agents::name(harness),
                     requirement: Requirement::Optional,
-                    missing_detail: "not found in PATH (optional agent harness)",
+                    missing_detail:
+                        "not found in PATH (optional agent harness; install it and add it to PATH)",
                 })
             })
         });
@@ -246,14 +246,17 @@ fn probe_gh_auth(timeout: Duration) -> Check {
         Ok(Ran::Ended { status, .. }) if status.success() => {
             Check::new("gh auth", Status::Pass, "logged in")
         }
-        Ok(Ran::Ended { stdout, stderr, .. }) => {
-            let detail = gh_auth_failure(&stderr)
-                .or_else(|| gh_auth_failure(&stdout))
-                .unwrap_or_else(|| "not logged in (run `gh auth login`)".to_owned());
-            Check::new("gh auth", Status::Warn, detail)
-        }
-        Ok(Ran::Stuck) => Check::new("gh auth", Status::Warn, "timed out"),
-        Err(error) => Check::new("gh auth", Status::Warn, error.to_string()),
+        Ok(Ran::Ended { stdout, stderr, .. }) => Check::new(
+            "gh auth",
+            Status::Warn,
+            format_gh_auth_failure(&stdout, &stderr),
+        ),
+        Ok(Ran::Stuck) => Check::new("gh auth", Status::Warn, "timed out (run `gh auth status`)"),
+        Err(error) => Check::new(
+            "gh auth",
+            Status::Warn,
+            format!("{error} (run `gh auth status`)"),
+        ),
     }
 }
 
@@ -273,8 +276,10 @@ fn check_luned(folder: &Path) -> (Check, Option<PeerPid>) {
                         )
                     }
                     release::Of::Incompatible(build) => {
-                        let status = incompatible(build.side());
-                        Check::new("luned", status, Incompatible::of(build, pid).to_string())
+                        let side = build.side();
+                        let status = incompatible(side);
+                        let detail = format_luned_incompatible(side, Incompatible::of(build, pid));
+                        Check::new("luned", status, detail)
                     }
                 };
             (check, pid)
@@ -290,7 +295,10 @@ fn check_luned(folder: &Path) -> (Check, Option<PeerPid>) {
             ),
             None,
         ),
-        Err(Unreached::Failed(why)) => (Check::new("luned", Status::Fail, why), None),
+        Err(Unreached::Failed(why)) => (
+            Check::new("luned", Status::Fail, format_luned_failure(&why)),
+            None,
+        ),
     }
 }
 
@@ -373,11 +381,7 @@ fn check_mux(folder: &Path) -> Check {
     let socket = folder.join(server::SOCKET);
     match fs::symlink_metadata(&socket) {
         Ok(meta) if !meta.file_type().is_socket() => {
-            return Check::new(
-                "lune-mux",
-                Status::Fail,
-                format!("{} exists and is not a socket", socket.display()),
-            );
+            return Check::new("lune-mux", Status::Fail, format_mux_not_socket(&socket));
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -391,7 +395,7 @@ fn check_mux(folder: &Path) -> Check {
             return Check::new(
                 "lune-mux",
                 Status::Fail,
-                format!("{}: {error}", socket.display()),
+                format_mux_metadata_error(&socket, &error),
             );
         }
     }
@@ -405,7 +409,11 @@ fn check_mux(folder: &Path) -> Check {
                 format!("running ({build}{pid}at {})", socket.display()),
             )
         }
-        Ok(Probed::Incompatible { said, side }) => Check::new("lune-mux", incompatible(side), said),
+        Ok(Probed::Incompatible { said, side }) => Check::new(
+            "lune-mux",
+            incompatible(side),
+            format_mux_incompatible(side, &said),
+        ),
         Ok(Probed::NoneRuns) => Check::new(
             "lune-mux",
             Status::Warn,
@@ -414,9 +422,57 @@ fn check_mux(folder: &Path) -> Check {
         Err(error) => Check::new(
             "lune-mux",
             Status::Fail,
-            format!("{}: {error}", socket.display()),
+            format_mux_probe_error(&socket, &error),
         ),
     }
+}
+
+fn format_gh_auth_failure(stdout: &[u8], stderr: &[u8]) -> String {
+    match gh_auth_failure(stderr).or_else(|| gh_auth_failure(stdout)) {
+        Some(detail) if detail.contains("gh auth login") => detail,
+        Some(detail) => format!("{detail} (run `gh auth login`)"),
+        None => "not logged in (run `gh auth login`)".to_owned(),
+    }
+}
+
+fn format_luned_incompatible(side: Side, detail: impl fmt::Display) -> String {
+    match side {
+        Side::Behind => format!("{detail} (run `lune update`)"),
+        Side::Ahead => format!("{detail} (upgrade `lune` on PATH)"),
+    }
+}
+
+fn format_luned_failure(why: &str) -> String {
+    if why.contains("lune update") {
+        why.to_owned()
+    } else {
+        format!("{why} (run `lune update`)")
+    }
+}
+
+fn format_mux_incompatible(side: Side, said: &str) -> String {
+    match side {
+        Side::Behind => format!("{said} (run `lune update --mux`)"),
+        Side::Ahead => format!("{said} (upgrade `lune` on PATH)"),
+    }
+}
+
+fn format_mux_not_socket(socket: &Path) -> String {
+    format!(
+        "{} exists and is not a socket (remove it, then run `lune update --mux`)",
+        socket.display()
+    )
+}
+
+fn format_mux_metadata_error(socket: &Path, error: &io::Error) -> String {
+    format!(
+        "{}: {error} (check permissions, then run `lune update --mux`)",
+        socket.display()
+    )
+}
+
+fn format_mux_probe_error(socket: &Path, error: &io::Error) -> String {
+    format!("{}: {error} (run `lune update --mux`)", socket.display())
 }
 
 const fn incompatible(side: Side) -> Status {
@@ -779,5 +835,146 @@ mod tests {
         assert_eq!(tail[1].name, "lune-mux");
         assert_eq!(tail[2].name, "mcp");
         assert_eq!(*mcp_pid.lock().expect("lock mcp_pid"), None);
+    }
+
+    #[test]
+    fn gh_auth_failure_detail_appends_login_hint_without_duplicating_it() {
+        let token_failed =
+            b"github.com\n  X Failed to log in to github.com using token (GH_TOKEN)\n";
+        assert_eq!(
+            format_gh_auth_failure(b"", token_failed),
+            "Failed to log in to github.com using token (GH_TOKEN) (run `gh auth login`)"
+        );
+
+        let already_hints =
+            b"You are not logged into any GitHub hosts. To log in, run: gh auth login\n";
+        assert_eq!(
+            format_gh_auth_failure(already_hints, b""),
+            "You are not logged into any GitHub hosts. To log in, run: gh auth login"
+        );
+
+        assert_eq!(
+            format_gh_auth_failure(b"", b""),
+            "not logged in (run `gh auth login`)"
+        );
+    }
+
+    #[test]
+    fn luned_remediation_hints_match_failure_and_incompatible_side() {
+        let behind = format_luned_incompatible(
+            Side::Behind,
+            "luned 0.1.0 can't talk with this lune 0.2.0: update luned",
+        );
+        assert!(behind.contains("run `lune update`"), "{behind}");
+
+        let ahead = format_luned_incompatible(
+            Side::Ahead,
+            "luned 0.3.0 can't talk with this lune 0.2.0: update this lune",
+        );
+        assert!(ahead.contains("upgrade `lune` on PATH"), "{ahead}");
+        assert!(!ahead.contains("lune update"), "{ahead}");
+
+        assert_eq!(
+            format_luned_failure("luned is unreachable"),
+            "luned is unreachable (run `lune update`)"
+        );
+        assert_eq!(
+            format_luned_failure("luned is unreachable (run `lune update`)"),
+            "luned is unreachable (run `lune update`)"
+        );
+    }
+
+    #[test]
+    fn mux_remediation_hints_cover_incompatible_and_socket_failures() {
+        let behind = format_mux_incompatible(
+            Side::Behind,
+            "lune-mux 0.1.0 can't talk with this luned 0.2.0",
+        );
+        assert!(behind.contains("run `lune update --mux`"), "{behind}");
+
+        let ahead = format_mux_incompatible(
+            Side::Ahead,
+            "lune-mux 0.3.0 can't talk with this luned 0.2.0",
+        );
+        assert!(ahead.contains("upgrade `lune` on PATH"), "{ahead}");
+        assert!(!ahead.contains("lune update --mux"), "{ahead}");
+
+        let socket = Path::new("/tmp/lune/mux.sock");
+        let not_socket = format_mux_not_socket(socket);
+        assert!(not_socket.contains("not a socket"), "{not_socket}");
+        assert!(not_socket.contains("remove it"), "{not_socket}");
+        assert!(
+            not_socket.contains("run `lune update --mux`"),
+            "{not_socket}"
+        );
+
+        let perm_error = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");
+        let meta_detail = format_mux_metadata_error(socket, &perm_error);
+        assert!(meta_detail.contains("permission denied"), "{meta_detail}");
+        assert!(meta_detail.contains("check permissions"), "{meta_detail}");
+        assert!(
+            meta_detail.contains("run `lune update --mux`"),
+            "{meta_detail}"
+        );
+
+        let probe_error = io::Error::other("did not say its build");
+        let probe_detail = format_mux_probe_error(socket, &probe_error);
+        assert!(
+            probe_detail.contains("did not say its build"),
+            "{probe_detail}"
+        );
+        assert!(
+            probe_detail.contains("run `lune update --mux`"),
+            "{probe_detail}"
+        );
+    }
+
+    #[test]
+    fn missing_tool_details_include_install_and_path_hints() {
+        let checks = collect_with(
+            &|probe| {
+                Check::new(
+                    probe.program,
+                    probe.requirement.failure_status(),
+                    probe.missing_detail,
+                )
+            },
+            &|| Check::new("gh auth", Status::Pass, "logged in"),
+            &|| (Check::new("luned", Status::Pass, "running"), None),
+            &|| Check::new("lune-mux", Status::Pass, "running"),
+            &|_| Check::new("mcp", Status::Pass, "ready"),
+        );
+
+        let git = checks
+            .iter()
+            .find(|check| check.name == "git")
+            .expect("git");
+        assert_eq!(git.status, Status::Fail);
+        assert!(git.detail.contains("required"), "{git:?}");
+        assert!(git.detail.contains("install `git`"), "{git:?}");
+        assert!(git.detail.contains("PATH"), "{git:?}");
+
+        for optional in ["gh", "zoxide", "eza"] {
+            let check = checks
+                .iter()
+                .find(|check| check.name == optional)
+                .expect(optional);
+            assert_eq!(check.status, Status::Warn);
+            assert!(check.detail.contains("optional"), "{check:?}");
+            assert!(
+                check.detail.contains(&format!("install `{optional}`")),
+                "{check:?}"
+            );
+            assert!(check.detail.contains("PATH"), "{check:?}");
+        }
+
+        for harness in Harness::ALL {
+            let name = agents::name(harness);
+            let check = checks.iter().find(|check| check.name == name).expect(name);
+            assert_eq!(check.status, Status::Warn);
+            assert!(check.detail.contains("optional agent harness"), "{check:?}");
+            assert!(check.detail.contains("install it"), "{check:?}");
+            assert!(check.detail.contains("PATH"), "{check:?}");
+        }
     }
 }
