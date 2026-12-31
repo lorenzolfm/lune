@@ -1271,6 +1271,7 @@ struct ClosedTerminal {
 
 #[derive(Clone, Copy, Debug)]
 enum TabView {
+    Findings,
     Dashboard,
     Board,
 }
@@ -1278,6 +1279,7 @@ enum TabView {
 impl TabView {
     fn is(self, view: &View) -> bool {
         match self {
+            TabView::Findings => matches!(view, View::Findings(_)),
             TabView::Dashboard => matches!(view, View::Dashboard(_)),
             TabView::Board => matches!(view, View::Board(_)),
         }
@@ -1285,8 +1287,17 @@ impl TabView {
 
     fn view(self, id: ViewId) -> View {
         match self {
+            TabView::Findings => View::Findings(id),
             TabView::Dashboard => View::Dashboard(id),
             TabView::Board => View::Board(id),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TabView::Findings => "findings",
+            TabView::Dashboard => "dashboard",
+            TabView::Board => "board",
         }
     }
 }
@@ -5580,7 +5591,7 @@ impl Layouts {
             }
             Asked::Welcome => self.welcome(client)?,
             Asked::Review => self.review(client)?,
-            Asked::Findings => self.findings(client)?,
+            Asked::Findings => self.open_in_a_tab(client, TabView::Findings)?,
             Asked::Dashboard => self.open_in_a_tab(client, TabView::Dashboard)?,
             Asked::Board => self.open_in_a_tab(client, TabView::Board)?,
             Asked::File(path) => self.file(client, path)?,
@@ -5809,6 +5820,41 @@ impl Layouts {
         Ok(())
     }
 
+    fn open_non_terminal(
+        &mut self,
+        client: ClientId,
+        worktree: WorktreeId,
+        view: View,
+        placed: Placed,
+        size: Size,
+        label: &str,
+    ) -> Result<(), String> {
+        let id = layout::Leaf::id(&view);
+        self.changed(Change::Open {
+            worktree,
+            view,
+            placed,
+            size,
+        })?;
+        let projects = self.kept()?;
+        let held_in = projects.holding_view(id).map(|(it, _)| it.id());
+        assert_eq!(
+            held_in,
+            Some(worktree),
+            "{label} view {id} opened in its worktree"
+        );
+        assert!(
+            projects.holding_terminal(id).is_none(),
+            "{label} view {id} runs no terminal"
+        );
+        if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
+            *focus = Some(id);
+        }
+        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
+        assert_eq!(last_focus, Ok(Some(id)), "{label} view {id} opens focused");
+        Ok(())
+    }
+
     fn welcome(&mut self, client: ClientId) -> Result<(), String> {
         let (worktree, focus) = self.clients[&client]
             .showing()
@@ -5823,33 +5869,14 @@ impl Layouts {
             BesideLaid::Largest
         };
         let (placed, _) = placement(shown.layout(), focus, beside, view, size)?;
-        self.changed(Change::Open {
+        self.open_non_terminal(
+            client,
             worktree,
-            view: View::Welcome(view),
+            View::Welcome(view),
             placed,
             size,
-        })?;
-        let projects = self.kept()?;
-        let held_in = projects.holding_view(view).map(|(it, _)| it.id());
-        assert_eq!(
-            held_in,
-            Some(worktree),
-            "welcome view {view} opened in its worktree"
-        );
-        assert!(
-            projects.holding_terminal(view).is_none(),
-            "welcome view {view} runs no terminal"
-        );
-        if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
-            *focus = Some(view);
-        }
-        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
-        assert_eq!(
-            last_focus,
-            Ok(Some(view)),
-            "welcome view {view} opens focused"
-        );
-        Ok(())
+            "welcome",
+        )
     }
 
     fn review(&mut self, client: ClientId) -> Result<(), String> {
@@ -5861,93 +5888,7 @@ impl Layouts {
         let projects = self.kept()?;
         let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
         let (placed, _) = placement(shown.layout(), None, BesideLaid::Tab, view, size)?;
-        self.changed(Change::Open {
-            worktree,
-            view: View::Review(view),
-            placed,
-            size,
-        })?;
-        let projects = self.kept()?;
-        let held_in = projects.holding_view(view).map(|(it, _)| it.id());
-        assert_eq!(
-            held_in,
-            Some(worktree),
-            "review view {view} opened in its worktree"
-        );
-        assert!(
-            projects.holding_terminal(view).is_none(),
-            "review view {view} runs no terminal"
-        );
-        if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
-            *focus = Some(view);
-        }
-        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
-        assert_eq!(
-            last_focus,
-            Ok(Some(view)),
-            "review view {view} opens focused"
-        );
-        Ok(())
-    }
-
-    fn findings(&mut self, client: ClientId) -> Result<(), String> {
-        let (worktree, _) = self.clients[&client]
-            .showing()
-            .expect("a showing client opens findings");
-        let existing = {
-            let projects = self.kept()?;
-            let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
-            shown.layout().views().find_map(|view| match view {
-                View::Findings(id) => Some(*id),
-                View::Terminal(_)
-                | View::Welcome(_)
-                | View::Review(_)
-                | View::Dashboard(_)
-                | View::File { .. }
-                | View::Board(_) => None,
-            })
-        };
-        if let Some(view) = existing {
-            return self.focus(client, view);
-        }
-        let size = self.size_of(client);
-        let view = self.store.fresh().map_err(Failed::said)?;
-        let placed = {
-            let projects = self.kept()?;
-            let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
-            if shown.layout().laid().is_some() {
-                Placed::Tab
-            } else {
-                Placed::Alone
-            }
-        };
-        self.changed(Change::Open {
-            worktree,
-            view: View::Findings(view),
-            placed,
-            size,
-        })?;
-        let projects = self.kept()?;
-        let held_in = projects.holding_view(view).map(|(it, _)| it.id());
-        assert_eq!(
-            held_in,
-            Some(worktree),
-            "findings view {view} opened in its worktree"
-        );
-        assert!(
-            projects.holding_terminal(view).is_none(),
-            "findings view {view} runs no terminal"
-        );
-        if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
-            *focus = Some(view);
-        }
-        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
-        assert_eq!(
-            last_focus,
-            Ok(Some(view)),
-            "findings view {view} opens focused"
-        );
-        Ok(())
+        self.open_non_terminal(client, worktree, View::Review(view), placed, size, "review")
     }
 
     fn open_in_a_tab(&mut self, client: ClientId, asked: TabView) -> Result<(), String> {
@@ -5971,33 +5912,14 @@ impl Layouts {
         }
         let size = self.size_of(client);
         let view = self.store.fresh().map_err(Failed::said)?;
-        self.changed(Change::Open {
+        self.open_non_terminal(
+            client,
             worktree,
-            view: asked.view(view),
+            asked.view(view),
             placed,
             size,
-        })?;
-        let projects = self.kept()?;
-        let held_in = projects.holding_view(view).map(|(it, _)| it.id());
-        assert_eq!(
-            held_in,
-            Some(worktree),
-            "{asked:?} view {view} opened in its worktree"
-        );
-        assert!(
-            projects.holding_terminal(view).is_none(),
-            "{asked:?} view {view} runs no terminal"
-        );
-        if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
-            *focus = Some(view);
-        }
-        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
-        assert_eq!(
-            last_focus,
-            Ok(Some(view)),
-            "{asked:?} view {view} opens focused"
-        );
-        Ok(())
+            asked.label(),
+        )
     }
 
     fn file(&mut self, client: ClientId, path: RelativePath) -> Result<(), String> {
@@ -6020,29 +5942,14 @@ impl Layouts {
         let projects = self.kept()?;
         let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
         let (placed, _) = placement(shown.layout(), None, BesideLaid::Tab, view, size)?;
-        self.changed(Change::Open {
+        self.open_non_terminal(
+            client,
             worktree,
-            view: View::File { id: view, path },
+            View::File { id: view, path },
             placed,
             size,
-        })?;
-        let projects = self.kept()?;
-        let held_in = projects.holding_view(view).map(|(it, _)| it.id());
-        assert_eq!(
-            held_in,
-            Some(worktree),
-            "file view {view} opened in its worktree"
-        );
-        assert!(
-            projects.holding_terminal(view).is_none(),
-            "file view {view} runs no terminal"
-        );
-        if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
-            *focus = Some(view);
-        }
-        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
-        assert_eq!(last_focus, Ok(Some(view)), "file view {view} opens focused");
-        Ok(())
+            "file",
+        )
     }
 
     fn open_findings_background(&mut self, worktree: WorktreeId) -> Result<ViewId, String> {
@@ -17761,5 +17668,201 @@ mod tests {
 
         assert!(layouts.resume_store.get(t1.view()).is_some());
         assert!(layouts.resume_store.get(t2.view()).is_none());
+    }
+
+    fn showing_client(
+        layouts: &mut Layouts,
+        worktree: WorktreeId,
+    ) -> (
+        ClientId,
+        answers::Receiver<Result<api::ShowResponse, ShowEnded>>,
+    ) {
+        let (out, rx) = answers::channel(64);
+        let client = layouts
+            .came(Arrival {
+                worktree,
+                size: UNSHOWN_SIZE,
+                runs_in: None,
+                machine: None,
+                again: false,
+                asked_number: None,
+                out,
+            })
+            .unwrap();
+        (client, rx)
+    }
+
+    #[test]
+    fn non_terminal_view_openers_open_focus_and_refocus_singletons() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work_dir = scratch.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (mut layouts, _terminals, _told) =
+            kept_layouts_with_terminals(scratch.path(), 0, &home);
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_at(&home)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let (client, _rx) = showing_client(&mut layouts, worktree);
+
+        layouts.asked(client, Asked::Findings).unwrap();
+        let findings_id = layouts.layout(worktree).unwrap().last_focus().unwrap();
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(findings_id)))
+        );
+        assert!(matches!(
+            layouts
+                .layout(worktree)
+                .unwrap()
+                .views()
+                .find(|view| layout::Leaf::id(*view) == findings_id),
+            Some(View::Findings(_))
+        ));
+
+        layouts.asked(client, Asked::Welcome).unwrap();
+        let welcome_id = layouts.layout(worktree).unwrap().last_focus().unwrap();
+        assert_ne!(welcome_id, findings_id);
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(welcome_id)))
+        );
+
+        layouts.asked(client, Asked::Review).unwrap();
+        let review_id = layouts.layout(worktree).unwrap().last_focus().unwrap();
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(review_id)))
+        );
+
+        layouts.asked(client, Asked::Dashboard).unwrap();
+        let dashboard_id = layouts.layout(worktree).unwrap().last_focus().unwrap();
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(dashboard_id)))
+        );
+
+        layouts.asked(client, Asked::Board).unwrap();
+        let board_id = layouts.layout(worktree).unwrap().last_focus().unwrap();
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(board_id)))
+        );
+
+        let path = RelativePath::parse("src/lib.rs".to_owned()).unwrap();
+        layouts.asked(client, Asked::File(path.clone())).unwrap();
+        let file_id = layouts.layout(worktree).unwrap().last_focus().unwrap();
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(file_id)))
+        );
+
+        let count_before_refocus = layouts.layout(worktree).unwrap().views().count();
+        assert_eq!(count_before_refocus, 6);
+
+        layouts.asked(client, Asked::Findings).unwrap();
+        assert_eq!(
+            layouts.layout(worktree).unwrap().last_focus(),
+            Some(findings_id)
+        );
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(findings_id)))
+        );
+
+        layouts.asked(client, Asked::Dashboard).unwrap();
+        assert_eq!(
+            layouts.layout(worktree).unwrap().last_focus(),
+            Some(dashboard_id)
+        );
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(dashboard_id)))
+        );
+
+        layouts.asked(client, Asked::Board).unwrap();
+        assert_eq!(
+            layouts.layout(worktree).unwrap().last_focus(),
+            Some(board_id)
+        );
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(board_id)))
+        );
+
+        layouts.asked(client, Asked::File(path)).unwrap();
+        assert_eq!(
+            layouts.layout(worktree).unwrap().last_focus(),
+            Some(file_id)
+        );
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(file_id)))
+        );
+
+        assert_eq!(
+            layouts.layout(worktree).unwrap().views().count(),
+            count_before_refocus
+        );
+
+        layouts.asked(client, Asked::Review).unwrap();
+        let second_review_id = layouts.layout(worktree).unwrap().last_focus().unwrap();
+        assert_ne!(second_review_id, review_id);
+        assert_eq!(
+            layouts.layout(worktree).unwrap().views().count(),
+            count_before_refocus + 1
+        );
+    }
+
+    #[test]
+    fn welcome_without_focus_and_findings_background_preserve_behavior() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work_dir = scratch.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (mut layouts, _terminals, _told) =
+            kept_layouts_with_terminals(scratch.path(), 0, &home);
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_at(&home)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let (client, _rx) = showing_client(&mut layouts, worktree);
+        assert_eq!(layouts.clients[&client].showing(), Some((worktree, None)));
+
+        layouts.asked(client, Asked::Welcome).unwrap();
+        let welcome_id = layouts.layout(worktree).unwrap().last_focus().unwrap();
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(welcome_id)))
+        );
+
+        let bg_findings_id = layouts.open_findings_background(worktree).unwrap();
+        assert_ne!(bg_findings_id, welcome_id);
+        assert_eq!(
+            layouts.layout(worktree).unwrap().last_focus(),
+            Some(welcome_id)
+        );
+
+        layouts.asked(client, Asked::Findings).unwrap();
+        assert_eq!(
+            layouts.layout(worktree).unwrap().last_focus(),
+            Some(bg_findings_id)
+        );
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(bg_findings_id)))
+        );
+        assert_eq!(layouts.layout(worktree).unwrap().views().count(), 2);
     }
 }
