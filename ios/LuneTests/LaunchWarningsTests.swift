@@ -31,6 +31,15 @@ struct LaunchWarningsTests {
             ])
     }
 
+    @Test func dismissReturnsTrueOnceAndFalseForDuplicateID() {
+        let warning = LaunchWarning(
+            machine: "mac", pid: 20, number: 1, text: "mcp skipped")
+        var dismissals = LaunchWarningDismissals()
+
+        #expect(dismissals.dismiss(warning.identity))
+        #expect(!dismissals.dismiss(warning.identity))
+    }
+
     @Test func reconcilePrunesExpiredWarningsOnlyWhenMachineIsReached() {
         let nixosWarning = LaunchWarning(
             machine: "nixos", pid: 10, number: 1, text: "local mcp failed")

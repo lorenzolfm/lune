@@ -79,7 +79,7 @@ struct InboxView: View {
             only: machineFilter.shown(in: names),
             warningDismissals: warningDismissals,
             clearFilter: { updateFilter(nil) },
-            onDismissWarning: { warningDismissals.dismiss($0) },
+            onDismissWarning: dismissWarning,
             failed: $failed,
             onOpenTerminal: openTerminal,
             onAsk: openAsk
@@ -162,6 +162,12 @@ struct InboxView: View {
         sensory.fire(.impact(weight: .light))
         asking = place
     }
+
+    private func dismissWarning(_ id: LaunchWarningID) {
+        if warningDismissals.dismiss(id) {
+            sensory.fire(.impact(weight: .light))
+        }
+    }
 }
 
 struct LaunchWarningID: Hashable {
@@ -179,8 +185,9 @@ extension LaunchWarning {
 struct LaunchWarningDismissals: Equatable {
     private(set) var dismissed: Set<LaunchWarningID> = []
 
-    mutating func dismiss(_ id: LaunchWarningID) {
-        dismissed.insert(id)
+    @discardableResult
+    mutating func dismiss(_ id: LaunchWarningID) -> Bool {
+        dismissed.insert(id).inserted
     }
 
     func visible(in warnings: [LaunchWarning], machineFilter: String?) -> [LaunchWarning] {
@@ -353,12 +360,12 @@ private struct LaunchWarningsSection: View {
     }
 }
 
-private struct LaunchWarningRow: View {
+struct LaunchWarningRow: View {
     let warning: LaunchWarning
     let onDismiss: () -> Void
 
     var body: some View {
-        AdaptiveRowHeader(alignment: .top) {
+        HStack(alignment: .top, spacing: Palette.Spacing.inline) {
             VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
                 MachineChip(name: warning.machine)
                     .font(Palette.Typography.metadata)
@@ -368,7 +375,7 @@ private struct LaunchWarningRow: View {
                     .foregroundStyle(Palette.yellow)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        } trailing: {
+            .frame(maxWidth: .infinity, alignment: .leading)
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
