@@ -419,12 +419,6 @@ struct ObservedClaim {
     holder: Option<TurnHolder>,
 }
 
-impl ObservedClaim {
-    fn displayed_holder(&self) -> TurnHolder {
-        self.holder.clone().unwrap_or_else(unknown_holder)
-    }
-}
-
 enum TurnEntryState {
     Idle,
     Held {
@@ -573,12 +567,6 @@ pub enum TurnResult {
         observed: Option<(GitOid, Option<TurnHolder>)>,
     },
     Occupied {
-        key: TurnKey,
-        ask: SharedAsk,
-        oid: GitOid,
-        holder: Option<TurnHolder>,
-    },
-    StillOccupied {
         key: TurnKey,
         ask: SharedAsk,
         oid: GitOid,
@@ -984,13 +972,34 @@ impl SharedTurns {
                 ask,
                 oid,
                 holder,
-            } => self.apply_occupied(&key, ask, oid, holder, false, now, jitter),
-            TurnResult::StillOccupied {
-                key,
-                ask,
-                oid,
-                holder,
-            } => self.apply_occupied(&key, ask, oid, holder, true, now, jitter),
+            } => {
+                let displayed = holder.clone().unwrap_or_else(unknown_holder);
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.in_flight = false;
+                    entry.deferred_until = None;
+                    let first_seen = entry
+                        .observed()
+                        .filter(|existing| existing.oid == oid)
+                        .map_or(now, |existing| existing.first_seen);
+                    entry.state = TurnEntryState::Waiting {
+                        observed: Some(ObservedClaim {
+                            oid,
+                            first_seen,
+                            holder,
+                        }),
+                        wait: TurnWait::TakenBy(displayed.clone()),
+                    };
+                    entry.next_at = now + jitter;
+                }
+                TurnApplied {
+                    update: Some(TurnUpdate {
+                        ask,
+                        standing: TurnStanding::Waits(TurnWait::TakenBy(displayed)),
+                    }),
+                    acquired: false,
+                    note: None,
+                }
+            }
             TurnResult::FreeAgain { key, ask } => {
                 if let Some(entry) = self.entries.get_mut(&key) {
                     entry.in_flight = false;
@@ -1092,55 +1101,6 @@ impl SharedTurns {
         }
     }
 
-    fn apply_occupied(
-        &mut self,
-        key: &TurnKey,
-        ask: SharedAsk,
-        oid: GitOid,
-        holder: Option<TurnHolder>,
-        retain_holder: bool,
-        now: Instant,
-        jitter: Duration,
-    ) -> TurnApplied {
-        let displayed = if let Some(entry) = self.entries.get_mut(key) {
-            entry.in_flight = false;
-            entry.deferred_until = None;
-            let observed = match entry.observed() {
-                Some(existing) if existing.oid == oid => ObservedClaim {
-                    oid,
-                    first_seen: existing.first_seen,
-                    holder: if retain_holder {
-                        holder.or_else(|| existing.holder.clone())
-                    } else {
-                        holder
-                    },
-                },
-                _ => ObservedClaim {
-                    oid,
-                    first_seen: now,
-                    holder,
-                },
-            };
-            let displayed = observed.displayed_holder();
-            entry.state = TurnEntryState::Waiting {
-                observed: Some(observed),
-                wait: TurnWait::TakenBy(displayed.clone()),
-            };
-            entry.next_at = now + jitter;
-            displayed
-        } else {
-            holder.unwrap_or_else(unknown_holder)
-        };
-        TurnApplied {
-            update: Some(TurnUpdate {
-                ask,
-                standing: TurnStanding::Waits(TurnWait::TakenBy(displayed)),
-            }),
-            acquired: false,
-            note: None,
-        }
-    }
-
     fn jitter(&mut self) -> Duration {
         let min_ms = u64::try_from(self.timing.poll_min.as_millis()).unwrap_or(u64::MAX);
         let max_ms = u64::try_from(self.timing.poll_max.as_millis()).unwrap_or(u64::MAX);
@@ -1181,35 +1141,15 @@ impl AskJob {
             if now.saturating_duration_since(obs.first_seen) >= self.lease {
                 return self.try_take_or_probe(location, Lease::At(&remote_oid), now_secs, 0);
             }
-            if let Some(holder) = obs.holder.as_ref() {
-                return TurnResult::StillOccupied {
+            if let Some(holder) = obs.holder.clone() {
+                return TurnResult::Occupied {
                     key: self.key,
                     ask: self.ask,
                     oid: remote_oid,
-                    holder: Some(holder.clone()),
+                    holder: Some(holder),
                 };
             }
-            return self.inspect_or_reclaim(location, remote_oid, now_secs, true);
         }
-        self.inspect_or_reclaim(location, remote_oid, now_secs, false)
-    }
-
-    fn unreached(self, why: String) -> TurnResult {
-        TurnResult::Unreached {
-            key: self.key,
-            ask: self.ask,
-            why,
-            kept_hold: false,
-        }
-    }
-
-    fn inspect_or_reclaim(
-        self,
-        location: TurnLocation,
-        remote_oid: GitOid,
-        now_secs: u64,
-        still_occupied: bool,
-    ) -> TurnResult {
         let note = git::read_claim(
             &location.common,
             &location.remote,
@@ -1229,21 +1169,20 @@ impl AskJob {
                 next_renewal,
             );
         }
-        let holder = note.map(ClaimNote::into_holder);
-        if still_occupied {
-            TurnResult::StillOccupied {
-                key: self.key,
-                ask: self.ask,
-                oid: remote_oid,
-                holder,
-            }
-        } else {
-            TurnResult::Occupied {
-                key: self.key,
-                ask: self.ask,
-                oid: remote_oid,
-                holder,
-            }
+        TurnResult::Occupied {
+            key: self.key,
+            ask: self.ask,
+            oid: remote_oid,
+            holder: note.map(ClaimNote::into_holder),
+        }
+    }
+
+    fn unreached(self, why: String) -> TurnResult {
+        TurnResult::Unreached {
+            key: self.key,
+            ask: self.ask,
+            why,
+            kept_hold: false,
         }
     }
 
@@ -2008,6 +1947,11 @@ mod tests {
         assert!(
             beta.guard("main").is_none(),
             "must not take over before seeing the renewed oid unchanged for the full 60s lease"
+        );
+        assert_eq!(
+            beta.detail().as_deref(),
+            Some("waiting its turn to land: !1 on alpha lands first"),
+            "seeing the same claim again keeps naming its holder"
         );
         assert_eq!(rig.claim_oid("main"), Some(renewed_oid.clone()));
 
