@@ -146,6 +146,7 @@ struct LandHoldSheetAccessibilityTests {
                     onCancel: {}
                 )
                 .environment(luned)
+                .environment(SensoryBus())
             )
             window.isHidden = false
             defer {
@@ -154,6 +155,7 @@ struct LandHoldSheetAccessibilityTests {
             }
             try await until {
                 fieldNode(labeled: expectedFieldLabel, in: window) != nil
+                    && buttonNode(labeled: "Save hold", in: window) != nil
             }
             try await body(window)
         }
@@ -207,6 +209,21 @@ struct LandHoldSheetAccessibilityTests {
             let submit = try #require(buttonNode(labeled: "Save hold", in: window))
             #expect(submit.accessibilityTraits.contains(.notEnabled))
             #expect(textNode(containing: "mac", in: window) != nil)
+            #expect(textNode(containing: "lost", in: window) != nil)
+        }
+    }
+
+    @Test func reachingMachineDisablesSubmitAndShowsReachingNotice() async throws {
+        let reaching = emptyMachine("mac", reached: .reaching)
+        try await withSheet(
+            initialKind: .manual,
+            machines: [reaching],
+            expectedFieldLabel: "Hold reason"
+        ) { window in
+            let submit = try #require(buttonNode(labeled: "Save hold", in: window))
+            #expect(submit.accessibilityTraits.contains(.notEnabled))
+            #expect(textNode(containing: "mac", in: window) != nil)
+            #expect(textNode(containing: "Reaching…", in: window) != nil)
         }
     }
 
