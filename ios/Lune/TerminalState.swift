@@ -37,6 +37,7 @@ struct TerminalAutoRetry: Equatable {
 
     init(delays: [Duration] = TerminalAutoRetry.defaultDelays) {
         precondition(!delays.isEmpty, "auto-retry delays must not be empty")
+        precondition(delays.allSatisfy { $0 > .zero }, "auto-retry delays must be positive")
         self.delays = delays
     }
 
@@ -45,21 +46,30 @@ struct TerminalAutoRetry: Equatable {
     var canRetry: Bool { attempts < delays.count }
 
     func run(
+        viewing: TerminalRun,
         seeing: Seeing,
-        isActive: Bool,
-        isSceneActive: Bool,
-        hasRoute: Bool,
-        opens: UInt64
+        isShowing: Bool,
+        hasRoute: Bool
     ) -> TerminalRetryRun {
-        guard isActive, isSceneActive, hasRoute, seeing.isEnded, attempts < delays.count else {
+        assert(attempts >= 0)
+        assert(attempts <= delays.count)
+        guard case .running(let opens) = viewing else { return .idle }
+        guard !isShowing, hasRoute, seeing.isEnded, attempts < delays.count else {
             return .idle
         }
-        return .scheduled(attempt: attempts, opens: opens, delay: delays[attempts])
+        let delay = delays[attempts]
+        assert(delay > .zero)
+        return .scheduled(attempt: attempts, opens: opens, delay: delay)
     }
 
     mutating func recordAttempt() -> Bool {
+        assert(attempts >= 0)
+        assert(attempts <= delays.count)
         guard attempts < delays.count else { return false }
+        let before = attempts
         attempts += 1
+        assert(attempts == before + 1)
+        assert(attempts <= delays.count)
         return true
     }
 

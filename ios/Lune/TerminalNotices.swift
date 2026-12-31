@@ -114,3 +114,14 @@ struct ReconnectNotice: View {
         .background(Palette.surface)
     }
 }
+
+struct TerminalRetryButton: View {
+    let retry: () -> Void
+
+    var body: some View {
+        Button(action: retry) {
+            Text("Retry")
+                .touchTarget()
+        }
+    }
+}

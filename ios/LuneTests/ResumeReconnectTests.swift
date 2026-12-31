@@ -26,31 +26,34 @@ nonisolated private final class ResumeFakeTelling: Telling, @unchecked Sendable 
 
 @MainActor
 struct ResumeReconnectTests {
-    @Test func staleWireMapsToReachingWhilePreservingTelling() throws {
+    @Test func unwatchedToldWireMapsToReachingWhilePreservingTelling() throws {
         let core = try Core(host: "mac")
         let telling = ResumeFakeTelling(id: 1)
-        let stale = Reach(id: 1, host: "mac", wire: .watching(core: core, heard: .stale(telling)))
+        let unwatched = Reach(
+            id: 1, host: "mac",
+            wire: .watching(core: core, heard: Heard.told(telling).unwatched))
 
-        #expect(stale.reached == .reaching)
-        #expect(stale.telling === telling)
-        let watched = stale.watched(known: 1)
+        #expect(unwatched.reached == .reaching)
+        #expect(unwatched.telling === telling)
+        let watched = unwatched.watched(known: 1)
         #expect(watched.reached == .reaching)
         #expect(watched.telling === telling)
 
-        let unwatched = Reach(
+        let idempotent = Reach(
             id: 2, host: "mac",
-            wire: .watching(core: core, heard: Heard.told(telling).unwatched))
-        #expect(unwatched.reached == .reaching)
-        #expect(unwatched.telling === telling)
+            wire: .watching(core: core, heard: Heard.told(telling).unwatched.unwatched))
+        #expect(idempotent.reached == .reaching)
+        #expect(idempotent.telling === telling)
     }
 
-    @Test func coldStartWatchReusesInitialCoreBeforeFirstUnwatch() async throws {
+    @Test func coldStartWatchReusesInitialCoreEvenAfterUnwatchBeforeFirstWatch() async throws {
         try await withObservedLuned(host: "mac", startWatching: false) { luned, starts in
             guard case .watching(let initialCore, _)? = luned.wires.first?.wire else {
                 Issue.record("expected initial wire to hold a watching Core")
                 return
             }
 
+            luned.unwatch()
             luned.watch()
             await waitUntil { starts.value.count == 1 }
 
@@ -70,6 +73,7 @@ struct ResumeReconnectTests {
             let beforeCore = starts.value[0].core
             let beforeID = try #require(luned.wires.first?.id)
 
+            luned.unwatch()
             luned.unwatch()
             await luned.waitForGather()
             #expect(luned.reaches.first?.reached == .reaching)
@@ -95,6 +99,14 @@ struct ResumeReconnectTests {
                 return
             }
             #expect(since != nil)
+            #expect(luned.wires.first?.telling === telling)
+
+            let lostCore = starts.value[1].core
+            luned.unwatch()
+            luned.watch()
+            await waitUntil { starts.value.count == 3 }
+            #expect(starts.value[2].core !== lostCore)
+            #expect(luned.reaches.first?.reached == .reaching)
             #expect(luned.wires.first?.telling === telling)
         }
     }

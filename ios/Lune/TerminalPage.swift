@@ -20,17 +20,6 @@ struct TerminalPage: View {
     }
 }
 
-struct TerminalRetryButton: View {
-    let retry: () -> Void
-
-    var body: some View {
-        Button(action: retry) {
-            Text("Retry")
-                .touchTarget()
-        }
-    }
-}
-
 struct TerminalContent: View {
     let terminal: TerminalKey
     let isActive: Bool
@@ -40,6 +29,7 @@ struct TerminalContent: View {
     @State private var seeing = Seeing.opening
     @State private var opens: UInt64 = 0
     @State private var autoRetry = TerminalAutoRetry()
+    @State private var activeShow: UUID?
     @State private var typing = false
     @State private var ctrl = false
     @State private var keystrokes: UInt64 = 0
@@ -63,11 +53,10 @@ struct TerminalContent: View {
 
     private var retryRun: TerminalRetryRun {
         autoRetry.run(
+            viewing: lifecycle.viewing,
             seeing: seeing,
-            isActive: isActive,
-            isSceneActive: phase == .active,
-            hasRoute: luned.reachedRoute(to: terminal) != nil,
-            opens: opens)
+            isShowing: activeShow != nil,
+            hasRoute: luned.reachedRoute(to: terminal) != nil)
     }
 
     private var font: TerminalFont {
@@ -202,6 +191,9 @@ extension TerminalContent {
     }
 
     private func reopen() {
+        if case .closed = seeing {
+            preconditionFailure("cannot reopen a closed terminal")
+        }
         seeing = seeing.store.map(Seeing.reopening) ?? .opening
         sizeMode = sizeMode.retried
         opens += 1
@@ -209,8 +201,15 @@ extension TerminalContent {
 
     private func retryEnded(_ scheduled: TerminalRetryRun) async {
         guard case .scheduled(_, _, let delay) = scheduled else { return }
-        guard (try? await Task.sleep(for: delay)) != nil else { return }
-        guard !Task.isCancelled, retryRun == scheduled, autoRetry.recordAttempt() else { return }
+        do {
+            try await Task.sleep(for: delay)
+        } catch {
+            return
+        }
+        guard !Task.isCancelled, retryRun == scheduled else { return }
+        let recorded = autoRetry.recordAttempt()
+        assert(recorded, "a scheduled retry must have remaining attempts")
+        guard recorded else { return }
         reopen()
     }
 
@@ -287,6 +286,13 @@ extension TerminalContent {
     private func show() async {
         guard case .running = lifecycle.viewing else { return }
         if case .closed = seeing { return }
+        let attempt = UUID()
+        activeShow = attempt
+        defer {
+            if activeShow == attempt {
+                activeShow = nil
+            }
+        }
         let view: TerminalView
         do {
             view = try luned.terminal(terminal)
