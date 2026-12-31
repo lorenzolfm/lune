@@ -44,6 +44,73 @@ pub struct RunOutcome {
     pub session_id: Option<String>,
 }
 
+enum RunEnding {
+    Succeeded {
+        summary: Option<String>,
+        session_id: Option<String>,
+    },
+    Quiet {
+        session_id: Option<String>,
+    },
+    Failed {
+        error: String,
+    },
+    SkippedPrecheck {
+        exit_code: Option<i32>,
+        reason: String,
+    },
+}
+
+struct OutcomeBuilder<'a> {
+    job: &'a StoredJob,
+    trigger: RunTrigger,
+    run_id: String,
+    started_at_millis: u64,
+}
+
+impl OutcomeBuilder<'_> {
+    fn build(self, ending: RunEnding, finished_at: SystemTime) -> RunOutcome {
+        let finished_at_millis = time_to_millis(finished_at).max(self.started_at_millis);
+        let kept_session = self.job.session_id.clone();
+        let (status, summary, error, precheck_exit_code, session_id) = match ending {
+            RunEnding::Succeeded {
+                summary,
+                session_id,
+            } => (RunStatus::Succeeded, summary, None, None, session_id),
+            RunEnding::Quiet { session_id } => (RunStatus::Quiet, None, None, None, session_id),
+            RunEnding::Failed { error } => {
+                (RunStatus::Failed, None, Some(error), None, kept_session)
+            }
+            RunEnding::SkippedPrecheck { exit_code, reason } => (
+                RunStatus::SkippedPrecheck,
+                None,
+                Some(reason),
+                exit_code,
+                kept_session,
+            ),
+        };
+        let outcome = RunOutcome {
+            run: StoredRun {
+                id: self.run_id,
+                job_id: self.job.id.clone(),
+                job_name: self.job.name.clone(),
+                trigger: self.trigger,
+                status,
+                started_at_millis: self.started_at_millis,
+                finished_at_millis: Some(finished_at_millis),
+                summary,
+                error,
+                precheck_exit_code,
+            },
+            harness: self.job.effective_harness(),
+            session_id,
+        };
+        assert_eq!(outcome.run.job_id, self.job.id);
+        assert_eq!(outcome.run.validate_invariants(), Ok(()));
+        outcome
+    }
+}
+
 #[must_use]
 pub fn is_quiet_reply(text: &str) -> bool {
     let trimmed = text.trim();
@@ -101,26 +168,21 @@ pub fn execute_job(
     assert_ne!(run_id.trim(), "");
     let harness = job.effective_harness();
     let started_at_millis = time_to_millis(started_at);
+    let outcome_builder = OutcomeBuilder {
+        job,
+        trigger,
+        run_id,
+        started_at_millis,
+    };
     let cwd = match resolve_cwd(&job.project) {
         Ok(cwd) => cwd,
         Err(reason) => {
-            let finished_at_millis = time_to_millis(SystemTime::now()).max(started_at_millis);
-            return RunOutcome {
-                run: StoredRun {
-                    id: run_id,
-                    job_id: job.id.clone(),
-                    job_name: job.name.clone(),
-                    trigger,
-                    status: RunStatus::Failed,
-                    started_at_millis,
-                    finished_at_millis: Some(finished_at_millis),
-                    summary: None,
-                    error: Some(truncate_utf8(&reason, ERROR_BYTES_MAX)),
-                    precheck_exit_code: None,
+            return outcome_builder.build(
+                RunEnding::Failed {
+                    error: truncate_utf8(&reason, ERROR_BYTES_MAX),
                 },
-                harness,
-                session_id: job.session_id.clone(),
-            };
+                SystemTime::now(),
+            );
         }
     };
     if let Some(precheck) = job
@@ -136,23 +198,10 @@ pub fn execute_job(
         if let PrecheckResult::Skipped { exit_code, reason } =
             run_precheck(precheck, cwd.as_path(), timeout)
         {
-            let finished_at_millis = time_to_millis(SystemTime::now()).max(started_at_millis);
-            return RunOutcome {
-                run: StoredRun {
-                    id: run_id,
-                    job_id: job.id.clone(),
-                    job_name: job.name.clone(),
-                    trigger,
-                    status: RunStatus::SkippedPrecheck,
-                    started_at_millis,
-                    finished_at_millis: Some(finished_at_millis),
-                    summary: None,
-                    error: Some(reason),
-                    precheck_exit_code: exit_code,
-                },
-                harness,
-                session_id: job.session_id.clone(),
-            };
+            return outcome_builder.build(
+                RunEnding::SkippedPrecheck { exit_code, reason },
+                SystemTime::now(),
+            );
         }
     }
 
@@ -166,7 +215,8 @@ pub fn execute_job(
     };
     let resuming = job.session_mode == SessionMode::Reuse && job.session_id.is_some();
 
-    let (mcp_args, _mcp_guard) = prepare_automation_mcp(harness, job, &run_id, &cwd, core);
+    let (mcp_args, _mcp_guard) =
+        prepare_automation_mcp(harness, job, &outcome_builder.run_id, &cwd, core);
 
     let (mut cmd, stdin) = match build_agent_command(
         harness,
@@ -181,35 +231,24 @@ pub fn execute_job(
     ) {
         Ok(built) => built,
         Err(error) => {
-            let finished_at_millis = time_to_millis(SystemTime::now()).max(started_at_millis);
-            return RunOutcome {
-                run: StoredRun {
-                    id: run_id,
-                    job_id: job.id.clone(),
-                    job_name: job.name.clone(),
-                    trigger,
-                    status: RunStatus::Failed,
-                    started_at_millis,
-                    finished_at_millis: Some(finished_at_millis),
-                    summary: None,
-                    error: Some(truncate_utf8(&error.to_string(), ERROR_BYTES_MAX)),
-                    precheck_exit_code: None,
+            return outcome_builder.build(
+                RunEnding::Failed {
+                    error: truncate_utf8(&error.to_string(), ERROR_BYTES_MAX),
                 },
-                harness,
-                session_id: job.session_id.clone(),
-            };
+                SystemTime::now(),
+            );
         }
     };
 
     let ran = program::run_alone_reading(&mut cmd, AGENT_TIMEOUT, stdin);
-    let finished_at_millis = time_to_millis(SystemTime::now()).max(started_at_millis);
+    let finished_at = SystemTime::now();
 
-    let (status, summary, error) = match ran {
+    let ending = match ran {
         Ok(Ran::Ended { status, stdout, .. }) if status.success() => {
             match parse_agent_stdout(harness, &stdout) {
                 Ok(reply) => {
                     if job.quiet && is_quiet_reply(&reply) {
-                        (RunStatus::Quiet, None, None)
+                        RunEnding::Quiet { session_id }
                     } else {
                         let trimmed = reply.trim();
                         let summary = if trimmed.is_empty() {
@@ -217,14 +256,15 @@ pub fn execute_job(
                         } else {
                             Some(truncate_utf8(trimmed, SUMMARY_BYTES_MAX))
                         };
-                        (RunStatus::Succeeded, summary, None)
+                        RunEnding::Succeeded {
+                            summary,
+                            session_id,
+                        }
                     }
                 }
-                Err(why) => (
-                    RunStatus::Failed,
-                    None,
-                    Some(truncate_utf8(&why, ERROR_BYTES_MAX)),
-                ),
+                Err(why) => RunEnding::Failed {
+                    error: truncate_utf8(&why, ERROR_BYTES_MAX),
+                },
             }
         }
         Ok(Ran::Ended {
@@ -239,55 +279,19 @@ pub fn execute_job(
                     .or_else(|| first_non_empty_line(&stdout))
                     .unwrap_or_else(|| format!("agent exited with {status}"))
             };
-            (
-                RunStatus::Failed,
-                None,
-                Some(truncate_utf8(&why, ERROR_BYTES_MAX)),
-            )
+            RunEnding::Failed {
+                error: truncate_utf8(&why, ERROR_BYTES_MAX),
+            }
         }
-        Ok(Ran::Stuck) => (
-            RunStatus::Failed,
-            None,
-            Some(format!(
-                "agent timed out after {}s",
-                AGENT_TIMEOUT.as_secs()
-            )),
-        ),
-        Err(error) => (
-            RunStatus::Failed,
-            None,
-            Some(truncate_utf8(
-                &format!("agent failed to start: {error}"),
-                ERROR_BYTES_MAX,
-            )),
-        ),
-    };
-
-    let next_session = if status == RunStatus::Succeeded || status == RunStatus::Quiet {
-        session_id
-    } else {
-        job.session_id.clone()
-    };
-
-    let outcome = RunOutcome {
-        run: StoredRun {
-            id: run_id,
-            job_id: job.id.clone(),
-            job_name: job.name.clone(),
-            trigger,
-            status,
-            started_at_millis,
-            finished_at_millis: Some(finished_at_millis),
-            summary,
-            error,
-            precheck_exit_code: None,
+        Ok(Ran::Stuck) => RunEnding::Failed {
+            error: format!("agent timed out after {}s", AGENT_TIMEOUT.as_secs()),
         },
-        harness,
-        session_id: next_session,
+        Err(error) => RunEnding::Failed {
+            error: truncate_utf8(&format!("agent failed to start: {error}"), ERROR_BYTES_MAX),
+        },
     };
-    assert_eq!(outcome.run.job_id, job.id);
-    assert_eq!(outcome.run.validate_invariants(), Ok(()));
-    outcome
+
+    outcome_builder.build(ending, finished_at)
 }
 
 #[expect(
@@ -616,6 +620,7 @@ mod tests {
         assert_eq!(outcome.run.status, RunStatus::SkippedPrecheck);
         assert_eq!(outcome.run.precheck_exit_code, Some(3));
         assert_eq!(outcome.run.error.as_deref(), Some("nothing-to-do"));
+        assert_eq!(outcome.run.validate_invariants(), Ok(()));
         assert!(!marker.exists());
     }
 
@@ -633,6 +638,7 @@ mod tests {
             &unasked_core(),
         );
         assert_eq!(outcome.run.status, RunStatus::Failed);
+        assert_eq!(outcome.run.validate_invariants(), Ok(()));
         assert!(
             outcome
                 .run
@@ -640,6 +646,101 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("project directory cannot be used"))
         );
+    }
+
+    #[test]
+    fn early_exit_clamps_finished_at_when_started_at_is_in_the_future() {
+        let dir = tempfile::tempdir().unwrap();
+        let future_started_at = SystemTime::now() + Duration::from_secs(3600);
+        let started_at_millis = time_to_millis(future_started_at);
+
+        let missing = dir.path().join("does-not-exist");
+        let missing_job = sample_job(missing.display().to_string(), Some("exit 0".to_owned()));
+        let missing_outcome = execute_job(
+            &missing_job,
+            RunTrigger::Manual,
+            "run-future-missing".to_owned(),
+            future_started_at,
+            &unasked_core(),
+        );
+        assert_eq!(missing_outcome.run.status, RunStatus::Failed);
+        assert_eq!(missing_outcome.run.validate_invariants(), Ok(()));
+        assert_eq!(missing_outcome.run.started_at_millis, started_at_millis);
+        assert_eq!(
+            missing_outcome.run.finished_at_millis,
+            Some(started_at_millis)
+        );
+
+        let precheck_job = sample_job(
+            dir.path().display().to_string(),
+            Some("echo skip >&2; exit 2".to_owned()),
+        );
+        let precheck_outcome = execute_job(
+            &precheck_job,
+            RunTrigger::Scheduled,
+            "run-future-precheck".to_owned(),
+            future_started_at,
+            &unasked_core(),
+        );
+        assert_eq!(precheck_outcome.run.status, RunStatus::SkippedPrecheck);
+        assert_eq!(precheck_outcome.run.precheck_exit_code, Some(2));
+        assert_eq!(precheck_outcome.run.validate_invariants(), Ok(()));
+        assert_eq!(precheck_outcome.run.started_at_millis, started_at_millis);
+        assert_eq!(
+            precheck_outcome.run.finished_at_millis,
+            Some(started_at_millis)
+        );
+    }
+
+    #[test]
+    fn only_a_run_whose_agent_answered_replaces_the_job_session() {
+        let mut job = sample_job("/project".to_owned(), None);
+        job.session_mode = SessionMode::Reuse;
+        job.session_id = Some("kept".to_owned());
+        let answered = || Some("answered".to_owned());
+
+        for (ending, status, session_id) in [
+            (
+                RunEnding::Succeeded {
+                    summary: None,
+                    session_id: answered(),
+                },
+                RunStatus::Succeeded,
+                "answered",
+            ),
+            (
+                RunEnding::Quiet {
+                    session_id: answered(),
+                },
+                RunStatus::Quiet,
+                "answered",
+            ),
+            (
+                RunEnding::Failed {
+                    error: "broken".to_owned(),
+                },
+                RunStatus::Failed,
+                "kept",
+            ),
+            (
+                RunEnding::SkippedPrecheck {
+                    exit_code: Some(1),
+                    reason: "nothing-to-do".to_owned(),
+                },
+                RunStatus::SkippedPrecheck,
+                "kept",
+            ),
+        ] {
+            let outcome = OutcomeBuilder {
+                job: &job,
+                trigger: RunTrigger::Manual,
+                run_id: "run-session".to_owned(),
+                started_at_millis: 0,
+            }
+            .build(ending, SystemTime::UNIX_EPOCH);
+            assert_eq!(outcome.run.status, status);
+            assert_eq!(outcome.session_id.as_deref(), Some(session_id));
+        }
     }
 
     #[test]
