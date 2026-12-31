@@ -2557,4 +2557,84 @@ mod tests {
             ));
         });
     }
+
+    #[tokio::test]
+    async fn older_daemon_unimplemented_optional_rpcs_degrade_cleanly() {
+        use crate::model::PushEnvironment;
+        use tonic::body::Body;
+        use tonic::codegen::http::Request;
+        use tonic::transport::{Server, server::TcpIncoming};
+
+        let cases = [
+            (Status::unimplemented("older luned"), Ok(())),
+            (
+                Status::failed_precondition("daemon refused"),
+                Err(Unanswered::refused("daemon refused")),
+            ),
+            (
+                Status::unavailable("daemon down"),
+                Err(Unanswered::InDoubt {
+                    why: Explained::plain("daemon down"),
+                }),
+            ),
+        ];
+        for (status, expected) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
+            let core = Core::of(
+                "older-daemon".to_owned(),
+                Handle::current(),
+                positive::ANSWER_WAIT,
+                waits::again,
+                move || endpoint.connect_lazy(),
+            );
+
+            let (paths, mut received) = mpsc::channel(1);
+            let reject = service_fn(move |request: Request<Body>| {
+                paths.try_send(request.uri().path().to_owned()).unwrap();
+                std::future::ready(Ok::<_, std::convert::Infallible>(
+                    status.clone().into_http::<Body>(),
+                ))
+            });
+            let server = Server::builder().serve_with_incoming(reject, TcpIncoming::from(listener));
+            let calls = async {
+                let mut assert_path = |path: &str| {
+                    assert_eq!(received.try_recv().unwrap(), path);
+                };
+                let brief = expected.clone().map(|()| TalkBrief::default());
+                assert_eq!(core.talk_brief(None).await, brief);
+                assert_path("/lune.v1.Daemon/TalkBrief");
+                assert_eq!(core.retry_talk_brief(Some("mac".to_owned())).await, brief);
+                assert_path("/lune.v1.Daemon/TalkBrief");
+
+                let production_token = "ab".repeat(32);
+                for (token, environment) in [
+                    (production_token.clone(), PushEnvironment::Production),
+                    ("cd".repeat(32), PushEnvironment::Sandbox),
+                ] {
+                    assert_eq!(
+                        core.register_push_device(token, environment, "dev.lune.ios".to_owned())
+                            .await,
+                        expected
+                    );
+                    assert_path("/lune.v1.Daemon/RegisterPushDevice");
+                }
+                assert_eq!(
+                    core.unregister_push_device(production_token).await,
+                    expected
+                );
+                assert_path("/lune.v1.Daemon/UnregisterPushDevice");
+                assert_eq!(
+                    core.list_overnight_queue(None).await,
+                    expected.map(|()| None)
+                );
+                assert_path("/lune.v1.Daemon/ListOvernightQueue");
+            };
+            tokio::select! {
+                result = server => panic!("rejecting daemon stopped early: {result:?}"),
+                () = calls => {}
+            }
+        }
+    }
 }
