@@ -25,7 +25,7 @@ struct TerminalScreen: View {
     let isActive: Bool
     let input: TerminalInput?
     var surface: UUID?
-    @State private var pinched: CGFloat = 1
+    @GestureState private var pinched: CGFloat = 1
     @State private var pulled = false
     @State private var followUntil: ContinuousClock.Instant?
     @State private var visibleRows: Range<Int>?
@@ -79,14 +79,11 @@ struct TerminalScreen: View {
                 .background { TerminalBackground(store: store) }
                 .simultaneousGesture(
                     MagnifyGesture()
-                        .onChanged { value in
-                            if value.magnification.isFinite, value.magnification > 0 {
-                                pinched = value.magnification
-                            }
+                        .updating($pinched) { value, state, _ in
+                            TerminalScreen.updatePinch(value.magnification, into: &state)
                         }
                         .onEnded { ended in
                             textSize = font.pinched(from: textSize, by: ended.magnification)
-                            pinched = 1
                         }
                 )
                 .onScrollGeometryChange(for: Range<Int>.self) { geometry in
@@ -154,6 +151,12 @@ struct TerminalScreen: View {
 }
 
 extension TerminalScreen {
+    static func updatePinch(_ magnification: CGFloat, into state: inout CGFloat) {
+        if magnification.isFinite, magnification > 0 {
+            state = magnification
+        }
+    }
+
     private func pulledTo(_ pull: Overscroll, scroll: (Int32) -> Void) {
         let far = TerminalScreen.pullFar
         if pull.pastTop < far / 2 && pull.pastBottom < far / 2 {

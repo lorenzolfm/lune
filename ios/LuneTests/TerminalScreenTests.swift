@@ -300,4 +300,68 @@ struct TerminalScreenTests {
         #expect(rowInvalidations.withLock { $0 } == 1)
         #expect(scoped.spokenLines[2] == "updated, cursor at column 4")
     }
+
+    @Test func pinchGestureStateStartsAtOneAndUpdatesOnlyForValidMagnification() throws {
+        let store = sampleStore()
+        let font = TerminalFont(dynamicTypeSize: .large)
+        let screen = TerminalScreen(
+            store: store,
+            font: font,
+            textSize: .constant(.automatic),
+            typing: .constant(false),
+            viewport: .constant(nil),
+            holdingSize: false,
+            isActive: true,
+            input: nil)
+
+        let pinchedChild = Mirror(reflecting: screen).children.first { $0.label == "_pinched" }
+        let gestureState = try #require(pinchedChild?.value as? GestureState<CGFloat>)
+        #expect(gestureState.wrappedValue == 1)
+
+        var pinched = gestureState.wrappedValue
+        for invalid in [CGFloat.nan, .infinity, -.infinity, 0, -1.5] {
+            TerminalScreen.updatePinch(invalid, into: &pinched)
+            #expect(pinched == 1)
+        }
+
+        TerminalScreen.updatePinch(1.5, into: &pinched)
+        #expect(pinched == 1.5)
+        let scaled = font.shownPoints(for: .automatic, magnification: pinched)
+        #expect(scaled == font.readable * 1.5)
+
+        for invalid in [CGFloat.nan, .infinity, -.infinity, 0, -0.5] {
+            TerminalScreen.updatePinch(invalid, into: &pinched)
+            #expect(pinched == 1.5)
+        }
+    }
+
+    @Test func pinchCompletionCommitsTextSizeAndCancellationPreservesAutomaticSize() {
+        let font = TerminalFont(dynamicTypeSize: .large)
+        var textSize = TerminalTextSize.automatic
+        var pinched: CGFloat = 1
+
+        TerminalScreen.updatePinch(1.5, into: &pinched)
+        #expect(pinched == 1.5)
+        #expect(textSize.isAutomatic)
+        #expect(font.shownPoints(for: textSize, magnification: pinched) == font.readable * 1.5)
+        #expect(font.points(for: textSize) == font.readable)
+
+        pinched = 1
+        #expect(textSize.isAutomatic)
+        #expect(font.shownPoints(for: textSize, magnification: pinched) == font.readable)
+
+        TerminalScreen.updatePinch(1.5, into: &pinched)
+        textSize = font.pinched(from: textSize, by: pinched)
+        pinched = 1
+        #expect(!textSize.isAutomatic)
+        #expect(font.points(for: textSize) == font.readable * 1.5)
+        let shown = font.shownPoints(for: textSize, magnification: pinched)
+        #expect(shown == font.points(for: textSize))
+
+        let committed = textSize
+        for invalid in [CGFloat.nan, .infinity, -.infinity, 0, -2] {
+            textSize = font.pinched(from: textSize, by: invalid)
+            #expect(textSize == committed)
+        }
+    }
 }
