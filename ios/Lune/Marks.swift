@@ -23,6 +23,24 @@ struct StatusDot: View {
     }
 }
 
+enum PillShape {
+    case capsule
+    case roundedRectangle
+
+    init(for dynamicTypeSize: DynamicTypeSize) {
+        self = dynamicTypeSize.isAccessibilitySize ? .roundedRectangle : .capsule
+    }
+
+    var anyShape: AnyShape {
+        switch self {
+        case .capsule:
+            AnyShape(Capsule())
+        case .roundedRectangle:
+            AnyShape(RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius))
+        }
+    }
+}
+
 struct StatusPill: View {
     static let new = StatusPill("New", hue: .accent)
 
@@ -39,10 +57,7 @@ struct StatusPill: View {
     var body: some View {
         let tint = Palette.hue(hue)
         let foreground = hue == .mute ? Palette.text : tint
-        let shape =
-            dynamicTypeSize.isAccessibilitySize
-            ? AnyShape(RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius))
-            : AnyShape(Capsule())
+        let shape = PillShape(for: dynamicTypeSize).anyShape
         Text(text)
             .font(Palette.Typography.badge)
             .monospacedDigit()
@@ -51,6 +66,21 @@ struct StatusPill: View {
             .padding(.vertical, Palette.Spacing.chipVertical)
             .foregroundStyle(foreground)
             .background(tint.opacity(0.16), in: shape)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct WorkBadgeChip: View {
+    let badge: WorkBadge
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        Text(badge.text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .foregroundStyle(badge.tone.foreground)
+            .background(badge.tone.background, in: PillShape(for: dynamicTypeSize).anyShape)
             .fixedSize(horizontal: false, vertical: true)
     }
 }

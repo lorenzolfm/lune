@@ -331,6 +331,21 @@ extension DynamicTypeTests {
         }
     }
 
+    @Test func workBadgeChipWrapsMultiWordLabelAtAccessibilitySize() {
+        let narrow = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let wide = CGSize(width: 1000, height: CGFloat.greatestFiniteMagnitude)
+        let badge = WorkBadge(id: "label-0", text: "Waiting for GitHub review", tone: .label)
+        let view = BadgeWrapLayout(spacing: 6) { WorkBadgeChip(badge: badge) }
+        let narrowStandard = fittedSize(of: view, at: .large, in: narrow)
+        let narrowAccessible = fittedSize(of: view, at: .accessibility5, in: narrow)
+        let wideAccessible = fittedSize(of: view, at: .accessibility5, in: wide)
+        #expect(narrowStandard.width <= narrow.width)
+        #expect(narrowStandard.height > 0)
+        #expect(narrowAccessible.width <= narrow.width)
+        #expect(narrowAccessible.height > narrowStandard.height)
+        #expect(narrowAccessible.height > wideAccessible.height)
+    }
+
     @Test func inboxFilterBannerReflowsAtAccessibilityDynamicType() {
         let narrowBounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
         let banner = InboxActiveFilterBanner(
