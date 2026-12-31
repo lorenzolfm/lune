@@ -744,15 +744,6 @@ function validateContrast(blocks, elements) {
   }
 }
 
-function hasVisibleBorder(value) {
-  if (!value) return false;
-  const match = /^(\d+(?:\.\d+)?)(?:px|em|rem)\s+(solid|dashed|dotted|double|groove|ridge|inset|outset)\s+(\S+)$/i.exec(value.trim());
-  if (!match) return false;
-  const width = Number(match[1]);
-  const color = match[3].toLowerCase();
-  return Number.isFinite(width) && width > 0 && color !== "transparent";
-}
-
 function validateForcedColors(blocks, document) {
   const root = document.documentElement;
   const header = document.querySelector("header");
@@ -789,15 +780,20 @@ function validateForcedColors(blocks, document) {
             selector + " must have a CanvasText border under forced-colors at " + where);
         }
         for (const button of buttons) {
-          const border = read(button, ["border"]);
-          assert(hasVisibleBorder(border),
-            "button \"" + button.textContent.trim() + "\" must have a visible border under forced-colors at " + where + ", got: " + border);
+          assert.equal(read(button, ["border"]), "1px solid ButtonBorder",
+            "button \"" + button.textContent.trim() + "\" must have a ButtonBorder border under forced-colors at " + where);
         }
         if (mode.live) {
           for (const bar of cropBars) {
-            const borderLeft = read(bar, ["border-left", "border"]);
-            assert(hasVisibleBorder(borderLeft),
-              ".crop b must have a visible border-left under forced-colors at " + where + ", got: " + borderLeft);
+            assert.equal(read(bar, ["forced-color-adjust"]), "none",
+              ".crop b must keep its own colors over the screenshot under forced-colors at " + where);
+            const shadow = read(bar, ["box-shadow"]) ?? "";
+            const edge = /^inset ([1-9]\d*)px 0 ((?:#|rgb).+)$/.exec(shadow);
+            assert(edge, ".crop b must have a solid inset left edge at " + where + ", got: " + shadow);
+            const edgeColor = parseCssColor(edge[2]);
+            assert.equal(edgeColor.a, 1, "expected an opaque .crop b left edge at " + where);
+            assertSurfaceContrast(edgeColor, surfaceColors(read, bar, { live: mode.live }), MIN_NON_TEXT_CONTRAST,
+              ".crop b left edge under forced-colors at " + where);
           }
         }
       }

@@ -190,5 +190,5 @@ header::before,.lightsky header::before,.hero .copy,.issue .copy,.issue .typed,.
 header::before{border-bottom:1px solid CanvasText}
 .hero .copy,.issue .copy,.issue .typed,.window .copy,.flow .stage>h2,.flow #steps,.morning .copy{border:1px solid CanvasText}
 button{border:1px solid ButtonBorder}
-.live .crop b{border-left:6px solid Highlight}
+.live .crop b{forced-color-adjust:none}
 }
