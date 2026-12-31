@@ -309,9 +309,34 @@ mod address {
             })
         }
     }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum CodeRowAddress {
+        Context(ContextAddress),
+        Deleted(DeletedAddress),
+        Added(AddedAddress),
+    }
+
+    impl CodeRowAddress {
+        pub(super) const fn file(self) -> usize {
+            match self {
+                Self::Context(address) => address.file(),
+                Self::Deleted(address) => address.file(),
+                Self::Added(address) => address.file(),
+            }
+        }
+
+        pub(super) const fn label(self) -> &'static str {
+            match self {
+                Self::Context(_) => RowKind::Context.label(),
+                Self::Deleted(_) => RowKind::Deleted.label(),
+                Self::Added(_) => RowKind::Added.label(),
+            }
+        }
+    }
 }
 
-use address::{AddedAddress, ContextAddress, DeletedAddress};
+use address::{AddedAddress, CodeRowAddress, ContextAddress, DeletedAddress};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileRow {
@@ -322,9 +347,7 @@ enum FileRow {
         file_index: usize,
         hunk_index: usize,
     },
-    Context(ContextAddress),
-    Deleted(DeletedAddress),
-    Added(AddedAddress),
+    Code(CodeRowAddress),
     Notice {
         file_index: usize,
         kind: NoticeKind,
@@ -337,9 +360,7 @@ impl FileRow {
             FileRow::FileHeader { file_index }
             | FileRow::HunkHeader { file_index, .. }
             | FileRow::Notice { file_index, .. } => file_index,
-            FileRow::Context(address) => address.file(),
-            FileRow::Deleted(address) => address.file(),
-            FileRow::Added(address) => address.file(),
+            FileRow::Code(address) => address.file(),
         }
     }
 }
@@ -431,7 +452,7 @@ mod populated {
     use ratatui::layout::Rect;
 
     use super::{
-        CommentCache, FileRow, PanelRow, build_rows, resolve_anchor, row_anchor,
+        CodeRowAddress, CommentCache, FileRow, PanelRow, build_rows, resolve_anchor, row_anchor,
         row_at_body_offset, row_visual_height,
     };
 
@@ -533,15 +554,15 @@ mod populated {
                     break;
                 }
                 let (prefix, text, lines, number) = match row {
-                    FileRow::Added(address) => {
+                    FileRow::Code(CodeRowAddress::Added(address)) => {
                         let line = address.get(file);
                         ('+', line.text.as_str(), &mut new_lines, line.line)
                     }
-                    FileRow::Deleted(address) => {
+                    FileRow::Code(CodeRowAddress::Deleted(address)) => {
                         let line = address.get(file);
                         ('-', line.text.as_str(), &mut old_lines, line.line)
                     }
-                    FileRow::Context(address) => {
+                    FileRow::Code(CodeRowAddress::Context(address)) => {
                         let line = address.get(file);
                         (' ', line.text.as_str(), &mut new_lines, line.new_line)
                     }
@@ -927,19 +948,19 @@ impl CommentCache {
             return RowComments::empty(&self.entries);
         };
         match file_row {
-            FileRow::Added(address) => {
+            FileRow::Code(CodeRowAddress::Added(address)) => {
                 let first = by_line
                     .get(&(CommentSide::Right, address.get(file).line))
                     .map_or(&[][..], Vec::as_slice);
                 RowComments::new(&self.entries, first, &[])
             }
-            FileRow::Deleted(address) => {
+            FileRow::Code(CodeRowAddress::Deleted(address)) => {
                 let first = by_line
                     .get(&(CommentSide::Left, address.get(file).line))
                     .map_or(&[][..], Vec::as_slice);
                 RowComments::new(&self.entries, first, &[])
             }
-            FileRow::Context(address) => {
+            FileRow::Code(CodeRowAddress::Context(address)) => {
                 let line = address.get(file);
                 let left = by_line
                     .get(&(CommentSide::Left, line.old_line))
@@ -1612,14 +1633,14 @@ impl DiffPanel {
         let mut active_cursor: Option<crate::cursor::CursorPlacement> = None;
         let footer_mode = match &mut self.state {
             PanelState::Loading => {
-                draw_loading_header(buffer, header, &self.label);
+                draw_status_header(buffer, header, &self.label, "loading…", moonlight::MUTE);
                 if !body.is_empty() {
                     draw_message(buffer, body, "reading changes…", moonlight::MUTE);
                 }
                 FooterMode::Normal { has_comments }
             }
             PanelState::Failed { why, .. } => {
-                draw_failed_header(buffer, header, &self.label);
+                draw_status_header(buffer, header, &self.label, "failed", moonlight::RED);
                 if !body.is_empty() {
                     draw_message(buffer, body, why, moonlight::RED);
                 }
@@ -1822,15 +1843,15 @@ impl DiffPanel {
         let file = &diff_patch.files[row.file_index()];
         let file_path = file.path().as_str().to_owned();
         match row {
-            FileRow::Context(address) => {
+            FileRow::Code(CodeRowAddress::Context(address)) => {
                 let line = address.get(file);
                 Some((file_path, Some(line.old_line), Some(line.new_line)))
             }
-            FileRow::Deleted(address) => {
+            FileRow::Code(CodeRowAddress::Deleted(address)) => {
                 let line = address.get(file);
                 Some((file_path, Some(line.line), None))
             }
-            FileRow::Added(address) => {
+            FileRow::Code(CodeRowAddress::Added(address)) => {
                 let line = address.get(file);
                 Some((file_path, None, Some(line.line)))
             }
@@ -2012,34 +2033,36 @@ fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
                         match block {
                             Block::Context(lines) => {
                                 for line_index in 0..lines.len() {
-                                    rows.push(PanelRow::File(FileRow::Context(
-                                        ContextAddress::new(
+                                    rows.push(PanelRow::File(FileRow::Code(
+                                        CodeRowAddress::Context(ContextAddress::new(
                                             file_index,
                                             hunk_index,
                                             block_index,
                                             line_index,
-                                        ),
+                                        )),
                                     )));
                                 }
                             }
                             Block::Changed(changed) => {
                                 for line_index in 0..changed.deleted().len() {
-                                    rows.push(PanelRow::File(FileRow::Deleted(
-                                        DeletedAddress::new(
+                                    rows.push(PanelRow::File(FileRow::Code(
+                                        CodeRowAddress::Deleted(DeletedAddress::new(
                                             file_index,
                                             hunk_index,
                                             block_index,
                                             line_index,
-                                        ),
+                                        )),
                                     )));
                                 }
                                 for line_index in 0..changed.added().len() {
-                                    rows.push(PanelRow::File(FileRow::Added(AddedAddress::new(
-                                        file_index,
-                                        hunk_index,
-                                        block_index,
-                                        line_index,
-                                    ))));
+                                    rows.push(PanelRow::File(FileRow::Code(
+                                        CodeRowAddress::Added(AddedAddress::new(
+                                            file_index,
+                                            hunk_index,
+                                            block_index,
+                                            line_index,
+                                        )),
+                                    )));
                                 }
                             }
                         }
@@ -2089,20 +2112,20 @@ fn row_anchor(row: PanelRow, patch: &Patch) -> RowAnchor {
                 new_start: hunk.new_start,
             }
         }
-        FileRow::Context(address) => {
+        FileRow::Code(CodeRowAddress::Context(address)) => {
             let line = address.get(file);
             FileAnchor::Line(LineAnchor::Context {
                 old_line: line.old_line,
                 new_line: line.new_line,
             })
         }
-        FileRow::Deleted(address) => {
+        FileRow::Code(CodeRowAddress::Deleted(address)) => {
             let line = address.get(file);
             FileAnchor::Line(LineAnchor::Deleted {
                 old_line: line.line,
             })
         }
-        FileRow::Added(address) => {
+        FileRow::Code(CodeRowAddress::Added(address)) => {
             let line = address.get(file);
             FileAnchor::Line(LineAnchor::Added {
                 new_line: line.line,
@@ -2215,20 +2238,20 @@ fn resolve_line_anchor(
             continue;
         }
         let candidate = match file_row {
-            FileRow::Context(address) => {
+            FileRow::Code(CodeRowAddress::Context(address)) => {
                 let line = address.get(file);
                 LineAnchor::Context {
                     old_line: line.old_line,
                     new_line: line.new_line,
                 }
             }
-            FileRow::Deleted(address) => {
+            FileRow::Code(CodeRowAddress::Deleted(address)) => {
                 let line = address.get(file);
                 LineAnchor::Deleted {
                     old_line: line.line,
                 }
             }
-            FileRow::Added(address) => {
+            FileRow::Code(CodeRowAddress::Added(address)) => {
                 let line = address.get(file);
                 LineAnchor::Added {
                     new_line: line.line,
@@ -2302,12 +2325,12 @@ fn fill_row(buffer: &mut Buffer, area: Rect, style: Style) {
     }
 }
 
-fn draw_loading_header(buffer: &mut Buffer, area: Rect, label: &Said) {
+fn draw_status_header(buffer: &mut Buffer, area: Rect, label: &Said, status: &str, fg: Color) {
     let bg = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(bg));
     let width = usize::from(area.width);
     let label = label.as_str();
-    let full = format!(" diff: {label} · loading…");
+    let full = format!(" diff: {label} · {status}");
     let medium = format!(" diff: {label}");
     let narrow = format!(" {label}");
     let text = if full.width() <= width {
@@ -2319,39 +2342,7 @@ fn draw_loading_header(buffer: &mut Buffer, area: Rect, label: &Said) {
     } else {
         label.to_owned()
     };
-    buffer.set_stringn(
-        area.x,
-        area.y,
-        &text,
-        width,
-        Style::new().fg(moonlight::MUTE).bg(bg),
-    );
-}
-
-fn draw_failed_header(buffer: &mut Buffer, area: Rect, label: &Said) {
-    let bg = moonlight::SURFACE;
-    fill_row(buffer, area, Style::new().bg(bg));
-    let width = usize::from(area.width);
-    let label = label.as_str();
-    let full = format!(" diff: {label} · failed");
-    let medium = format!(" diff: {label}");
-    let narrow = format!(" {label}");
-    let text = if full.width() <= width {
-        full
-    } else if medium.width() <= width {
-        medium
-    } else if narrow.width() <= width {
-        narrow
-    } else {
-        label.to_owned()
-    };
-    buffer.set_stringn(
-        area.x,
-        area.y,
-        &text,
-        width,
-        Style::new().fg(moonlight::RED).bg(bg),
-    );
+    buffer.set_stringn(area.x, area.y, &text, width, Style::new().fg(fg).bg(bg));
 }
 
 #[derive(Clone, Copy)]
@@ -2913,90 +2904,13 @@ fn draw_rows(
                 buffer.set_stringn(body.x, y, &text, width, style);
                 y += 1;
             }
-            PanelRow::File(FileRow::Context(address)) => {
-                let file_index = address.file();
-                assert!(
-                    file_index < patch.files.len(),
-                    "context row references an existing file"
-                );
-                let line = address.get(&patch.files[file_index]);
-                let background = if active {
-                    CURSOR_BACKGROUND
-                } else if selected {
-                    SELECT_BACKGROUND
-                } else {
-                    Color::Reset
-                };
-                draw_code_row(
+            PanelRow::File(FileRow::Code(address)) => {
+                draw_addressed_code_row(
                     buffer,
                     Rect::new(body.x, y, body.width, 1),
-                    line.new_line,
-                    ' ',
-                    &line.text,
+                    patch,
+                    address,
                     crate::indicators::DiffRowMark::of(active, selected),
-                    CodeRowStyle {
-                        text: moonlight::TEXT,
-                        gutter: moonlight::MUTE,
-                        background,
-                    },
-                );
-                y += 1;
-            }
-            PanelRow::File(FileRow::Deleted(address)) => {
-                let file_index = address.file();
-                assert!(
-                    file_index < patch.files.len(),
-                    "deleted row references an existing file"
-                );
-                let line = address.get(&patch.files[file_index]);
-                let background = if active {
-                    CURSOR_BACKGROUND
-                } else if selected {
-                    SELECT_BACKGROUND
-                } else {
-                    DELETED_BACKGROUND
-                };
-                draw_code_row(
-                    buffer,
-                    Rect::new(body.x, y, body.width, 1),
-                    line.line,
-                    '-',
-                    &line.text,
-                    crate::indicators::DiffRowMark::of(active, selected),
-                    CodeRowStyle {
-                        text: moonlight::RED,
-                        gutter: moonlight::RED,
-                        background,
-                    },
-                );
-                y += 1;
-            }
-            PanelRow::File(FileRow::Added(address)) => {
-                let file_index = address.file();
-                assert!(
-                    file_index < patch.files.len(),
-                    "added row references an existing file"
-                );
-                let line = address.get(&patch.files[file_index]);
-                let background = if active {
-                    CURSOR_BACKGROUND
-                } else if selected {
-                    SELECT_BACKGROUND
-                } else {
-                    ADDED_BACKGROUND
-                };
-                draw_code_row(
-                    buffer,
-                    Rect::new(body.x, y, body.width, 1),
-                    line.line,
-                    '+',
-                    &line.text,
-                    crate::indicators::DiffRowMark::of(active, selected),
-                    CodeRowStyle {
-                        text: moonlight::GREEN,
-                        gutter: moonlight::GREEN,
-                        background,
-                    },
                 );
                 y += 1;
             }
@@ -3511,6 +3425,82 @@ fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
         "ellipsized text stays within max_width"
     );
     prefix
+}
+
+fn draw_addressed_code_row(
+    buffer: &mut Buffer,
+    area: Rect,
+    patch: &Patch,
+    address: CodeRowAddress,
+    mark: crate::indicators::DiffRowMark,
+) {
+    let file_index = address.file();
+    assert!(
+        file_index < patch.files.len(),
+        "{} row references an existing file",
+        address.label()
+    );
+    let file = &patch.files[file_index];
+    let (line_number, sign, text, unmarked_style) = match address {
+        CodeRowAddress::Context(address) => {
+            let line = address.get(file);
+            (
+                line.new_line,
+                ' ',
+                line.text.as_str(),
+                CodeRowStyle {
+                    text: moonlight::TEXT,
+                    gutter: moonlight::MUTE,
+                    background: Color::Reset,
+                },
+            )
+        }
+        CodeRowAddress::Deleted(address) => {
+            let line = address.get(file);
+            (
+                line.line,
+                '-',
+                line.text.as_str(),
+                CodeRowStyle {
+                    text: moonlight::RED,
+                    gutter: moonlight::RED,
+                    background: DELETED_BACKGROUND,
+                },
+            )
+        }
+        CodeRowAddress::Added(address) => {
+            let line = address.get(file);
+            (
+                line.line,
+                '+',
+                line.text.as_str(),
+                CodeRowStyle {
+                    text: moonlight::GREEN,
+                    gutter: moonlight::GREEN,
+                    background: ADDED_BACKGROUND,
+                },
+            )
+        }
+    };
+    let background = match mark {
+        crate::indicators::DiffRowMark::Cursor | crate::indicators::DiffRowMark::CursorSelected => {
+            CURSOR_BACKGROUND
+        }
+        crate::indicators::DiffRowMark::Selected => SELECT_BACKGROUND,
+        crate::indicators::DiffRowMark::None => unmarked_style.background,
+    };
+    draw_code_row(
+        buffer,
+        area,
+        line_number,
+        sign,
+        text,
+        mark,
+        CodeRowStyle {
+            background,
+            ..unmarked_style
+        },
+    );
 }
 
 fn draw_code_row(
@@ -6829,7 +6819,10 @@ new mode 100755\n";
 
         let context = ContextAddress::new(0, 0, 0, 0);
         assert_eq!(context.file(), 0);
-        assert_eq!(FileRow::Context(context).file_index(), 0);
+        assert_eq!(
+            FileRow::Code(CodeRowAddress::Context(context)).file_index(),
+            0
+        );
         let context_line = context.get(file);
         assert_eq!(context_line.old_line, 1);
         assert_eq!(context_line.new_line, 1);
@@ -6837,14 +6830,17 @@ new mode 100755\n";
 
         let deleted = DeletedAddress::new(0, 0, 1, 0);
         assert_eq!(deleted.file(), 0);
-        assert_eq!(FileRow::Deleted(deleted).file_index(), 0);
+        assert_eq!(
+            FileRow::Code(CodeRowAddress::Deleted(deleted)).file_index(),
+            0
+        );
         let deleted_line = deleted.get(file);
         assert_eq!(deleted_line.line, 2);
         assert_eq!(deleted_line.text, "    let old = 1;");
 
         let added = AddedAddress::new(0, 0, 1, 1);
         assert_eq!(added.file(), 0);
-        assert_eq!(FileRow::Added(added).file_index(), 0);
+        assert_eq!(FileRow::Code(CodeRowAddress::Added(added)).file_index(), 0);
         let added_line = added.get(file);
         assert_eq!(added_line.line, 3);
         assert_eq!(added_line.text, "    let extra = 3;");
@@ -6966,5 +6962,302 @@ new mode 100755\n";
         assert!(render(&mut panel).contains("Press again to discard"));
         let _ = panel.key_with_capacity(&key(KeyCode::Esc), true, SingleKeyShortcuts::Enabled);
         assert!(!panel.is_capturing_keys());
+    }
+
+    #[test]
+    fn status_headers_fall_back_across_widths_with_expected_colors() {
+        let label = said("feature-branch");
+        let label_str = label.as_str();
+        let border = 1u16;
+
+        for (is_failed, status, expected_fg) in [
+            (false, "loading…", moonlight::MUTE),
+            (true, "failed", moonlight::RED),
+        ] {
+            let mut panel = DiffPanel::loading(label.clone());
+            if is_failed {
+                assert!(panel.loaded(
+                    Err("git unavailable".to_owned()),
+                    NonZeroU64::new(1).unwrap()
+                ));
+            }
+            let full = format!(" diff: {label_str} · {status}");
+            let medium = format!(" diff: {label_str}");
+            let narrow = format!(" {label_str}");
+            let bare = label_str.to_owned();
+
+            let cases = [
+                (u16::try_from(full.width()).unwrap(), full.as_str()),
+                (u16::try_from(full.width() - 1).unwrap(), medium.as_str()),
+                (u16::try_from(medium.width() - 1).unwrap(), narrow.as_str()),
+                (u16::try_from(narrow.width() - 1).unwrap(), bare.as_str()),
+            ];
+
+            for (header_width, expected_text) in cases {
+                let total_width = header_width + border;
+                panel.resize(Rect::new(0, 0, total_width, 6));
+                let (buffer, lines) = render_lines(&mut panel, total_width, 6);
+                let rendered_header = lines[0].strip_prefix('│').unwrap();
+                assert_eq!(
+                    rendered_header.trim_end(),
+                    expected_text,
+                    "status={status} width={header_width}"
+                );
+                for x in border..total_width {
+                    assert_eq!(
+                        buffer[(x, 0)].bg,
+                        moonlight::SURFACE,
+                        "status={status} width={header_width} x={x}"
+                    );
+                }
+                let text_len = u16::try_from(expected_text.width()).unwrap();
+                for x in border..(border + text_len) {
+                    assert_eq!(
+                        buffer[(x, 0)].fg,
+                        expected_fg,
+                        "status={status} width={header_width} x={x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn code_rows_apply_kind_styling_and_background_precedence() {
+        let raw = concat!(
+            "diff --git a/src/sample.rs b/src/sample.rs\n",
+            "--- a/src/sample.rs\n",
+            "+++ b/src/sample.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            " fn keep() {}\n",
+            "-let old = 1;\n",
+            "+let new = 2;\n",
+        )
+        .as_bytes();
+        let mut panel = DiffPanel::loading(said("feat"));
+        let width = 48u16;
+        let height = 12u16;
+        panel.resize(Rect::new(0, 0, width, height));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::new(1).unwrap()));
+
+        let find_row = |lines: &[String], needle: &str| -> u16 {
+            u16::try_from(
+                lines
+                    .iter()
+                    .position(|line| line.contains(needle))
+                    .expect("row present"),
+            )
+            .unwrap()
+        };
+
+        let expected_on = |fg: Color, bg: Color| -> Color {
+            moonlight::line_on(Line::from(Span::styled("x", Style::new().fg(fg))), bg).spans[0]
+                .style
+                .fg
+                .unwrap()
+        };
+
+        let assert_row_style = |buffer: &Buffer,
+                                lines: &[String],
+                                y: u16,
+                                expected_prefix: &str,
+                                expected_gutter_fg: Color,
+                                expected_text_fg: Color,
+                                expected_bg: Color| {
+            let content = lines[usize::from(y)].strip_prefix('│').unwrap();
+            assert!(
+                content.contains(expected_prefix),
+                "row {y} missing {expected_prefix:?}: {content:?}"
+            );
+            assert_eq!(
+                buffer[(5, y)].fg,
+                expected_on(expected_gutter_fg, expected_bg),
+                "gutter fg at row {y}"
+            );
+            assert_eq!(
+                buffer[(7, y)].fg,
+                expected_on(expected_text_fg, expected_bg),
+                "sign fg at row {y}"
+            );
+            assert_eq!(
+                buffer[(10, y)].fg,
+                expected_on(expected_text_fg, expected_bg),
+                "code fg at row {y}"
+            );
+            for x in 1..width {
+                assert_eq!(buffer[(x, y)].bg, expected_bg, "bg at ({x}, {y})");
+            }
+        };
+
+        let (buf_default, lines_default) = render_lines(&mut panel, width, height);
+        let ctx_y = find_row(&lines_default, "fn keep()");
+        let del_y = find_row(&lines_default, "let old = 1;");
+        let add_y = find_row(&lines_default, "let new = 2;");
+        assert_row_style(
+            &buf_default,
+            &lines_default,
+            ctx_y,
+            "   1   fn keep()",
+            moonlight::MUTE,
+            moonlight::TEXT,
+            Color::Reset,
+        );
+        assert_row_style(
+            &buf_default,
+            &lines_default,
+            del_y,
+            "   2 - let old = 1;",
+            moonlight::RED,
+            moonlight::RED,
+            DELETED_BACKGROUND,
+        );
+        assert_row_style(
+            &buf_default,
+            &lines_default,
+            add_y,
+            "   2 + let new = 2;",
+            moonlight::GREEN,
+            moonlight::GREEN,
+            ADDED_BACKGROUND,
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        let (buf_ctx_active, lines_ctx_active) = render_lines(&mut panel, width, height);
+        assert_row_style(
+            &buf_ctx_active,
+            &lines_ctx_active,
+            ctx_y,
+            "▸   1   fn keep()",
+            moonlight::MUTE,
+            moonlight::TEXT,
+            CURSOR_BACKGROUND,
+        );
+        assert_row_style(
+            &buf_ctx_active,
+            &lines_ctx_active,
+            del_y,
+            "   2 - let old = 1;",
+            moonlight::RED,
+            moonlight::RED,
+            DELETED_BACKGROUND,
+        );
+        assert_row_style(
+            &buf_ctx_active,
+            &lines_ctx_active,
+            add_y,
+            "   2 + let new = 2;",
+            moonlight::GREEN,
+            moonlight::GREEN,
+            ADDED_BACKGROUND,
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('v'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        let (buf_selected, lines_selected) = render_lines(&mut panel, width, height);
+        assert_row_style(
+            &buf_selected,
+            &lines_selected,
+            ctx_y,
+            "│   1   fn keep()",
+            moonlight::MUTE,
+            moonlight::TEXT,
+            SELECT_BACKGROUND,
+        );
+        assert_row_style(
+            &buf_selected,
+            &lines_selected,
+            del_y,
+            "│   2 - let old = 1;",
+            moonlight::RED,
+            moonlight::RED,
+            SELECT_BACKGROUND,
+        );
+        assert_row_style(
+            &buf_selected,
+            &lines_selected,
+            add_y,
+            "◆   2 + let new = 2;",
+            moonlight::GREEN,
+            moonlight::GREEN,
+            CURSOR_BACKGROUND,
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Esc)), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('k'))), DiffPanelAction::None);
+        let (buf_del_active, lines_del_active) = render_lines(&mut panel, width, height);
+        assert_row_style(
+            &buf_del_active,
+            &lines_del_active,
+            ctx_y,
+            "   1   fn keep()",
+            moonlight::MUTE,
+            moonlight::TEXT,
+            Color::Reset,
+        );
+        assert_row_style(
+            &buf_del_active,
+            &lines_del_active,
+            del_y,
+            "▸   2 - let old = 1;",
+            moonlight::RED,
+            moonlight::RED,
+            CURSOR_BACKGROUND,
+        );
+        assert_row_style(
+            &buf_del_active,
+            &lines_del_active,
+            add_y,
+            "   2 + let new = 2;",
+            moonlight::GREEN,
+            moonlight::GREEN,
+            ADDED_BACKGROUND,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "context row references an existing file")]
+    fn context_code_row_rejects_out_of_bounds_file_index() {
+        let loaded = loaded_from(sample_patch());
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buffer = Buffer::empty(area);
+        draw_addressed_code_row(
+            &mut buffer,
+            area,
+            loaded.patch(),
+            CodeRowAddress::Context(ContextAddress::new(loaded.patch().files.len(), 0, 0, 0)),
+            crate::indicators::DiffRowMark::None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "deleted row references an existing file")]
+    fn deleted_code_row_rejects_out_of_bounds_file_index() {
+        let loaded = loaded_from(sample_patch());
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buffer = Buffer::empty(area);
+        draw_addressed_code_row(
+            &mut buffer,
+            area,
+            loaded.patch(),
+            CodeRowAddress::Deleted(DeletedAddress::new(loaded.patch().files.len(), 0, 0, 0)),
+            crate::indicators::DiffRowMark::None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "added row references an existing file")]
+    fn added_code_row_rejects_out_of_bounds_file_index() {
+        let loaded = loaded_from(sample_patch());
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buffer = Buffer::empty(area);
+        draw_addressed_code_row(
+            &mut buffer,
+            area,
+            loaded.patch(),
+            CodeRowAddress::Added(AddedAddress::new(loaded.patch().files.len(), 0, 0, 0)),
+            crate::indicators::DiffRowMark::None,
+        );
     }
 }
