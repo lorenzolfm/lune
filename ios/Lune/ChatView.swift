@@ -149,9 +149,10 @@ private struct ChatTranscript: View {
                     ChatExchange(
                         turn: turn,
                         harness: thread.harness,
-                        retry: access.canSend ? { retry(turn) } : nil,
-                        edit: thread.busy ? nil : { edit(turn.words) }
+                        canRetry: access.canSend,
+                        canEdit: !thread.busy
                     )
+                    .equatable()
                 }
                 if thread.waiting {
                     LabeledProgressView("Waiting for \(thread.harness.title)")
@@ -181,6 +182,13 @@ private struct ChatTranscript: View {
             }
         }
         .refreshable { await luned.refresh() }
+        .environment(
+            \.turnActions,
+            TurnActions(
+                retry: { retry($0) },
+                edit: { edit($0) }
+            )
+        )
         .background(Palette.ink.ignoresSafeArea())
         .safeAreaInset(edge: .top, spacing: 0) {
             if let hostBanner {

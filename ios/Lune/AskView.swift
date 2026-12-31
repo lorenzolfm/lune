@@ -37,7 +37,12 @@ struct AskView: View {
                 Text(place.emptyHint).foregroundStyle(Palette.mute)
             }
             ForEach(turns) { turn in
-                TurnSection(turn: turn, retry: retrying(turn), edit: editing(turn))
+                TurnSection(
+                    turn: turn,
+                    canRetry: access.canSend,
+                    canEdit: !busy && turn.tackles == nil
+                )
+                .equatable()
             }
             if waiting {
                 LabeledProgressView("Waiting for Claude")
@@ -55,6 +60,13 @@ struct AskView: View {
         .announceTalkBrief(
             briefStatus, gate: briefAnnouncement, isTalk: place.isTalk,
             isReached: activeMachineIsReached, surface: surface
+        )
+        .environment(
+            \.turnActions,
+            TurnActions(
+                retry: { retry($0) },
+                edit: { edit($0) }
+            )
         )
         .announce(Self.waitingAnnouncement(isWaiting: waiting), surface: surface)
         .announceReachability(of: activeMachineReach, surface: surface)
@@ -250,14 +262,6 @@ extension AskView {
         }
     }
 
-    private func retrying(_ turn: AskTurn) -> (() -> Void)? {
-        access.canSend ? { retry(turn) } : nil
-    }
-
-    private func editing(_ turn: AskTurn) -> (() -> Void)? {
-        busy || turn.tackles != nil ? nil : { edit(turn.words) }
-    }
-
     private func edit(_ words: String) {
         guard !busy else { return }
         dictation.stop()
@@ -382,7 +386,7 @@ extension AskView {
                 while let step = try await talk.nextUnlessCancelled() {
                     guard hostEpoch == epoch, turns.indices.contains(index) else { break }
                     currentOutbox.movedOn()
-                    turns[index].steps.append(step)
+                    turns[index].append(step)
                 }
             } catch {
                 if hostEpoch == epoch { turns[index].stopped = .current(error) }

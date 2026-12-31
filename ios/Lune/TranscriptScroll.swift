@@ -8,7 +8,7 @@ struct ScrollFollow: Equatable {
 
     init(lastTurn: AskTurn?, waiting: Bool) {
         turnID = lastTurn?.id
-        stepCount = lastTurn?.steps.count ?? 0
+        stepCount = lastTurn?.renderedSteps.count ?? 0
         stopped = lastTurn?.stopped
         self.waiting = waiting
     }

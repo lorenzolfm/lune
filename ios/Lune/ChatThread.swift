@@ -211,7 +211,7 @@ final class ChatThread: Identifiable {
         var completed = false
         do {
             while let step = try await accepted.nextUnlessCancelled() {
-                turns[index].steps.append(step)
+                turns[index].append(step)
             }
             completed = !Task.isCancelled
         } catch {
@@ -228,8 +228,8 @@ final class ChatThread: Identifiable {
         for turn in turns.suffix(Self.turnsMax).reversed() {
             remaining -= turn.words.utf8.count
             remaining -= turn.failed?.utf8.count ?? 0
-            for step in turn.steps {
-                if case .said(let text) = step {
+            for step in turn.renderedSteps {
+                if case .said(let text, _) = step.content {
                     remaining -= text.utf8.count
                 }
             }

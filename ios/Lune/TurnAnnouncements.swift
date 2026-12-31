@@ -83,7 +83,7 @@ struct TurnAnnouncementKey: Equatable {
 
     init(_ turn: AskTurn?) {
         turnID = turn?.id
-        stepCount = turn?.steps.count ?? 0
+        stepCount = turn?.renderedSteps.count ?? 0
         stopped = turn?.stopped
     }
 
@@ -117,7 +117,7 @@ extension AskTurn {
         let sameTurn = before.turnID == id
         let heardSteps = sameTurn ? before.stepCount : 0
         let heardStopped = sameTurn ? before.stopped : nil
-        let news = steps.dropFirst(heardSteps).compactMap(\.spoken)
+        let news = renderedSteps.dropFirst(heardSteps).compactMap { $0.rawStep.spoken }
         guard let stopped, stopped != heardStopped else { return news }
         return news + [stopped.spoken]
     }

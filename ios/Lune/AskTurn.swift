@@ -11,16 +11,136 @@ enum TurnStop: Equatable {
     }
 }
 
+enum StepMarkdown {
+    static func parse(_ text: String) -> AttributedString {
+        parse(text) { markdown, options in
+            try AttributedString(markdown: markdown, options: options)
+        }
+    }
+
+    static func parse(
+        _ text: String,
+        using parser: (String, AttributedString.MarkdownParsingOptions) throws -> AttributedString
+    ) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? parser(text, options)) ?? AttributedString(text)
+    }
+}
+
+struct TurnStep: Identifiable, Equatable {
+    enum Content: Equatable {
+        case said(text: String, rendered: AttributedString)
+        case ran(id: String, command: String)
+        case denied(id: String)
+    }
+
+    let id: Int
+    let content: Content
+
+    init(
+        id: Int,
+        step: Step,
+        parseMarkdown: (String) -> AttributedString = StepMarkdown.parse
+    ) {
+        self.id = id
+        switch step {
+        case .said(let text):
+            self.content = .said(text: text, rendered: parseMarkdown(text))
+        case .ran(let stepID, let command):
+            self.content = .ran(id: stepID, command: command)
+        case .denied(let stepID):
+            self.content = .denied(id: stepID)
+        }
+    }
+
+    var rawStep: Step {
+        switch content {
+        case .said(let text, _):
+            .said(text: text)
+        case .ran(let stepID, let command):
+            .ran(id: stepID, command: command)
+        case .denied(let stepID):
+            .denied(id: stepID)
+        }
+    }
+}
+
 struct AskTurn: Identifiable, Equatable {
-    let id = UUID()
+    let id: UUID
     let words: String
     var tackles: Marked?
-    var steps: [Step] = []
+    private(set) var renderedSteps: [TurnStep]
     var stopped: TurnStop?
+
+    init(
+        words: String,
+        tackles: Marked? = nil,
+        steps: [Step] = [],
+        stopped: TurnStop? = nil,
+        parseMarkdown: (String) -> AttributedString = StepMarkdown.parse
+    ) {
+        self.id = UUID()
+        self.words = words
+        self.tackles = tackles
+        self.renderedSteps = steps.enumerated().map { index, step in
+            TurnStep(id: index, step: step, parseMarkdown: parseMarkdown)
+        }
+        self.stopped = stopped
+    }
+
+    var steps: [Step] {
+        get { renderedSteps.map(\.rawStep) }
+        set { syncRenderedSteps(to: newValue) }
+    }
 
     var failed: String? {
         guard case .failed(let why)? = stopped else { return nil }
         return why
+    }
+
+    mutating func append(
+        _ step: Step,
+        parseMarkdown: (String) -> AttributedString = StepMarkdown.parse
+    ) {
+        renderedSteps.append(
+            TurnStep(id: renderedSteps.count, step: step, parseMarkdown: parseMarkdown))
+    }
+
+    private mutating func syncRenderedSteps(
+        to newSteps: [Step],
+        parseMarkdown: (String) -> AttributedString = StepMarkdown.parse
+    ) {
+        var prefix = 0
+        let limit = min(renderedSteps.count, newSteps.count)
+        while prefix < limit && renderedSteps[prefix].rawStep == newSteps[prefix] {
+            prefix += 1
+        }
+        if prefix < renderedSteps.count {
+            renderedSteps.removeSubrange(prefix...)
+        }
+        for index in prefix..<newSteps.count {
+            renderedSteps.append(
+                TurnStep(id: index, step: newSteps[index], parseMarkdown: parseMarkdown))
+        }
+    }
+}
+
+nonisolated struct TurnActions: Sendable {
+    let retry: @MainActor (AskTurn) -> Void
+    let edit: @MainActor (String) -> Void
+
+    static let none = TurnActions(retry: { _ in }, edit: { _ in })
+}
+
+nonisolated private struct TurnActionsKey: EnvironmentKey {
+    static let defaultValue = TurnActions.none
+}
+
+extension EnvironmentValues {
+    nonisolated var turnActions: TurnActions {
+        get { self[TurnActionsKey.self] }
+        set { self[TurnActionsKey.self] = newValue }
     }
 }
 
@@ -94,18 +214,39 @@ struct TurnStopNotice: View {
     }
 }
 
-struct TurnSection: View {
+struct TurnStopActionsNotice: View {
+    let stopped: TurnStop
     let turn: AskTurn
-    var retry: (() -> Void)?
-    var edit: (() -> Void)?
+    let canRetry: Bool
+    let canEdit: Bool
+    @Environment(\.turnActions) private var turnActions
+
+    var body: some View {
+        TurnStopNotice(
+            stopped: stopped,
+            retry: canRetry ? { turnActions.retry(turn) } : nil,
+            edit: canEdit ? { turnActions.edit(turn.words) } : nil
+        )
+    }
+}
+
+struct TurnSection: View, Equatable {
+    let turn: AskTurn
+    var canRetry = false
+    var canEdit = false
 
     var body: some View {
         Section {
-            ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                StepRow(step: step)
+            ForEach(turn.renderedSteps) { step in
+                StepRow(step: step).equatable()
             }
             if let stopped = turn.stopped {
-                TurnStopNotice(stopped: stopped, retry: retry, edit: edit)
+                TurnStopActionsNotice(
+                    stopped: stopped,
+                    turn: turn,
+                    canRetry: canRetry,
+                    canEdit: canEdit
+                )
             }
         } header: {
             Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
@@ -113,13 +254,13 @@ struct TurnSection: View {
     }
 }
 
-struct StepRow: View {
-    let step: Step
+struct StepRow: View, Equatable {
+    let step: TurnStep
 
     var body: some View {
-        switch step {
-        case .said(let text):
-            Text(LocalizedStringKey(text)).textSelection(.enabled)
+        switch step.content {
+        case .said(_, let rendered):
+            Text(rendered).textSelection(.enabled)
         case .ran(_, let command):
             Text("$ \(command)")
                 .font(.system(.caption, design: .monospaced))

@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import Testing
 
@@ -237,5 +238,109 @@ struct AskTurnTests {
 
         #expect(AskConfirmation.close.valid(for: "alpha", in: [alpha]) == .close)
         #expect(AskConfirmation.close.valid(for: nil, in: []) == .close)
+    }
+
+    @Test func appendingStepsParsesEachSaidStepOnceAndFallsBackOnMalformedMarkdown() throws {
+        var turn = AskTurn(words: "stream")
+        var parseCount = 0
+
+        for index in 0..<20 {
+            turn.append(.said(text: "Step **\(index)** with `code`\nline")) { text in
+                parseCount += 1
+                return StepMarkdown.parse(text)
+            }
+        }
+        turn.append(.ran(id: "r1", command: "ls -la")) { text in
+            parseCount += 1
+            return StepMarkdown.parse(text)
+        }
+        turn.append(.denied(id: "d1")) { text in
+            parseCount += 1
+            return StepMarkdown.parse(text)
+        }
+
+        #expect(parseCount == 20)
+        #expect(turn.renderedSteps.count == 22)
+        #expect(turn.renderedSteps.map(\.id) == Array(0..<22))
+
+        let first = try #require(turn.renderedSteps.first)
+        guard case .said(let rawText, let rendered) = first.content else {
+            Issue.record("expected .said content for first step")
+            return
+        }
+        #expect(rawText == "Step **0** with `code`\nline")
+        #expect(String(rendered.characters) == "Step 0 with code\nline")
+
+        let malformed = "**unclosed [link(https://example.com"
+        #expect(String(StepMarkdown.parse(malformed).characters) == malformed)
+
+        var receivedSyntax: AttributedString.MarkdownParsingOptions.InterpretedSyntax?
+        let fallback = StepMarkdown.parse("plain **fallback**") { _, options in
+            receivedSyntax = options.interpretedSyntax
+            throw Unreached()
+        }
+        #expect(receivedSyntax == .inlineOnlyPreservingWhitespace)
+        #expect(fallback == AttributedString("plain **fallback**"))
+    }
+
+    @Test func chatExchangeTurnSectionAndStepRowEqualityReflectOnlyVisibleState() throws {
+        let completed = AskTurn(words: "earlier", steps: [.said(text: "Done **now**")])
+        var active = AskTurn(words: "current")
+
+        let exchangeBefore = ChatExchange(
+            turn: completed, harness: .claudeCode, canRetry: false, canEdit: true)
+        let sectionBefore = TurnSection(turn: completed, canRetry: false, canEdit: true)
+
+        active.append(.said(text: "streaming"))
+
+        let exchangeAfter = ChatExchange(
+            turn: completed, harness: .claudeCode, canRetry: false, canEdit: true)
+        let sectionAfter = TurnSection(turn: completed, canRetry: false, canEdit: true)
+
+        #expect(exchangeBefore == exchangeAfter)
+        #expect(sectionBefore == sectionAfter)
+        #expect(
+            exchangeBefore
+                != ChatExchange(
+                    turn: completed, harness: .codex, canRetry: false, canEdit: true))
+        #expect(
+            exchangeBefore
+                != ChatExchange(
+                    turn: completed, harness: .claudeCode, canRetry: true, canEdit: true))
+        #expect(
+            exchangeBefore
+                != ChatExchange(
+                    turn: completed, harness: .claudeCode, canRetry: false, canEdit: false))
+        #expect(
+            exchangeBefore
+                != ChatExchange(
+                    turn: active, harness: .claudeCode, canRetry: false, canEdit: true))
+        #expect(sectionBefore != TurnSection(turn: completed, canRetry: true, canEdit: true))
+        #expect(sectionBefore != TurnSection(turn: completed, canRetry: false, canEdit: false))
+        #expect(sectionBefore != TurnSection(turn: active, canRetry: false, canEdit: true))
+
+        let firstStep = try #require(completed.renderedSteps.first)
+        let activeStep = try #require(active.renderedSteps.first)
+        #expect(StepRow(step: firstStep) == StepRow(step: firstStep))
+        #expect(StepRow(step: firstStep) != StepRow(step: activeStep))
+    }
+
+    @Test func turnActionsRoutesRetryAndEditHandlers() {
+        let turn = AskTurn(words: "retry me", stopped: .failed("offline"))
+        TurnActions.none.retry(turn)
+        TurnActions.none.edit(turn.words)
+
+        var retried: [UUID] = []
+        var edited: [String] = []
+        let actions = TurnActions(
+            retry: { retried.append($0.id) },
+            edit: { edited.append($0) }
+        )
+
+        actions.retry(turn)
+        actions.edit(turn.words)
+
+        #expect(retried == [turn.id])
+        #expect(edited == ["retry me"])
     }
 }
