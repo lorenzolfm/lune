@@ -79,26 +79,24 @@ struct ProjectView: View {
                     }
                 }
                 ForEach(project.holds.worktrees, id: \.id) { worktree in
+                    let busy = worktreeBusy(for: worktree)
                     Section {
                         ForEach(worktree.views, id: \.id) { view in
                             ViewRow(view: view, failed: $failed)
                         }
-                        if worktree.views.isEmpty {
-                            ContentUnavailableView(
-                                "No views listed",
-                                systemImage: "rectangle.on.rectangle.slash",
-                                description: Text(
-                                    "Start an agent or open a terminal in this worktree."))
+                        if let emptyState = WorktreeEmptyState(
+                            worktree: worktree, reached: reached, busy: busy)
+                        {
+                            WorktreeEmptyStateView(
+                                state: emptyState,
+                                ask: { ask(in: worktree) },
+                                startFlow: { performFlow($0.action, in: worktree) })
                         }
                     } header: {
                         WorktreeHeader(
                             worktree: worktree,
-                            ask: {
-                                asking = AskPlace(
-                                    machine: seat.machine, target: .folder(worktree.folder),
-                                    title: worktree.name)
-                            },
-                            busy: worktreeBusy(for: worktree),
+                            ask: { ask(in: worktree) },
+                            busy: busy,
                             reached: reached,
                             performFlow: { performFlow($0, in: worktree) },
                             close: { confirmClose(worktree) })
@@ -124,7 +122,7 @@ struct ProjectView: View {
         }
         .navigationTitle(project?.tag.name ?? "Project")
         .toolbar {
-            if let project {
+            if let project, Self.allowsStartMenu(for: project) {
                 Menu("Start", systemImage: "plus") {
                     Button("New agent", systemImage: "sparkles") { startingAgent = true }
                     Button("Tackle issues and pulls", systemImage: "checklist") {
@@ -184,6 +182,14 @@ struct ProjectView: View {
 }
 
 extension ProjectView {
+    private func ask(in worktree: Worktree) {
+        assert(!seat.machine.isEmpty, "project seat machine must not be empty")
+        assert(!worktree.folder.isEmpty, "worktree folder must not be empty")
+        guard worktreeBusy(for: worktree) != .closing else { return }
+        asking = AskPlace(
+            machine: seat.machine, target: .folder(worktree.folder), title: worktree.name)
+    }
+
     private func confirmClose(_ worktree: Worktree) {
         guard worktreeBusy(for: worktree) == nil, luned.isMachineReached(seat.machine) else {
             return
@@ -309,6 +315,10 @@ extension ProjectView {
         return Self.worktreeBusy(closing: isClosing, flowBusy: isFlowBusy)
     }
 
+    static func allowsStartMenu(for project: Project) -> Bool {
+        !project.missing
+    }
+
     static func statusAnnouncement(for project: Project?) -> Spoken? {
         guard let project else {
             return Spoken(copyText(key: .projectUnavailable).summary, .high)
@@ -345,6 +355,9 @@ extension ProjectView {
         assert(
             project.holds.worktrees.isEmpty,
             "empty state must not render when worktrees are present")
+        assert(
+            state.allowsStartActions == Self.allowsStartMenu(for: project),
+            "empty state and toolbar start actions must agree")
         return state
     }
 
@@ -360,41 +373,5 @@ extension ProjectView {
 
     private var queuedShown: Binding<Bool> {
         Binding(get: { queuedFlow != nil }, set: { if !$0 { queuedFlow = nil } })
-    }
-}
-
-enum ProjectEmptyState: Equatable {
-    case noWorktrees
-    case noOpenWorktrees
-    case missingFolder
-
-    var title: String {
-        switch self {
-        case .noWorktrees: "No worktrees yet"
-        case .noOpenWorktrees: "No open worktrees"
-        case .missingFolder: "Project folder missing"
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .noWorktrees, .noOpenWorktrees: "arrow.triangle.branch"
-        case .missingFolder: "folder.badge.questionmark"
-        }
-    }
-
-    var description: String {
-        switch self {
-        case .noWorktrees, .noOpenWorktrees:
-            "Start a new agent or tackle open issues and pull requests."
-        case .missingFolder: "The project folder is missing on this machine."
-        }
-    }
-
-    var allowsStartActions: Bool {
-        switch self {
-        case .noWorktrees, .noOpenWorktrees: true
-        case .missingFolder: false
-        }
     }
 }

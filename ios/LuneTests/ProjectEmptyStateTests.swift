@@ -112,6 +112,46 @@ struct ProjectEmptyStateTests {
         #expect(ProjectView.emptyState(for: healthyEmpty, reached: false) == nil)
     }
 
+    @Test func gatesStartMenuOnProjectFolderPresence() {
+        let healthyEmpty = sampleProject(id: 1, name: "lune", worktrees: [])
+        let healthyWithWorktree = sampleProject(
+            id: 2, name: "lune", worktrees: [sampleWorktree(id: 10, name: "wt")])
+        let healthyFolder = sampleProject(
+            id: 3, name: "notes", worktrees: [],
+            folderWorktree: sampleWorktree(id: 11, name: "notes", views: []))
+        let missingEmpty = makeProject(
+            id: 4,
+            name: "lune",
+            missing: true,
+            holds: .clone(worktrees: [], unopened: .listed(subfolders: [])))
+        let missingWithWorktree = makeProject(
+            id: 5,
+            name: "lune",
+            missing: true,
+            holds: .clone(
+                worktrees: [sampleWorktree(id: 12, name: "wt")],
+                unopened: .listed(subfolders: [])))
+        let missingWithOrchestrator = makeProject(
+            id: 6,
+            name: "lune",
+            missing: true,
+            orchestrator: samplePinnedOrchestrator(view: sampleView()),
+            holds: .clone(worktrees: [], unopened: .listed(subfolders: [])))
+        let missingFolder = makeProject(
+            id: 7,
+            name: "notes",
+            missing: true,
+            holds: .folder(worktree: sampleWorktree(id: 13, name: "notes", views: [])))
+
+        #expect(ProjectView.allowsStartMenu(for: healthyEmpty))
+        #expect(ProjectView.allowsStartMenu(for: healthyWithWorktree))
+        #expect(ProjectView.allowsStartMenu(for: healthyFolder))
+        #expect(!ProjectView.allowsStartMenu(for: missingEmpty))
+        #expect(!ProjectView.allowsStartMenu(for: missingWithWorktree))
+        #expect(!ProjectView.allowsStartMenu(for: missingWithOrchestrator))
+        #expect(!ProjectView.allowsStartMenu(for: missingFolder))
+    }
+
     private func makeProject(
         id: UInt64,
         name: String,
@@ -125,6 +165,127 @@ struct ProjectEmptyStateTests {
             missing: missing,
             orchestrator: orchestrator,
             holds: holds,
+            tally: Tally(waiting: 0, dots: 0, busy: 0))
+    }
+}
+
+@MainActor
+struct WorktreeEmptyStateTests {
+    @Test func derivesWorktreeEmptyStateCopyFromFlowStartability() throws {
+        let populated = sampleWorktree(id: 0, name: "busy", views: [sampleView()])
+        #expect(WorktreeEmptyState(worktree: populated, reached: true, busy: nil) == nil)
+
+        let idle = try #require(
+            WorktreeEmptyState(
+                worktree: sampleWorktree(id: 1, name: "feat"), reached: true, busy: nil))
+        #expect(idle == .askAndStartFlow(.enabled))
+        #expect(idle.title == "No views listed")
+        #expect(idle.systemImage == "rectangle.on.rectangle.slash")
+        #expect(idle.description == "Ask an agent in this worktree or start a PR flow.")
+        #expect(idle.canAsk)
+        #expect(idle.startFlow == .enabled)
+
+        let merged = try #require(
+            WorktreeEmptyState(
+                worktree: makeWorktree(
+                    id: 2, flow: .active(flow: sampleFlowEntry(state: .merged).flow)),
+                reached: true,
+                busy: nil))
+        #expect(merged == .askAndStartFlow(.enabled))
+        #expect(merged.description == "Ask an agent in this worktree or start a PR flow.")
+
+        let running = try #require(
+            WorktreeEmptyState(
+                worktree: makeWorktree(
+                    id: 3, flow: .active(flow: sampleFlowEntry(state: .running).flow)),
+                reached: true,
+                busy: nil))
+        #expect(running == .askOnly(canAsk: true))
+        #expect(running.description == "Ask an agent in this worktree.")
+        #expect(running.startFlow == nil)
+
+        let unread = try #require(
+            WorktreeEmptyState(
+                worktree: makeWorktree(id: 4, flow: .unread(why: "flow unreadable")),
+                reached: true,
+                busy: nil))
+        #expect(unread == .askOnly(canAsk: true))
+        #expect(unread.description == "Ask an agent in this worktree.")
+        #expect(unread.startFlow == nil)
+    }
+
+    @Test func matchesWorktreeHeaderDisableRulesOnEmptyWorktreeState() throws {
+        let startable = makeWorktree(id: 1, flow: .none)
+        let running = makeWorktree(
+            id: 2, flow: .active(flow: sampleFlowEntry(state: .running).flow))
+
+        let offline = try #require(
+            WorktreeEmptyState(worktree: startable, reached: false, busy: nil))
+        #expect(offline == .askAndStartFlow(.disabled(canAsk: true)))
+        #expect(offline.canAsk)
+        #expect(offline.startFlow?.isEnabled == false)
+
+        let updating = try #require(
+            WorktreeEmptyState(worktree: startable, reached: true, busy: .updatingFlow))
+        #expect(updating == .askAndStartFlow(.disabled(canAsk: true)))
+        #expect(updating.canAsk)
+        #expect(updating.startFlow?.isEnabled == false)
+
+        let closing = try #require(
+            WorktreeEmptyState(worktree: startable, reached: true, busy: .closing))
+        #expect(closing == .askAndStartFlow(.disabled(canAsk: false)))
+        #expect(!closing.canAsk)
+        #expect(closing.startFlow?.isEnabled == false)
+
+        let updatingActiveFlow = try #require(
+            WorktreeEmptyState(worktree: running, reached: true, busy: .updatingFlow))
+        #expect(updatingActiveFlow == .askOnly(canAsk: true))
+        #expect(updatingActiveFlow.canAsk)
+        #expect(updatingActiveFlow.startFlow == nil)
+
+        let closingOffline = try #require(
+            WorktreeEmptyState(worktree: running, reached: false, busy: .closing))
+        #expect(closingOffline == .askOnly(canAsk: false))
+        #expect(!closingOffline.canAsk)
+        #expect(closingOffline.startFlow == nil)
+    }
+
+    @Test func mapsStartFlowChoicesToProjectFlowActions() {
+        switch StartFlowChoice.auto.action {
+        case .start(let interactive, let landHold):
+            #expect(!interactive)
+            #expect(landHold == .unheld)
+        case .startHeld, .control, .editHold, .clearHold, .moveFlow, .clearStartAfter:
+            Issue.record("auto choice must map to .start(interactive: false, landHold: .unheld)")
+        }
+
+        switch StartFlowChoice.interactive.action {
+        case .start(let interactive, let landHold):
+            #expect(interactive)
+            #expect(landHold == .unheld)
+        case .startHeld, .control, .editHold, .clearHold, .moveFlow, .clearStartAfter:
+            Issue.record(
+                "interactive choice must map to .start(interactive: true, landHold: .unheld)")
+        }
+
+        switch StartFlowChoice.held.action {
+        case .startHeld:
+            break
+        case .start, .control, .editHold, .clearHold, .moveFlow, .clearStartAfter:
+            Issue.record("held choice must map to .startHeld")
+        }
+    }
+
+    private func makeWorktree(id: UInt64, flow: WorktreeFlow) -> Worktree {
+        Worktree(
+            id: id,
+            name: "wt-\(id)",
+            renamed: false,
+            folder: "/tmp/wt-\(id)",
+            checkout: nil,
+            seen: .working,
+            views: [],
+            flow: flow,
             tally: Tally(waiting: 0, dots: 0, busy: 0))
     }
 }

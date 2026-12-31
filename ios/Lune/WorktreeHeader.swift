@@ -1,6 +1,40 @@
 import LunePhone
 import SwiftUI
 
+enum StartFlowChoice: Equatable {
+    case auto
+    case interactive
+    case held
+
+    var action: ProjectFlowAction {
+        switch self {
+        case .auto: .start(interactive: false)
+        case .interactive: .start(interactive: true)
+        case .held: .startHeld
+        }
+    }
+}
+
+struct StartFlowMenuButtons: View {
+    let isEnabled: Bool
+    let start: (StartFlowChoice) -> Void
+
+    var body: some View {
+        Button("Start PR flow (auto)", systemImage: "bolt") {
+            start(.auto)
+        }
+        .disabled(!isEnabled)
+        Button("Start PR flow (interactive)", systemImage: "play.circle") {
+            start(.interactive)
+        }
+        .disabled(!isEnabled)
+        Button("Start PR flow (held)…", systemImage: "hand.raised") {
+            start(.held)
+        }
+        .disabled(!isEnabled)
+    }
+}
+
 enum ProjectFlowAction {
     case start(interactive: Bool, landHold: LandHold = .unheld)
     case startHeld
@@ -168,18 +202,9 @@ struct WorktreeHeader: View {
             }
             if worktree.flow.canStartNew {
                 Section("Flow") {
-                    Button("Start PR flow (auto)", systemImage: "bolt") {
-                        performFlow(.start(interactive: false))
+                    StartFlowMenuButtons(isEnabled: !actionsDisabled) {
+                        performFlow($0.action)
                     }
-                    .disabled(actionsDisabled)
-                    Button("Start PR flow (interactive)", systemImage: "play.circle") {
-                        performFlow(.start(interactive: true))
-                    }
-                    .disabled(actionsDisabled)
-                    Button("Start PR flow (held)…", systemImage: "hand.raised") {
-                        performFlow(.startHeld)
-                    }
-                    .disabled(actionsDisabled)
                 }
             }
             Button("Ask here", systemImage: "bubble.left", action: ask)
