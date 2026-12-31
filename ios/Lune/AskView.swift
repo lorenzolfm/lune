@@ -25,10 +25,10 @@ struct AskView: View {
     @State private var confirmation: AskConfirmation?
     @State private var listener = AskListener()
     @State private var surface = UUID()
-    @State private var awayFromEnd = false
     @FocusState private var typing: Bool
 
     var body: some View {
+        let follow = ScrollFollow(lastTurn: turns.last, waiting: waiting)
         MoonList {
             if place.isTalk {
                 TalkBriefContent(status: briefStatus, retry: retryBrief)
@@ -42,14 +42,15 @@ struct AskView: View {
             if waiting {
                 LabeledProgressView("Waiting for Claude")
             }
-            TranscriptListEndAnchor()
+            if follow.hasTurn {
+                TranscriptScroll.endAnchor
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets())
+            }
         }
-        .transcriptScroll(
-            follow: ScrollFollow(lastTurn: turns.last, waiting: waiting),
-            initialAnchor: TranscriptScroll.initialAnchor(
-                isTalk: place.isTalk, hasTurns: !turns.isEmpty),
-            awayFromEnd: $awayFromEnd
-        )
+        .environment(\.defaultMinListRowHeight, 0)
+        .transcriptScroll(follow: follow, isTalk: place.isTalk)
         .id(hostEpoch)
         .announceTalkBrief(
             briefStatus, gate: briefAnnouncement, isTalk: place.isTalk,
@@ -202,9 +203,7 @@ extension AskView {
         briefStatus = BriefStatus.initial(for: talkPollKey)
         conversation = nil
         turns = []
-        awayFromEnd = false
         assert(turns.isEmpty, "turns must be cleared on host change")
-        assert(!awayFromEnd, "scrollback state must be cleared on host change")
         assert(asking == nil, "asking must be cleared on host change")
         assert(confirmation == nil, "confirmation must be cleared on host change")
         assert(!outbox.locked, "new outbox must start unlocked")

@@ -15,49 +15,42 @@ struct ScrollFollow: Equatable {
 
     var hasTurn: Bool { turnID != nil }
 
+    func initialAnchor(isTalk: Bool) -> UnitPoint {
+        isTalk && !hasTurn ? .top : .bottom
+    }
+
+    func showsJumpButton(awayFromEnd: Bool) -> Bool {
+        hasTurn && awayFromEnd
+    }
+
     func shouldScroll(from previous: Self, awayFromEnd: Bool) -> Bool {
-        guard turnID != nil else { return false }
+        guard hasTurn else { return false }
         if turnID != previous.turnID { return true }
         return !awayFromEnd && self != previous
     }
 }
 
 enum TranscriptScroll {
-    static let endID = "end"
-    static let awayThreshold: CGFloat = 100
+    fileprivate static let endID = "end"
+    private static let awayThreshold: CGFloat = 100
 
-    static func initialAnchor(isTalk: Bool, hasTurns: Bool) -> UnitPoint {
-        isTalk && !hasTurns ? .top : .bottom
-    }
-
-    static func isAwayFromEnd(contentHeight: CGFloat, visibleMaxY: CGFloat) -> Bool {
-        contentHeight - visibleMaxY > awayThreshold
-    }
-
-    static func showsJumpButton(awayFromEnd: Bool, hasTurns: Bool) -> Bool {
-        awayFromEnd && hasTurns
-    }
-}
-
-struct TranscriptEndAnchor: View {
-    var body: some View {
+    static var endAnchor: some View {
         Color.clear
             .frame(height: 1)
-            .id(TranscriptScroll.endID)
             .accessibilityHidden(true)
+            .id(endID)
+    }
+
+    static func isAwayFromEnd(_ geometry: ScrollGeometry) -> Bool {
+        let insets = geometry.contentInsets
+        let height = geometry.containerSize.height - insets.top - insets.bottom
+        guard height > 0 else { return false }
+        let top = max(0, geometry.contentOffset.y + insets.top)
+        return geometry.contentSize.height - (top + height) > awayThreshold
     }
 }
 
-struct TranscriptListEndAnchor: View {
-    var body: some View {
-        TranscriptEndAnchor()
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets())
-    }
-}
-
-struct LatestMessageButton: View {
+private struct LatestMessageButton: View {
     let action: () -> Void
 
     var body: some View {
@@ -73,13 +66,13 @@ struct LatestMessageButton: View {
 
 private struct TranscriptScrollModifier: ViewModifier {
     let follow: ScrollFollow
-    let initialAnchor: UnitPoint
-    @Binding var awayFromEnd: Bool
+    let isTalk: Bool
+    @State private var awayFromEnd = false
 
     func body(content: Content) -> some View {
         ScrollViewReader { reader in
             content
-                .defaultScrollAnchor(initialAnchor, for: .initialOffset)
+                .defaultScrollAnchor(follow.initialAnchor(isTalk: isTalk), for: .initialOffset)
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: follow) { old, new in
                     if new.shouldScroll(from: old, awayFromEnd: awayFromEnd) {
@@ -87,21 +80,14 @@ private struct TranscriptScrollModifier: ViewModifier {
                     }
                 }
                 .onScrollGeometryChange(for: Bool.self) { geometry in
-                    TranscriptScroll.isAwayFromEnd(
-                        contentHeight: geometry.contentSize.height,
-                        visibleMaxY: geometry.visibleRect.maxY
-                    )
+                    TranscriptScroll.isAwayFromEnd(geometry)
                 } action: { _, far in
                     awayFromEnd = far
                 }
                 .overlay(alignment: .bottom) {
-                    if TranscriptScroll.showsJumpButton(
-                        awayFromEnd: awayFromEnd, hasTurns: follow.hasTurn
-                    ) {
+                    if follow.showsJumpButton(awayFromEnd: awayFromEnd) {
                         LatestMessageButton {
-                            withAnimation {
-                                reader.scrollTo(TranscriptScroll.endID, anchor: .bottom)
-                            }
+                            reader.scrollTo(TranscriptScroll.endID, anchor: .bottom)
                         }
                     }
                 }
@@ -110,17 +96,7 @@ private struct TranscriptScrollModifier: ViewModifier {
 }
 
 extension View {
-    func transcriptScroll(
-        follow: ScrollFollow,
-        initialAnchor: UnitPoint = .bottom,
-        awayFromEnd: Binding<Bool>
-    ) -> some View {
-        modifier(
-            TranscriptScrollModifier(
-                follow: follow,
-                initialAnchor: initialAnchor,
-                awayFromEnd: awayFromEnd
-            )
-        )
+    func transcriptScroll(follow: ScrollFollow, isTalk: Bool = false) -> some View {
+        modifier(TranscriptScrollModifier(follow: follow, isTalk: isTalk))
     }
 }

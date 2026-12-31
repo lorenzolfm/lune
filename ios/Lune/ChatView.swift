@@ -134,7 +134,6 @@ private struct ChatTranscript: View {
     @Environment(\.scenePhase) private var phase
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
-    @State private var awayFromEnd = false
     @State private var pendingEdit: String?
     @State private var pendingQueuedEdit: QueuedPrompt?
     @State private var surface = UUID()
@@ -158,14 +157,13 @@ private struct ChatTranscript: View {
                     LabeledProgressView("Waiting for \(thread.harness.title)")
                         .foregroundStyle(Palette.mute)
                 }
-                TranscriptEndAnchor()
+                TranscriptScroll.endAnchor
             }
             .padding(.horizontal, 18)
             .padding(.top, 16)
         }
         .transcriptScroll(
-            follow: ScrollFollow(lastTurn: thread.turns.last, waiting: thread.waiting),
-            awayFromEnd: $awayFromEnd
+            follow: ScrollFollow(lastTurn: thread.turns.last, waiting: thread.waiting)
         )
         .simultaneousGesture(
             TapGesture().onEnded { _ in typing = false },
