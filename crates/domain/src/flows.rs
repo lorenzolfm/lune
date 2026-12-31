@@ -30214,4 +30214,233 @@ mod tests {
         assert_eq!(handoff.from(), FlowHarness::Antigravity);
         assert_eq!(handoff.session_id().map(SessionId::as_str), Some("agy-1"));
     }
+
+    #[test]
+    fn batch_waiting_pr_waits_for_head_and_ci_settle_and_pauses_on_blocked_or_unstable() {
+        const STACKED_AT_SECS: u64 = 1040;
+
+        let pr_url = |id: u64| {
+            PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
+        };
+        let snap = |id, head, state, merge_state, passed| PrSnapshot {
+            url: pr_url(id),
+            ..pr(head, state, Mergeable::Mergeable, merge_state, 0, 0, passed)
+        };
+        let assert_waiting = |registry: &FlowRegistry| {
+            assert!(matches!(
+                registry.get(wt(1)).unwrap().phase(),
+                FlowPhase::Landing(LandState::WaitingBatchPr { expected_head, pushed_at_secs: STACKED_AT_SECS, .. })
+                    if *expected_head == oid('e')
+            ));
+            assert!(matches!(
+                registry.get(wt(2)).unwrap().phase(),
+                FlowPhase::Landing(LandState::InBatch { leader, .. }) if *leader == wt(1)
+            ));
+            registry.validate().unwrap();
+        };
+        let waiting_batch = || {
+            let mut registry = FlowRegistry::default();
+            landing_in(&mut registry, 99, FlowMode::Unattended, 'f');
+            assert_eq!(
+                polled(
+                    &mut registry,
+                    99,
+                    snap(99, 'f', PrState::Open, MergeStateStatus::Behind, 3),
+                    1010,
+                ),
+                rebases(99)
+            );
+            landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+            assert_eq!(
+                polled(
+                    &mut registry,
+                    1,
+                    snap(1, 'a', PrState::Open, MergeStateStatus::Behind, 3),
+                    1015,
+                ),
+                vec![]
+            );
+            landing_in(&mut registry, 2, FlowMode::Unattended, 'b');
+            assert_eq!(
+                polled(
+                    &mut registry,
+                    2,
+                    snap(2, 'b', PrState::Open, MergeStateStatus::Behind, 3),
+                    1020,
+                ),
+                vec![]
+            );
+            registry.control(wt(99), FlowControl::Abort, 1025).unwrap();
+            let stack_effects = polled(
+                &mut registry,
+                1,
+                snap(1, 'a', PrState::Open, MergeStateStatus::Behind, 3),
+                1030,
+            );
+            assert!(
+                matches!(
+                    stack_effects.as_slice(),
+                    [FlowEffect::StackBatch { worktree, riders, .. }]
+                        if *worktree == wt(1)
+                            && riders.len() == 1
+                            && riders[0].worktree == wt(2)
+                ),
+                "{stack_effects:?}"
+            );
+            let stacked_effects = registry.handle(
+                wt(1),
+                FlowEvent::BatchStacked {
+                    outcome: BatchStackOutcome::Stacked {
+                        leader_checkout: checkout(1),
+                        stack_head: oid('e'),
+                        included: vec![stacked(2, pr_url(2))],
+                        excluded: Vec::new(),
+                    },
+                    now_secs: STACKED_AT_SECS,
+                },
+                STACKED_AT_SECS,
+            );
+            assert_eq!(
+                stacked_effects,
+                vec![FlowEffect::PollPr { worktree: wt(1) }]
+            );
+            assert_waiting(&registry);
+            registry
+        };
+
+        let mut registry = waiting_batch();
+        assert_eq!(
+            polled(
+                &mut registry,
+                1,
+                snap(1, 'a', PrState::Open, MergeStateStatus::Clean, 0),
+                STACKED_AT_SECS + 5,
+            ),
+            vec![]
+        );
+        assert_waiting(&registry);
+
+        assert_eq!(
+            polled(
+                &mut registry,
+                1,
+                snap(1, 'e', PrState::Open, MergeStateStatus::Clean, 0),
+                STACKED_AT_SECS + CI_SETTLE_SECS_DEFAULT - 1,
+            ),
+            vec![]
+        );
+        assert_waiting(&registry);
+
+        assert_eq!(
+            polled(
+                &mut registry,
+                1,
+                snap(1, 'e', PrState::Open, MergeStateStatus::Clean, 0),
+                STACKED_AT_SECS + CI_SETTLE_SECS_DEFAULT,
+            ),
+            vec![FlowEffect::MergeBatch {
+                worktree: wt(1),
+                pr_url: pr_url(1),
+                merge_method: MergeMethod::Squash,
+                expected_head: oid('e'),
+                riders: vec![StackedMember {
+                    worktree: wt(2),
+                    pr: pr_url(2)
+                }],
+            }]
+        );
+        assert!(matches!(
+            registry.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::MergingBatch { .. })
+        ));
+        registry.validate().unwrap();
+
+        let assert_paused =
+            |registry: &FlowRegistry, effects: &[FlowEffect], expected_reason: PauseReason| {
+                assert!(
+                    matches!(
+                        effects,
+                        [FlowEffect::Alert { worktree, about: Alerted::Paused(reason), .. }]
+                            if *worktree == wt(1) && *reason == expected_reason
+                    ),
+                    "{effects:?}"
+                );
+                assert!(matches!(
+                    registry.get(wt(1)).unwrap().phase(),
+                    FlowPhase::Paused(paused) if paused.reason() == expected_reason
+                ));
+                assert!(matches!(
+                    registry.get(wt(2)).unwrap().phase(),
+                    FlowPhase::Landing(LandState::WaitingPr {
+                        turn: WaitTurn::InLine(_),
+                        ..
+                    })
+                ));
+                registry.validate().unwrap();
+            };
+
+        for (state, merge_state, expected_reason) in [
+            (
+                PrState::Draft,
+                MergeStateStatus::Clean,
+                PauseReason::PullRequestDraft,
+            ),
+            (
+                PrState::Open,
+                MergeStateStatus::Draft,
+                PauseReason::PullRequestDraft,
+            ),
+            (
+                PrState::Open,
+                MergeStateStatus::Blocked(Blocker::ReviewRequired),
+                PauseReason::PullRequestBlocked,
+            ),
+            (
+                PrState::Open,
+                MergeStateStatus::Blocked(Blocker::ChangesRequested),
+                PauseReason::PullRequestBlocked,
+            ),
+            (
+                PrState::Open,
+                MergeStateStatus::Unstable,
+                PauseReason::PullRequestUnstable,
+            ),
+        ] {
+            let mut gated = waiting_batch();
+            let effects = polled(
+                &mut gated,
+                1,
+                snap(1, 'e', state, merge_state, 3),
+                STACKED_AT_SECS + CI_SETTLE_SECS_DEFAULT,
+            );
+            assert_paused(&gated, &effects, expected_reason);
+        }
+
+        for (snapshot, expected_reason) in [
+            (
+                snap(1, 'a', PrState::Open, MergeStateStatus::Clean, 3),
+                PauseReason::PullRequestHeadMismatch,
+            ),
+            (
+                snap(
+                    1,
+                    'e',
+                    PrState::Open,
+                    MergeStateStatus::Blocked(Blocker::Unsaid),
+                    3,
+                ),
+                PauseReason::PullRequestBlocked,
+            ),
+        ] {
+            let mut timed_out = waiting_batch();
+            let deadline = STACKED_AT_SECS + PR_INDEX_SECS_MAX;
+            assert_eq!(
+                polled(&mut timed_out, 1, snapshot.clone(), deadline - 1),
+                vec![]
+            );
+            assert_waiting(&timed_out);
+            let effects = polled(&mut timed_out, 1, snapshot, deadline);
+            assert_paused(&timed_out, &effects, expected_reason);
+        }
+    }
 }
