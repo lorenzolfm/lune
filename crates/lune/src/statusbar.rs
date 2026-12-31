@@ -56,6 +56,7 @@ const HIGH_PERMILLE: u16 = 800;
 const MIN_RULE_GAP: usize = 3;
 const VIEW_LABEL_SOFT_MIN: usize = 12;
 const NOTICE_RESERVE_MAX: usize = 14;
+const ALERT_NOTICE_RESERVE_MAX: usize = 24;
 
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3600;
@@ -69,6 +70,7 @@ const _: () = assert!(HIGH_PERMILLE <= 1000);
 const _: () = assert!(MIN_RULE_GAP >= 3);
 const _: () = assert!(VIEW_LABEL_SOFT_MIN >= 4);
 const _: () = assert!(NOTICE_RESERVE_MAX >= 8);
+const _: () = assert!(ALERT_NOTICE_RESERVE_MAX > NOTICE_RESERVE_MAX);
 const _: () = assert!(ZOOM_LABEL.len() < ZOOM_HINT_LABEL.len());
 const _: () = assert!(OTHER_SIZE_LABEL.len() < OTHER_SIZE_CLICK_HINT_LABEL.len());
 const _: () = assert!(OTHER_SIZE_LABEL.len() < OTHER_SIZE_TYPING_HINT_LABEL.len());
@@ -812,6 +814,13 @@ struct NoticeWidth {
     remaining: usize,
 }
 
+const fn notice_reserve_max(level: Level) -> usize {
+    match level {
+        Level::Info => NOTICE_RESERVE_MAX,
+        Level::Warn | Level::Error => ALERT_NOTICE_RESERVE_MAX,
+    }
+}
+
 fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: SystemTime) -> Built {
     let Some(notice) = &snapshot.notice else {
         return fit_segments(snapshot, inner, spinner_frame, wall, NoticeWidth::default());
@@ -823,7 +832,8 @@ fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: Sys
     };
     let level_width = notice.level.name().width();
     let full_width = level_width + 1 + cells(&notice.text) + more.width();
-    let reserved = full_width.min((inner / 2).min(NOTICE_RESERVE_MAX).max(level_width));
+    let reserve_max = notice_reserve_max(notice.level);
+    let reserved = full_width.min((inner / 2).min(reserve_max).max(level_width));
     let width = NoticeWidth {
         reserved,
         remaining: full_width - reserved,
@@ -847,7 +857,7 @@ fn fit_segments(
     wall: SystemTime,
     notice: NoticeWidth,
 ) -> Built {
-    assert!(notice.reserved <= NOTICE_RESERVE_MAX);
+    assert!(notice.reserved <= ALERT_NOTICE_RESERVE_MAX);
     let needed_width = |built: &Built| {
         let extra = if notice.reserved == 0 {
             0
@@ -3688,5 +3698,49 @@ mod tests {
         assert!(wide.contains("5h 38% 2h14m · 7d 61%"), "{wide}");
         assert!(wide.contains(&format!("info {notice_text}")), "{wide}");
         assert!(!wide.contains('…'), "{wide}");
+    }
+
+    #[test]
+    fn warn_notice_stays_readable_alongside_foreign_size_badge_at_84_columns() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let snapshot = Snapshot {
+            focus: BarFocus::View {
+                mode: Mode::Insert,
+                collapsed: false,
+            },
+            foreign_size: Some(ForeignSize::CanTake { can_type: true }),
+            project: Some(ProjectInfo {
+                name: "work".to_owned(),
+                colour: moonlight::BLUE,
+            }),
+            worktree: Some(WorktreeInfo {
+                name: "main".to_owned(),
+                branch: None,
+                git_status: String::new(),
+                changed: None,
+                pull_request: None,
+                issue: None,
+                missing: false,
+            }),
+            view: Some(ViewInfo {
+                marked: None,
+                icon: icons::of("bash"),
+                label: "work/main".to_owned(),
+                harness: None,
+                telemetry: None,
+            }),
+            notice: Some(NoticeInfo {
+                level: Level::Warn,
+                text: "no notifications: could not connect to D-Bus session bus".to_owned(),
+                more: 0,
+            }),
+            ..Snapshot::default()
+        };
+        let area = Rect::new(0, 0, 84, 1);
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        assert!(row.contains("OTHER SIZE"), "{row}");
+        assert!(row.contains("warn no notifications:"), "{row}");
     }
 }
