@@ -379,6 +379,57 @@ impl McpCache {
         )
     }
 
+    fn inject(
+        &mut self,
+        terminal: TerminalViewId,
+        harness: Harness,
+        args: &mut Vec<String>,
+        project: Option<&str>,
+        config_path: Option<&Path>,
+        runtime_dir: &Path,
+        warnings: &mut McpWarnings,
+    ) -> Option<EphemeralFile> {
+        self.registry(config_path).and_then(|registry| {
+            inject_mcp(
+                registry,
+                terminal,
+                harness,
+                args,
+                project,
+                runtime_dir,
+                warnings,
+            )
+        })
+    }
+
+    fn prepare_resume_args(
+        &mut self,
+        terminal: TerminalViewId,
+        program: &str,
+        args: &mut Vec<String>,
+        project: Option<&str>,
+        config_path: Option<&Path>,
+        runtime_dir: &Path,
+        warnings: &mut McpWarnings,
+    ) -> Option<EphemeralFile> {
+        let harness = crate::mcp::harness_from_program(program)?;
+        let canonical = self.canonical_mcp_dir(runtime_dir);
+        let _ =
+            crate::mcp::strip_ephemeral_mcp_args(harness, args, runtime_dir, canonical.as_deref());
+        if crate::mcp::should_skip_injection(harness, args) {
+            return None;
+        }
+        self.inject(
+            terminal,
+            harness,
+            args,
+            project,
+            config_path,
+            runtime_dir,
+            warnings,
+        )
+    }
+
     fn prepare_with_paths(
         &mut self,
         terminal: TerminalViewId,
@@ -413,17 +464,15 @@ impl McpCache {
                         };
                     }
                 };
-                let artifact = self.registry(config_path).and_then(|registry| {
-                    inject_mcp(
-                        registry,
-                        terminal,
-                        harness,
-                        args,
-                        project,
-                        &runtime_dir,
-                        &mut warnings,
-                    )
-                });
+                let artifact = self.inject(
+                    terminal,
+                    harness,
+                    args,
+                    project,
+                    config_path,
+                    &runtime_dir,
+                    &mut warnings,
+                );
                 PreparedMake { artifact, warnings }
             }
             McpMode::Resume => {
@@ -445,69 +494,29 @@ impl McpCache {
                 match runs {
                     RunsOwned::Shell(_) => PreparedMake::default(),
                     RunsOwned::Command { program, args, .. } => {
-                        let Some(harness) = crate::mcp::harness_from_program(program) else {
-                            return PreparedMake {
-                                artifact: None,
-                                warnings,
-                            };
-                        };
-                        let canonical = self.canonical_mcp_dir(&runtime_dir);
-                        let _ = crate::mcp::strip_ephemeral_mcp_args(
-                            harness,
+                        let artifact = self.prepare_resume_args(
+                            terminal,
+                            program,
                             args,
+                            project,
+                            config_path,
                             &runtime_dir,
-                            canonical.as_deref(),
+                            &mut warnings,
                         );
-                        if crate::mcp::should_skip_injection(harness, args) {
-                            return PreparedMake {
-                                artifact: None,
-                                warnings,
-                            };
-                        }
-                        let artifact = self.registry(config_path).and_then(|registry| {
-                            inject_mcp(
-                                registry,
-                                terminal,
-                                harness,
-                                args,
-                                project,
-                                &runtime_dir,
-                                &mut warnings,
-                            )
-                        });
                         PreparedMake { artifact, warnings }
                     }
                     RunsOwned::ResumeInShell { argv, .. } => {
                         let program = argv.program().to_owned();
-                        let Some(harness) = crate::mcp::harness_from_program(&program) else {
-                            return PreparedMake {
-                                artifact: None,
-                                warnings,
-                            };
-                        };
                         let mut args = argv.args().to_vec();
-                        let canonical = self.canonical_mcp_dir(&runtime_dir);
-                        let _ = crate::mcp::strip_ephemeral_mcp_args(
-                            harness,
+                        let mut artifact = self.prepare_resume_args(
+                            terminal,
+                            &program,
                             &mut args,
+                            project,
+                            config_path,
                             &runtime_dir,
-                            canonical.as_deref(),
+                            &mut warnings,
                         );
-                        let mut artifact = if crate::mcp::should_skip_injection(harness, &args) {
-                            None
-                        } else {
-                            self.registry(config_path).and_then(|registry| {
-                                inject_mcp(
-                                    registry,
-                                    terminal,
-                                    harness,
-                                    &mut args,
-                                    project,
-                                    &runtime_dir,
-                                    &mut warnings,
-                                )
-                            })
-                        };
                         if args != argv.args() {
                             let mut words = Vec::with_capacity(1 + args.len());
                             words.push(program);
@@ -940,5 +949,130 @@ args = ["-y", "@modelcontextprotocol/server-github"]
         assert_eq!(prepared.warnings, McpWarnings::default());
         assert!(cache.config.is_none());
         assert!(cache.canonical_mcp_dir.is_none());
+    }
+
+    #[test]
+    fn mcp_cache_launch_runtime_error_records_launch_warning() {
+        let mut cache = McpCache::default();
+        let mut runs = RunsOwned::Command {
+            program: "claude".to_owned(),
+            args: vec!["--model".to_owned(), "opus".to_owned()],
+            env: MuxEnv::new(),
+        };
+        let prepared = cache.prepare_with_paths(
+            test_terminal(1),
+            &mut runs,
+            None,
+            McpMode::Launch,
+            None,
+            || Err("missing runtime dir".to_owned()),
+        );
+        assert!(prepared.artifact.is_none());
+        assert_eq!(
+            prepared.warnings,
+            McpWarnings {
+                launch: vec![
+                    "claude opens without its MCP servers: missing runtime dir".to_owned()
+                ],
+                troubles: Vec::new(),
+            }
+        );
+        assert!(cache.config.is_none());
+    }
+
+    #[test]
+    fn mcp_cache_resume_command_strips_stale_and_reinjects_mcp_args() {
+        let scratch = tempfile::tempdir().unwrap();
+        let config_path = scratch.path().join("config.toml");
+        let runtime_dir = scratch.path().join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        write_private_config(&config_path, ALPHA);
+
+        let stale_path = fs::canonicalize(&runtime_dir)
+            .unwrap()
+            .join("mcp")
+            .join("claude-7-1-1.json");
+        let mut cache = McpCache::default();
+        let mut runs = RunsOwned::Command {
+            program: "claude".to_owned(),
+            args: vec![
+                "--mcp-config".to_owned(),
+                stale_path.display().to_string(),
+                "--resume".to_owned(),
+                "sess-1".to_owned(),
+            ],
+            env: MuxEnv::new(),
+        };
+        let prepared = cache.prepare_with_paths(
+            test_terminal(1),
+            &mut runs,
+            None,
+            McpMode::Resume,
+            Some(&config_path),
+            || Ok(runtime_dir.clone()),
+        );
+        assert_eq!(prepared.warnings, McpWarnings::default());
+        let artifact = prepared
+            .artifact
+            .expect("resumed command writes fresh artifact");
+        let RunsOwned::Command { args, .. } = runs else {
+            panic!("resume stays Command");
+        };
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == &stale_path.display().to_string()),
+            "stale ephemeral path must be stripped"
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == &artifact.path().display().to_string()),
+            "fresh ephemeral path must be injected"
+        );
+        assert!(args.windows(2).any(|pair| pair == ["--resume", "sess-1"]));
+    }
+
+    #[test]
+    fn mcp_cache_resume_in_shell_reparses_stripped_args_when_injection_skipped() {
+        let scratch = tempfile::tempdir().unwrap();
+        let config_path = scratch.path().join("config.toml");
+        let runtime_dir = scratch.path().join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        write_private_config(&config_path, ALPHA);
+
+        let stale_path = fs::canonicalize(&runtime_dir)
+            .unwrap()
+            .join("mcp")
+            .join("claude-7-1-1.json");
+        let mut cache = McpCache::default();
+        let mut runs = RunsOwned::ResumeInShell {
+            shell: crate::shells::your_shell(),
+            kind: ShellKind::Posix,
+            argv: ResumeArgv::parse(vec![
+                "claude".to_owned(),
+                "--mcp-config".to_owned(),
+                stale_path.display().to_string(),
+                "--no-mcp".to_owned(),
+                "--resume".to_owned(),
+                "sess-1".to_owned(),
+            ])
+            .unwrap(),
+        };
+        let prepared = cache.prepare_with_paths(
+            test_terminal(1),
+            &mut runs,
+            None,
+            McpMode::Resume,
+            Some(&config_path),
+            || Ok(runtime_dir.clone()),
+        );
+        assert!(prepared.artifact.is_none());
+        assert_eq!(prepared.warnings, McpWarnings::default());
+        let RunsOwned::ResumeInShell { argv, .. } = runs else {
+            panic!("resume stays ResumeInShell");
+        };
+        assert_eq!(argv.args(), &["--no-mcp", "--resume", "sess-1"]);
     }
 }
