@@ -1136,7 +1136,10 @@ fn empty_states_fit_in_80x24_with_nothing_needs_you_and_every_section_empty_line
     assert!(text.contains("no open pull requests"), "{text}");
     assert!(text.contains("no usage or spend"), "{text}");
     assert!(text.contains("hardware not read yet"), "{text}");
-    assert!(lines[23].contains("Tab section"), "{text}");
+    assert!(
+        lines[23].contains("Tab next section") && !lines[23].contains("Enter"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -3498,4 +3501,80 @@ fn automation_detail_overlay_renders_full_multiline_output_scrolls_and_closes() 
     assert!(!pane.is_capturing_keys());
     let closed = screen(&mut pane, 100, 24).join("\n");
     assert!(!closed.contains("Automation · daily-triage"), "{closed}");
+}
+
+#[test]
+fn footer_enter_hint_tracks_unfold_passive_unfocused_and_scrolled_rows() {
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(mock_fixture()));
+    let _ = screen(&mut pane, 80, 24);
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(pane.focused_section(), Section::Agents);
+    for _ in 0..4 {
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('j')), SingleKeyShortcuts::Enabled),
+            DashboardAction::Redraw
+        );
+    }
+    let unfold_footer = screen(&mut pane, 80, 24)[23].clone();
+    assert!(
+        unfold_footer.contains("Enter expand"),
+        "expected Enter expand on fold row: {unfold_footer}"
+    );
+
+    let unfocused_buf = screen_buffer(&mut pane, 80, 24, false);
+    let unfocused_footer: String = (0..80)
+        .map(|x| unfocused_buf[(x, 23)].symbol())
+        .collect::<String>();
+    assert!(
+        !unfocused_footer.contains("Enter"),
+        "expected no Enter when pane unfocused: {unfocused_footer}"
+    );
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(
+        pane.key(&press(KeyCode::Tab), SingleKeyShortcuts::Enabled),
+        DashboardAction::Redraw
+    );
+    assert_eq!(pane.focused_section(), Section::Usage);
+    let passive_footer = screen(&mut pane, 80, 24)[23].clone();
+    assert!(
+        !passive_footer.contains("Enter"),
+        "expected no Enter on passive Usage row: {passive_footer}"
+    );
+
+    let mut need_board = board_single(Vec::new(), Vec::new(), Vec::new());
+    let ask = |id| AskLine {
+        id: NonZeroU32::new(id).unwrap(),
+        project: "lune".to_owned(),
+        what: format!("request {id}"),
+        action: "sign in".to_owned(),
+        since: Some(wall() - Duration::from_secs(10 - u64::from(id))),
+        jump: Jump::Machine(Machine::Local),
+    };
+    need_board.machines[0].0.asks = vec![ask(1), ask(2), ask(3)];
+    let mut need_pane = DashboardPane::default();
+    need_pane.show(Arc::new(need_board));
+    let _ = screen(&mut need_pane, 80, 8);
+    wheel(&mut need_pane, MouseEventKind::ScrollDown, 40, 2);
+    let scrolled_footer = screen(&mut need_pane, 80, 8)[7].clone();
+    assert!(
+        scrolled_footer.contains("Enter open"),
+        "expected Enter open while Need cursor stays active: {scrolled_footer}"
+    );
+    assert!(
+        !scrolled_footer.contains("resolve"),
+        "expected resolve hidden when Need row scrolled off screen: {scrolled_footer}"
+    );
 }
