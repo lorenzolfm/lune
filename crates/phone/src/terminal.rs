@@ -4895,6 +4895,144 @@ mod tests {
         });
     }
 
+    #[derive(Clone)]
+    struct RejectDaemonRouter {
+        status: Status,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RejectDaemonRouter {
+        fn new(status: Status, paths: Arc<Mutex<Vec<String>>>) -> RejectDaemonRouter {
+            assert_ne!(status.code(), Code::Ok);
+            RejectDaemonRouter { status, paths }
+        }
+    }
+
+    impl tonic::server::NamedService for RejectDaemonRouter {
+        const NAME: &'static str = "lune.v1.Daemon";
+    }
+
+    impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for RejectDaemonRouter {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future =
+            Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            let path = req.uri().path().to_owned();
+            assert_ne!(path, "");
+            self.paths.lock().unwrap().push(path);
+            let status = self.status.clone();
+            assert_ne!(status.code(), Code::Ok);
+            Box::pin(async move { Ok(status.into_http()) })
+        }
+    }
+
+    async fn rejected_size_hold(status: Status) -> (HoldStart, HoldEnd, HoldResize) {
+        assert_ne!(status.code(), Code::Ok);
+        let key = crate::model::terminal_key_from_parts("box", 2, 60_000_000_000).unwrap();
+        let initial = TerminalSize::of(80, 24).unwrap().domain();
+        let resized = TerminalSize::of(90, 30).unwrap();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(RejectDaemonRouter::new(status, Arc::clone(&paths)))
+                .serve_with_incoming(TcpIncoming(listener)),
+        );
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let rpc = Rpc::new(
+            channel,
+            crate::waits::NonZeroDuration::new(std::time::Duration::from_secs(5)).unwrap(),
+        );
+        let hold = SizeHold::open(rpc, &Handle::current(), None, &key, initial);
+        let started = hold.started().await;
+        let ended = hold.ended().await;
+        let resize = hold.resize(&resized).unwrap();
+        hold.release();
+        assert_eq!(hold.ended().await, ended);
+
+        server.abort();
+        let stopped = server.await;
+        assert!(
+            stopped
+                .as_ref()
+                .is_err_and(tokio::task::JoinError::is_cancelled),
+            "rejecting server must stop on abort, got {stopped:?}"
+        );
+        assert_eq!(
+            *paths.lock().unwrap(),
+            vec!["/lune.v1.Daemon/HoldSize".to_owned()]
+        );
+
+        (started, ended, resize)
+    }
+
+    #[test]
+    fn hold_size_unimplemented_reports_unsupported_while_refusals_and_losses_surface() {
+        assert_eq!(
+            HoldEnd::of(&Status::unimplemented("legacy daemon")),
+            HoldEnd::Unsupported
+        );
+        assert_eq!(
+            HoldEnd::of(&Status::failed_precondition("not held")),
+            HoldEnd::Refused {
+                why: "not held".to_owned(),
+            }
+        );
+        assert_eq!(
+            HoldEnd::of(&Status::unavailable("daemon down")),
+            HoldEnd::Lost {
+                why: "daemon down".to_owned(),
+            }
+        );
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cases = [
+                (Status::unimplemented("legacy daemon"), HoldEnd::Unsupported),
+                (
+                    Status::failed_precondition("not held"),
+                    HoldEnd::Refused {
+                        why: "not held".to_owned(),
+                    },
+                ),
+                (
+                    Status::unavailable("daemon down"),
+                    HoldEnd::Lost {
+                        why: "daemon down".to_owned(),
+                    },
+                ),
+            ];
+            for (status, expected) in cases {
+                let (started, ended, resize) = rejected_size_hold(status).await;
+                assert_eq!(
+                    started,
+                    HoldStart::Ended {
+                        end: expected.clone(),
+                    }
+                );
+                assert_eq!(ended, expected);
+                assert_eq!(resize, HoldResize::Ended);
+            }
+        });
+    }
+
     fn fixture_160x50_legacy_frame() -> mux::Frame {
         let cols: usize = 160;
         let rows: usize = 50;
