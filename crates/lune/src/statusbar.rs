@@ -55,6 +55,8 @@ const HIGH_PERMILLE: u16 = 800;
 
 const MIN_RULE_GAP: usize = 3;
 const VIEW_LABEL_SOFT_MIN: usize = 12;
+const NOTICE_RESERVE_MAX: usize = 14;
+const ALERT_NOTICE_RESERVE_MAX: usize = 24;
 
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3600;
@@ -67,6 +69,8 @@ const _: () = assert!(WARN_PERMILLE < HIGH_PERMILLE);
 const _: () = assert!(HIGH_PERMILLE <= 1000);
 const _: () = assert!(MIN_RULE_GAP >= 3);
 const _: () = assert!(VIEW_LABEL_SOFT_MIN >= 4);
+const _: () = assert!(NOTICE_RESERVE_MAX >= 8);
+const _: () = assert!(ALERT_NOTICE_RESERVE_MAX > NOTICE_RESERVE_MAX);
 const _: () = assert!(ZOOM_LABEL.len() < ZOOM_HINT_LABEL.len());
 const _: () = assert!(OTHER_SIZE_LABEL.len() < OTHER_SIZE_CLICK_HINT_LABEL.len());
 const _: () = assert!(OTHER_SIZE_LABEL.len() < OTHER_SIZE_TYPING_HINT_LABEL.len());
@@ -365,29 +369,32 @@ enum FitTier {
     Full,
     NoResets,
     NoHardware,
+    NoUsage,
+    NoModel,
     NoBranch,
-    NoView,
     NoGitDetails,
     NoProject,
     NoWorktree,
-    NoModel,
-    ContextOnly,
+    NoView,
     NoContext,
     Minimal,
 }
 
 impl FitTier {
-    const WHOLE: [Self; 4] = [Self::Full, Self::NoResets, Self::NoHardware, Self::NoBranch];
+    const DETAILED: [Self; 6] = [
+        Self::Full,
+        Self::NoResets,
+        Self::NoHardware,
+        Self::NoUsage,
+        Self::NoModel,
+        Self::NoBranch,
+    ];
 
-    const TIGHTEST_WHOLE: Self = Self::WHOLE[Self::WHOLE.len() - 1];
-
-    const DEGRADED: [Self; 8] = [
-        Self::NoView,
+    const DEGRADED: [Self; 6] = [
         Self::NoGitDetails,
         Self::NoProject,
         Self::NoWorktree,
-        Self::NoModel,
-        Self::ContextOnly,
+        Self::NoView,
         Self::NoContext,
         Self::Minimal,
     ];
@@ -405,15 +412,15 @@ impl FitTier {
     }
 
     const fn show_tallies(self) -> bool {
-        (self as u8) <= (Self::NoModel as u8)
+        (self as u8) <= (Self::NoView as u8)
     }
 
     const fn show_model(self) -> bool {
-        (self as u8) <= (Self::NoWorktree as u8)
+        (self as u8) <= (Self::NoUsage as u8)
     }
 
     const fn show_effort(self) -> bool {
-        (self as u8) <= (Self::NoView as u8)
+        (self as u8) <= (Self::NoHardware as u8)
     }
 
     const fn show_project(self) -> bool {
@@ -425,35 +432,35 @@ impl FitTier {
     }
 
     const fn show_branch(self) -> bool {
-        (self as u8) <= (Self::NoHardware as u8)
+        (self as u8) <= (Self::NoModel as u8)
     }
 
     const fn show_git_status(self) -> bool {
-        (self as u8) <= (Self::NoView as u8)
-    }
-
-    const fn show_changed(self) -> bool {
-        (self as u8) <= (Self::NoHardware as u8)
-    }
-
-    const fn show_pr(self) -> bool {
-        (self as u8) <= (Self::NoView as u8)
-    }
-
-    const fn show_pr_marks(self) -> bool {
-        (self as u8) <= (Self::NoHardware as u8)
-    }
-
-    const fn show_issue(self) -> bool {
-        (self as u8) <= (Self::NoView as u8)
-    }
-
-    const fn show_view(self) -> bool {
         (self as u8) <= (Self::NoBranch as u8)
     }
 
+    const fn show_changed(self) -> bool {
+        (self as u8) <= (Self::NoModel as u8)
+    }
+
+    const fn show_pr(self) -> bool {
+        (self as u8) <= (Self::NoBranch as u8)
+    }
+
+    const fn show_pr_marks(self) -> bool {
+        (self as u8) <= (Self::NoModel as u8)
+    }
+
+    const fn show_issue(self) -> bool {
+        (self as u8) <= (Self::NoBranch as u8)
+    }
+
+    const fn show_view(self) -> bool {
+        (self as u8) <= (Self::NoWorktree as u8)
+    }
+
     const fn show_flow(self) -> bool {
-        (self as u8) <= (Self::NoView as u8)
+        (self as u8) <= (Self::NoWorktree as u8)
     }
 
     const fn show_flow_skill(self) -> bool {
@@ -461,11 +468,11 @@ impl FitTier {
     }
 
     const fn show_context(self) -> bool {
-        (self as u8) <= (Self::ContextOnly as u8)
+        (self as u8) <= (Self::NoView as u8)
     }
 
     const fn show_usage(self) -> bool {
-        (self as u8) <= (Self::NoModel as u8)
+        (self as u8) <= (Self::NoHardware as u8)
     }
 
     const fn show_resets(self) -> bool {
@@ -484,6 +491,10 @@ impl FitTier {
         (self as u8) <= (Self::NoProject as u8)
     }
 
+    const fn show_update(self) -> bool {
+        (self as u8) <= (Self::NoContext as u8)
+    }
+
     const fn show_talk_word(self) -> bool {
         (self as u8) <= (Self::NoContext as u8)
     }
@@ -492,34 +503,37 @@ impl FitTier {
 #[derive(Clone, Copy)]
 enum FitPolicy {
     Tier(FitTier),
-    CutLabel { room: usize },
+    CutLabel { tier: FitTier, room: usize },
 }
 
 impl FitPolicy {
     const fn tier(self) -> FitTier {
         match self {
-            Self::Tier(tier) => tier,
-            Self::CutLabel { .. } => FitTier::TIGHTEST_WHOLE,
+            Self::Tier(tier) | Self::CutLabel { tier, .. } => tier,
         }
     }
 }
 
 const _: () = {
-    assert!((FitTier::Minimal as usize) + 1 == FitTier::WHOLE.len() + FitTier::DEGRADED.len());
+    assert!((FitTier::Minimal as usize) + 1 == FitTier::DETAILED.len() + FitTier::DEGRADED.len());
     let mut expected = 0u8;
     let mut index = 0;
-    while index < FitTier::WHOLE.len() {
-        let tier = FitTier::WHOLE[index];
+    while index < FitTier::DETAILED.len() {
+        let tier = FitTier::DETAILED[index];
         assert!(tier as u8 == expected);
         expected += 1;
         assert!(tier.show_lock_hint());
         assert!(tier.show_zoom_hint());
         assert!(tier.show_size_hint());
+        assert!(tier.show_update());
         assert!(tier.show_view());
         assert!(tier.show_pr());
         assert!(tier.show_issue());
         assert!(tier.show_flow());
         assert!(tier.show_flow_skill());
+        if tier.show_effort() {
+            assert!(tier.show_model());
+        }
         index += 1;
     }
     let mut index = 0;
@@ -527,6 +541,9 @@ const _: () = {
         let tier = FitTier::DEGRADED[index];
         assert!(tier as u8 == expected);
         expected += 1;
+        assert!(!tier.show_usage());
+        assert!(!tier.show_model());
+        assert!(!tier.show_effort());
         if tier.show_context() {
             assert!(tier.show_lock_hint());
         }
@@ -544,14 +561,31 @@ const _: () = {
         }
         index += 1;
     }
+    assert!(!FitTier::NoUsage.show_usage());
+    assert!(FitTier::NoUsage.show_model());
+    assert!(FitTier::NoUsage.show_view());
+    assert!(FitTier::NoUsage.show_worktree());
+    assert!(!FitTier::NoModel.show_model());
+    assert!(FitTier::NoModel.show_branch());
+    assert!(FitTier::NoModel.show_changed());
+    assert!(FitTier::NoModel.show_git_status());
+    assert!(FitTier::NoModel.show_project());
+    assert!(FitTier::NoModel.show_worktree());
+    assert!(FitTier::NoModel.show_view());
+    assert!(!FitTier::NoWorktree.show_worktree());
+    assert!(!FitTier::NoWorktree.show_forwards());
+    assert!(FitTier::NoWorktree.show_view());
+    assert!(FitTier::NoWorktree.show_update());
     assert!(FitTier::NoContext.show_lock_hint());
     assert!(FitTier::NoContext.show_zoom_hint());
     assert!(FitTier::NoContext.show_size_hint());
+    assert!(FitTier::NoContext.show_update());
     assert!(FitTier::NoContext.show_talk_word());
     assert!(!FitTier::NoContext.show_context());
     assert!(!FitTier::Minimal.show_lock_hint());
     assert!(!FitTier::Minimal.show_zoom_hint());
     assert!(!FitTier::Minimal.show_size_hint());
+    assert!(!FitTier::Minimal.show_update());
     assert!(!FitTier::Minimal.show_talk_word());
     assert!(!FitTier::Minimal.show_issue());
     assert!(!FitTier::Minimal.show_view());
@@ -774,19 +808,39 @@ pub fn draw(
     (spots.placed(area), built.cadence)
 }
 
+#[derive(Clone, Copy, Default)]
+struct NoticeWidth {
+    reserved: usize,
+    remaining: usize,
+}
+
+const fn notice_reserve_max(level: Level) -> usize {
+    match level {
+        Level::Info => NOTICE_RESERVE_MAX,
+        Level::Warn | Level::Error => ALERT_NOTICE_RESERVE_MAX,
+    }
+}
+
 fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: SystemTime) -> Built {
     let Some(notice) = &snapshot.notice else {
-        return fit_segments(snapshot, inner, spinner_frame, wall, 0);
+        return fit_segments(snapshot, inner, spinner_frame, wall, NoticeWidth::default());
     };
     let more = if notice.more > 0 {
         format!(" +{} more", notice.more)
     } else {
         String::new()
     };
-    let width = notice.level.name().width() + 1 + cells(&notice.text) + more.width();
+    let level_width = notice.level.name().width();
+    let full_width = level_width + 1 + cells(&notice.text) + more.width();
+    let reserve_max = notice_reserve_max(notice.level);
+    let reserved = full_width.min((inner / 2).min(reserve_max).max(level_width));
+    let width = NoticeWidth {
+        reserved,
+        remaining: full_width - reserved,
+    };
     let mut built = fit_segments(snapshot, inner, spinner_frame, wall, width);
     let room = inner.saturating_sub(built.needed_width() + built.notice_gap());
-    if room >= notice.level.name().width() {
+    if room >= level_width {
         let mut right = build_notice(notice, more, room);
         push_segment(&mut right, built.right);
         built.right_width = spans_width(&right);
@@ -801,43 +855,47 @@ fn fit_segments(
     inner: usize,
     spinner_frame: SpinnerFrame,
     wall: SystemTime,
-    notice_width: usize,
+    notice: NoticeWidth,
 ) -> Built {
+    assert!(notice.reserved <= ALERT_NOTICE_RESERVE_MAX);
     let needed_width = |built: &Built| {
-        let extra = if notice_width == 0 {
+        let extra = if notice.reserved == 0 {
             0
         } else {
-            built.notice_gap() + notice_width
+            built.notice_gap() + notice.reserved
         };
         built.needed_width() + extra
     };
-    let mut needed = 0;
-    for tier in FitTier::WHOLE {
+    let (minimal, tiers) = FitTier::DEGRADED.split_last().expect("a minimal bar tier");
+    assert_eq!(*minimal, FitTier::Minimal);
+    let label_width =
+        std::cell::LazyCell::new(|| snapshot.view.as_ref().map(|view| cells(&view.label)));
+    let mut first_truncated = None;
+    for tier in FitTier::DETAILED.into_iter().chain(tiers.iter().copied()) {
         let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
-        needed = needed_width(&built);
+        let needed = needed_width(&built);
         if needed <= inner {
-            return built;
+            if notice.remaining <= inner - needed {
+                return built;
+            }
+            if !tier.show_model() {
+                return first_truncated.unwrap_or(built);
+            }
+            first_truncated.get_or_insert(built);
+            continue;
         }
-    }
-    assert!(needed > inner);
-    if let Some(view) = snapshot.view.as_ref() {
+        if tier < FitTier::NoBranch || !tier.show_view() {
+            continue;
+        }
         let overflow = needed - inner;
-        if let Some(trimmed) = cells(&view.label).checked_sub(overflow)
-            && trimmed >= VIEW_LABEL_SOFT_MIN
+        if let Some(room) = label_width.and_then(|width| width.checked_sub(overflow))
+            && room >= VIEW_LABEL_SOFT_MIN
         {
-            let cut = FitPolicy::CutLabel { room: trimmed };
+            let cut = FitPolicy::CutLabel { tier, room };
             let built = build(snapshot, cut, spinner_frame, wall);
             if needed_width(&built) <= inner {
                 return built;
             }
-        }
-    }
-    let (minimal, tiers) = FitTier::DEGRADED.split_last().expect("a minimal bar tier");
-    assert_eq!(*minimal, FitTier::Minimal);
-    for &tier in tiers {
-        let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
-        if needed_width(&built) <= inner {
-            return built;
         }
     }
     build(snapshot, FitPolicy::Tier(*minimal), spinner_frame, wall)
@@ -1280,7 +1338,7 @@ fn build_view(
         spans.push(Span::styled(icon, label_style));
     }
     let shown = match policy {
-        FitPolicy::CutLabel { room } => {
+        FitPolicy::CutLabel { room, .. } => {
             assert!(room >= VIEW_LABEL_SOFT_MIN);
             cut(&view.label, room)
         }
@@ -1350,7 +1408,7 @@ fn build_update(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'stat
         count,
         incompatible,
     } = snapshot.update?;
-    if !policy.tier().show_forwards() || count == 0 {
+    if !policy.tier().show_update() || count == 0 {
         return None;
     }
     Some(vec![indicators::update_badge_span(count, incompatible)])
@@ -1899,26 +1957,37 @@ mod tests {
         assert!(roomy.contains("7d 82% 2d4h"), "{roomy}");
         assert!(!roomy.contains('…'), "{roomy}");
 
+        let compact = drawn(96);
+        assert!(compact.contains(worktree), "{compact}");
+        assert!(compact.contains("Debug and f"), "{compact}");
+        assert!(compact.contains('…'), "{compact}");
+
+        let narrow = drawn(60);
+        assert!(!narrow.contains(worktree), "{narrow}");
+        assert!(narrow.contains("Debug and f"), "{narrow}");
+        assert!(narrow.contains('…'), "{narrow}");
+
         let mut whole_label_widths = 0;
         let mut cut_label_widths = 0;
         for width in (0..260u16).rev() {
             let row = drawn(width);
+            let named = row.contains("fix-the");
+            assert_eq!(named, row.contains(worktree), "width={width}: {row}");
             if row.contains(label) {
                 whole_label_widths += 1;
-                assert_eq!(cut_label_widths, 0, "width={width}: {row}");
+                if row.contains("#1018") {
+                    assert_eq!(cut_label_widths, 0, "width={width}: {row}");
+                }
                 continue;
             }
             if row.contains('…') {
                 cut_label_widths += 1;
-                assert!(row.contains(worktree), "width={width}: {row}");
                 assert!(row.contains("Debug and f"), "width={width}: {row}");
                 assert!(!row.contains("2d4h"), "width={width}: {row}");
                 assert!(!row.contains("a-branch"), "width={width}: {row}");
                 continue;
             }
             assert!(!row.contains("Debug"), "width={width}: {row}");
-            let named = row.contains("fix-the");
-            assert_eq!(named, row.contains(worktree), "width={width}: {row}");
         }
         assert!(whole_label_widths > 0);
         assert!(cut_label_widths > 0);
@@ -2065,9 +2134,14 @@ mod tests {
 
         let soon = window("5h", Some(wall + Duration::from_mins(90)));
         snapshot.view.as_mut().unwrap().telemetry = told(vec![soon]);
-        let label = "Debug and fix the status line telemetry for Claude Code and Codex";
-        snapshot.view.as_mut().unwrap().label = label.repeat(2);
-        let (row, cadence) = drawn(&snapshot, 100);
+        let no_resets_width = build(
+            &snapshot,
+            FitPolicy::Tier(FitTier::NoResets),
+            SpinnerFrame::REST,
+            wall,
+        )
+        .needed_width();
+        let (row, cadence) = drawn(&snapshot, u16::try_from(no_resets_width + 2).unwrap());
         assert!(row.contains("5h 35%"), "{row}");
         assert!(!row.contains("1h30m"), "{row}");
         let now = Moment {
@@ -2248,9 +2322,7 @@ mod tests {
             format!("{agy_icon} 5h 90%"),
             "a bar with room for one shows only the first"
         );
-        let right = right_at(&snapshot, FitTier::NoModel);
-        assert_eq!(right, format!("{agy_icon} 5h 90%"));
-        assert_eq!(right_at(&snapshot, FitTier::ContextOnly), "");
+        assert_eq!(right_at(&snapshot, FitTier::NoUsage), "");
     }
 
     #[test]
@@ -2802,9 +2874,10 @@ mod tests {
         };
         let expected = format!("{} {}", mark.icon(), mark.word());
         for tier in [
-            FitTier::NoWorktree,
+            FitTier::NoUsage,
             FitTier::NoModel,
-            FitTier::ContextOnly,
+            FitTier::NoWorktree,
+            FitTier::NoView,
             FitTier::NoContext,
         ] {
             let spans = build_talk(&snapshot, FitPolicy::Tier(tier)).expect("talk shown");
@@ -3404,5 +3477,270 @@ mod tests {
             seen.insert(expected);
         }
         assert_eq!(seen.len(), marks.len());
+    }
+
+    fn workspace_snapshot(wall: SystemTime) -> Snapshot {
+        let usage = AgentUsage::new(
+            vec![
+                UsageWindow {
+                    label: text("5h"),
+                    used_permille: UsedPermille::try_new(380).unwrap(),
+                    resets_at: Some(wall + Duration::from_mins(134)),
+                },
+                UsageWindow {
+                    label: text("7d"),
+                    used_permille: UsedPermille::try_new(610).unwrap(),
+                    resets_at: None,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        let telemetry = AgentTelemetry::new(
+            Some(text("opus")),
+            Some(text("high")),
+            Some(ContextWindow {
+                used_permille: UsedPermille::try_new(420).unwrap(),
+                window_tokens: None,
+                used_tokens: None,
+            }),
+            Some(usage),
+        )
+        .unwrap();
+        Snapshot {
+            focus: BarFocus::View {
+                mode: Mode::Insert,
+                collapsed: false,
+            },
+            away: false,
+            zoomed: false,
+            foreign_size: None,
+            tallies: CollapsedTallies::default(),
+            machine: None,
+            hardware: None,
+            forwards: Vec::new(),
+            update: Some(update::Mark {
+                count: 1,
+                incompatible: false,
+            }),
+            talk: None,
+            notice: None,
+            project: Some(ProjectInfo {
+                name: "lune".to_owned(),
+                colour: moonlight::BLUE,
+            }),
+            worktree: Some(WorktreeInfo {
+                name: "feat/auth".to_owned(),
+                branch: None,
+                git_status: "!⇡".to_owned(),
+                changed: Some(Changed::new(3, 1).unwrap()),
+                pull_request: None,
+                issue: Some(IssueInfo {
+                    source: IssueSource::GitHub {
+                        number: IssueNumber::of(1155).unwrap(),
+                        repository: Some(NameWithOwner::parse("lorenzolfm", "lune").unwrap()),
+                        state: IssueState::Open,
+                    },
+                    others: Others::NONE,
+                }),
+                missing: false,
+            }),
+            view: Some(ViewInfo {
+                marked: Some(ViewMarked {
+                    mark: LiveMark::Busy,
+                    since: Some(wall - Duration::from_mins(2)),
+                }),
+                icon: icons::of("claude"),
+                label: "claude".to_owned(),
+                harness: Some(agents::Harness::ClaudeCode),
+                telemetry: Some(telemetry),
+            }),
+            taken_over_flow: None,
+            subscriptions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn passive_telemetry_sheds_before_workspace_context_and_update_badges() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let snapshot = workspace_snapshot(wall);
+        let drawn = |width: u16| {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            row_text(&buffer, area)
+        };
+
+        let wide = drawn(200);
+        assert!(wide.contains("opus · high"), "{wide}");
+        assert!(wide.contains("lune"), "{wide}");
+        assert!(wide.contains("feat/auth !⇡ +3 -1 #1155"), "{wide}");
+        assert!(wide.contains("claude 2m"), "{wide}");
+        assert!(wide.contains("⇡ update 1"), "{wide}");
+        assert!(wide.contains("42%"), "{wide}");
+        assert!(wide.contains("5h 38% 2h14m · 7d 61%"), "{wide}");
+
+        let medium = drawn(120);
+        assert!(medium.contains("lune"), "{medium}");
+        assert!(medium.contains("feat/auth !⇡ +3 -1 #1155"), "{medium}");
+        assert!(medium.contains("claude 2m"), "{medium}");
+        assert!(medium.contains("⇡ update 1"), "{medium}");
+        assert!(medium.contains("42%"), "{medium}");
+
+        let narrow = drawn(80);
+        assert!(!narrow.contains("5h 38%"), "{narrow}");
+        assert!(!narrow.contains("7d 61%"), "{narrow}");
+        assert!(!narrow.contains("opus"), "{narrow}");
+        assert!(narrow.contains("feat/auth"), "{narrow}");
+        assert!(narrow.contains("claude 2m"), "{narrow}");
+        assert!(narrow.contains("⇡ update 1"), "{narrow}");
+        assert!(narrow.contains("42%"), "{narrow}");
+
+        for width in (1..=200u16).rev() {
+            let row = drawn(width);
+            if row.contains("5h 38%") {
+                assert!(row.contains("opus"), "width={width}: {row}");
+                assert!(row.contains("lune"), "width={width}: {row}");
+                assert!(row.contains("feat/auth"), "width={width}: {row}");
+                assert!(row.contains("claude 2m"), "width={width}: {row}");
+                assert!(row.contains("⇡ update 1"), "width={width}: {row}");
+            }
+            if row.contains("opus") {
+                assert!(row.contains("lune"), "width={width}: {row}");
+                assert!(row.contains("feat/auth"), "width={width}: {row}");
+                assert!(row.contains("claude 2m"), "width={width}: {row}");
+                assert!(row.contains("⇡ update 1"), "width={width}: {row}");
+            }
+        }
+
+        for tier in [FitTier::NoWorktree, FitTier::NoView, FitTier::NoContext] {
+            assert!(
+                build_update(&snapshot, FitPolicy::Tier(tier)).is_some(),
+                "{tier:?}"
+            );
+        }
+        assert!(build_update(&snapshot, FitPolicy::Tier(FitTier::Minimal)).is_none());
+    }
+
+    #[test]
+    fn a_notice_can_replace_hardware_without_displacing_workspace_details() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let mut snapshot = workspace_snapshot(wall);
+        snapshot.hardware = Some(in_use(123, 870, Some(554)));
+        let message = "lune's orchestrator ended: Enter on its row starts it again";
+        snapshot.notice = Some(NoticeInfo {
+            level: Level::Warn,
+            text: message.to_owned(),
+            more: 0,
+        });
+        let expected = build(
+            &snapshot,
+            FitPolicy::Tier(FitTier::NoHardware),
+            SpinnerFrame::REST,
+            wall,
+        );
+        let inner =
+            expected.needed_width() + expected.notice_gap() + "warn ".width() + cells(message);
+        let bar = fit(&snapshot, inner, SpinnerFrame::REST, wall);
+        assert_eq!(bar.needed_width(), inner);
+        assert_eq!(bar.left, expected.left);
+        let right = Line::from(bar.right).to_string();
+        assert!(right.contains(message), "{right}");
+        assert!(!right.contains(icons::CPU), "{right}");
+    }
+
+    #[test]
+    fn long_notice_preserves_workspace_context_at_80_120_and_200_columns() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let notice_text = "Reconnected to daemon after a brief network interruption";
+        assert_eq!(Level::Info.name().width() + 1 + cells(notice_text), 61);
+        let mut snapshot = workspace_snapshot(wall);
+        snapshot.notice = Some(NoticeInfo {
+            level: Level::Info,
+            text: notice_text.to_owned(),
+            more: 0,
+        });
+        let drawn = |width: u16| {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            row_text(&buffer, area)
+        };
+
+        let narrow = drawn(80);
+        assert!(narrow.contains("feat/auth"), "{narrow}");
+        assert!(narrow.contains("claude 2m"), "{narrow}");
+        assert!(narrow.contains("⇡ update 1"), "{narrow}");
+        assert!(narrow.contains("42%"), "{narrow}");
+        assert!(narrow.contains("info "), "{narrow}");
+        assert!(narrow.contains('…'), "{narrow}");
+        assert!(!narrow.contains("opus"), "{narrow}");
+        assert!(!narrow.contains("5h 38%"), "{narrow}");
+
+        let medium = drawn(120);
+        assert!(medium.contains("lune"), "{medium}");
+        assert!(medium.contains("feat/auth !⇡ +3 -1 #1155"), "{medium}");
+        assert!(medium.contains("claude 2m"), "{medium}");
+        assert!(medium.contains("⇡ update 1"), "{medium}");
+        assert!(medium.contains("42%"), "{medium}");
+        assert!(medium.contains("info Reconnected"), "{medium}");
+        assert!(medium.contains('…'), "{medium}");
+        assert!(!medium.contains("high"), "{medium}");
+        assert!(!medium.contains("5h 38%"), "{medium}");
+
+        let wide = drawn(200);
+        assert!(wide.contains("opus · high"), "{wide}");
+        assert!(wide.contains("lune"), "{wide}");
+        assert!(wide.contains("feat/auth !⇡ +3 -1 #1155"), "{wide}");
+        assert!(wide.contains("claude 2m"), "{wide}");
+        assert!(wide.contains("⇡ update 1"), "{wide}");
+        assert!(wide.contains("42%"), "{wide}");
+        assert!(wide.contains("5h 38% 2h14m · 7d 61%"), "{wide}");
+        assert!(wide.contains(&format!("info {notice_text}")), "{wide}");
+        assert!(!wide.contains('…'), "{wide}");
+    }
+
+    #[test]
+    fn warn_notice_stays_readable_alongside_foreign_size_badge_at_84_columns() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let snapshot = Snapshot {
+            focus: BarFocus::View {
+                mode: Mode::Insert,
+                collapsed: false,
+            },
+            foreign_size: Some(ForeignSize::CanTake { can_type: true }),
+            project: Some(ProjectInfo {
+                name: "work".to_owned(),
+                colour: moonlight::BLUE,
+            }),
+            worktree: Some(WorktreeInfo {
+                name: "main".to_owned(),
+                branch: None,
+                git_status: String::new(),
+                changed: None,
+                pull_request: None,
+                issue: None,
+                missing: false,
+            }),
+            view: Some(ViewInfo {
+                marked: None,
+                icon: icons::of("bash"),
+                label: "work/main".to_owned(),
+                harness: None,
+                telemetry: None,
+            }),
+            notice: Some(NoticeInfo {
+                level: Level::Warn,
+                text: "no notifications: could not connect to D-Bus session bus".to_owned(),
+                more: 0,
+            }),
+            ..Snapshot::default()
+        };
+        let area = Rect::new(0, 0, 84, 1);
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        assert!(row.contains("OTHER SIZE"), "{row}");
+        assert!(row.contains("warn no notifications:"), "{row}");
     }
 }
