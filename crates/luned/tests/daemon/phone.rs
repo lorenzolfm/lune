@@ -1803,7 +1803,6 @@ touch "$HOME/done-$count""#,
         phone.steps(&dropped_other),
         Err(Unanswered::InDoubt { .. })
     ));
-    fs::write(home.join("release-3"), "").unwrap();
 
     fs::write(home.join("release-4"), "").unwrap();
     let fresh_prompt = chat

@@ -5,7 +5,6 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::mem;
-use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -932,7 +931,7 @@ enum AskKind {
     Chat {
         words: Said,
         resumed: Option<SessionId>,
-        turn: Turn,
+        turn: Option<Turn>,
         harness: Harness,
     },
     General {
@@ -960,6 +959,13 @@ enum AskKind {
 pub enum AskWire {
     General(AskRequest),
     Review(AskReviewRequest),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChatPrompt {
+    pub(crate) key: u64,
+    pub(crate) words: Said,
+    pub(crate) harness: Harness,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1357,9 +1363,18 @@ impl Asked {
     }
 
     #[must_use]
-    pub fn chat_turn(&self) -> Option<NonZeroU64> {
+    pub(crate) fn chat_prompt(&self) -> Option<ChatPrompt> {
         match &self.kind {
-            AskKind::Chat { turn, .. } => NonZeroU64::new(turn.key()),
+            AskKind::Chat {
+                words,
+                resumed: _,
+                turn,
+                harness,
+            } => turn.map(|turn| ChatPrompt {
+                key: turn.key(),
+                words: words.clone(),
+                harness: *harness,
+            }),
             AskKind::General { .. } | AskKind::Talk { .. } | AskKind::Review { .. } => None,
         }
     }
@@ -1494,7 +1509,13 @@ impl Asked {
         };
         if let Some(chat) = chat_words {
             let words = parse_trimmed_said("chat_words", &chat, "nothing asked")?;
-            let turn = Turn::new(turn, before)?;
+            let turn = match (turn, before) {
+                (0, None) => None,
+                (0, Some(_)) => {
+                    return Err("before: a chat with no turn names no turn before it".to_owned());
+                }
+                (key, before) => Some(Turn::new(key, before)?),
+            };
             return Ok((
                 on,
                 Asked {
@@ -1569,8 +1590,8 @@ impl Asked {
                 on,
                 chat_words: Some(words.as_str().to_owned()),
                 resumed: resumed.as_ref().map(|session| session.as_str().to_owned()),
-                turn: turn.key(),
-                before: turn.before(),
+                turn: turn.map_or(0, Turn::key),
+                before: turn.and_then(Turn::before),
                 harness: Some(harness.to_api().into()),
                 launch_options: self.launch_options.to_api(),
                 ..AskRequest::default()
@@ -5149,7 +5170,7 @@ console.log(JSON.stringify(results));
             ..AskRequest::default()
         };
         let (_, parsed_legacy) = Asked::of(legacy).unwrap();
-        assert_eq!(parsed_legacy.chat_turn(), None);
+        assert_eq!(parsed_legacy.chat_prompt(), None);
         let wire_legacy = parsed_legacy.asked(None).unwrap();
         assert_eq!((wire_legacy.turn, wire_legacy.before), (0, None));
 
@@ -5161,16 +5182,21 @@ console.log(JSON.stringify(results));
             ..AskRequest::default()
         };
         let (_, parsed) = Asked::of(keyed.clone()).unwrap();
-        assert_eq!(parsed.chat_turn(), NonZeroU64::new(99));
+        let prompt = parsed.chat_prompt().unwrap();
+        assert_eq!((prompt.key, prompt.words.as_str()), (99, "hello"));
+        assert_eq!(prompt.harness, Harness::Codex);
         let wire = parsed.asked(None).unwrap();
         assert_eq!((wire.turn, wire.before), (99, Some(42)));
         assert_eq!(Asked::of(wire).unwrap().1, parsed);
 
-        let self_before = AskRequest {
-            before: Some(99),
-            ..keyed
-        };
-        assert!(Asked::of(self_before).is_err());
+        for (turn, before) in [(99, Some(99)), (0, Some(42))] {
+            let misnamed = AskRequest {
+                turn,
+                before,
+                ..keyed.clone()
+            };
+            assert!(Asked::of(misnamed).is_err(), "{turn} after {before:?}");
+        }
     }
 
     #[test]

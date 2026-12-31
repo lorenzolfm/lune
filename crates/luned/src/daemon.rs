@@ -1,10 +1,10 @@
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write as _};
 use std::mem;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -127,11 +127,13 @@ use crate::{
     talk, terminate, topics, watch, work,
 };
 
+mod chat_turns;
 mod flow_terms;
 mod over_tailnet;
 pub(crate) mod status;
 mod watching;
 
+use chat_turns::{Begun, ChatTurns};
 use over_tailnet::{OverTailnet, TailnetGate};
 use status::{
     BridgeError, ChangeError, CloneUnopened, CoreError, DaemonError, HeldBridgeError, HoldersError,
@@ -1211,168 +1213,6 @@ struct Host {
 
 const ACK_POSTS_MAX: usize = 64;
 const _: () = assert!(ACK_POSTS_MAX > 0);
-
-const CHAT_TURNS_MAX: usize = 256;
-const _: () = assert!(CHAT_TURNS_MAX > 0);
-
-#[derive(Clone)]
-enum ChatTurnItem {
-    Response(AskResponse),
-    Error { code: Code, message: String },
-}
-
-impl ChatTurnItem {
-    fn of_result(result: Result<AskResponse, Status>) -> ChatTurnItem {
-        match result {
-            Ok(response) => ChatTurnItem::Response(response),
-            Err(status) => ChatTurnItem::Error {
-                code: status.code(),
-                message: status.message().to_owned(),
-            },
-        }
-    }
-
-    fn to_result(&self) -> Result<AskResponse, Status> {
-        match self {
-            ChatTurnItem::Response(response) => Ok(response.clone()),
-            ChatTurnItem::Error { code, message } => Err(Status::new(*code, message.clone())),
-        }
-    }
-}
-
-struct ChatTurnProgress {
-    items: Vec<ChatTurnItem>,
-    finished: bool,
-}
-
-struct ChatTurn {
-    progress: Mutex<ChatTurnProgress>,
-    notify: tokio::sync::Notify,
-}
-
-impl ChatTurn {
-    fn new() -> ChatTurn {
-        ChatTurn {
-            progress: Mutex::new(ChatTurnProgress {
-                items: Vec::new(),
-                finished: false,
-            }),
-            notify: tokio::sync::Notify::new(),
-        }
-    }
-
-    fn push(&self, result: Result<AskResponse, Status>) {
-        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        if progress.finished {
-            return;
-        }
-        progress.items.push(ChatTurnItem::of_result(result));
-        drop(progress);
-        self.notify.notify_waiters();
-    }
-
-    fn finish(&self) {
-        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        progress.finished = true;
-        drop(progress);
-        self.notify.notify_waiters();
-    }
-
-    fn finish_with_error(&self, status: Status) {
-        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        if !progress.finished {
-            progress.items.push(ChatTurnItem::of_result(Err(status)));
-            progress.finished = true;
-        }
-        drop(progress);
-        self.notify.notify_waiters();
-    }
-
-    fn subscribe(self: &Arc<Self>) -> ReceiverStream<Result<AskResponse, Status>> {
-        let (tx, rx) = tokio::sync::mpsc::channel(STEPS_WAITING);
-        const { assert!(STEPS_WAITING > 0) };
-        let turn = Arc::clone(self);
-        task::spawn(async move {
-            let mut cursor = 0usize;
-            loop {
-                let notified = turn.notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let (batch, finished) = {
-                    let progress = turn.progress.lock().unwrap_or_else(PoisonError::into_inner);
-                    let batch = progress.items[cursor..].to_vec();
-                    cursor += batch.len();
-                    (batch, progress.finished)
-                };
-                for item in batch {
-                    if tx.send(item.to_result()).await.is_err() {
-                        return;
-                    }
-                }
-                if finished {
-                    return;
-                }
-                tokio::select! {
-                    () = tx.closed() => return,
-                    () = notified => {}
-                }
-            }
-        });
-        ReceiverStream::new(rx)
-    }
-}
-
-enum ChatTurnLookup {
-    Started(Arc<ChatTurn>),
-    Existing(Arc<ChatTurn>),
-}
-
-struct ChatTurnsState {
-    entries: HashMap<NonZeroU64, Arc<ChatTurn>>,
-    order: VecDeque<NonZeroU64>,
-    capacity: usize,
-}
-
-struct ChatTurns {
-    state: Mutex<ChatTurnsState>,
-}
-
-impl Default for ChatTurns {
-    fn default() -> Self {
-        ChatTurns::with_capacity(CHAT_TURNS_MAX)
-    }
-}
-
-impl ChatTurns {
-    fn with_capacity(capacity: usize) -> ChatTurns {
-        assert!(capacity > 0);
-        ChatTurns {
-            state: Mutex::new(ChatTurnsState {
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-                capacity,
-            }),
-        }
-    }
-
-    fn begin_or_attach(&self, key: NonZeroU64) -> ChatTurnLookup {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = state.entries.get(&key) {
-            return ChatTurnLookup::Existing(Arc::clone(existing));
-        }
-        while state.entries.len() >= state.capacity {
-            let Some(oldest) = state.order.pop_front() else {
-                break;
-            };
-            state.entries.remove(&oldest);
-        }
-        let turn = Arc::new(ChatTurn::new());
-        let previous = state.entries.insert(key, Arc::clone(&turn));
-        assert!(previous.is_none());
-        state.order.push_back(key);
-        ChatTurnLookup::Started(turn)
-    }
-}
 
 struct PostingAckGuard {
     active: Arc<Mutex<HashSet<ack::PostKey>>>,
@@ -5772,39 +5612,6 @@ where
     ReceiverStream::new(steps)
 }
 
-fn talked_chat<T>(
-    turn: Arc<ChatTurn>,
-    sessions: Arc<SessionModes>,
-    mode: AskMode,
-    resumed: Option<SessionId>,
-    talk: T,
-) where
-    T: FnOnce(&program::Wanted, &dyn Fn(Step)) -> Option<Result<(), String>> + Send + 'static,
-{
-    let running = Arc::clone(&turn);
-    let talking = task::spawn_blocking(move || {
-        let wanted = program::Wanted::always();
-        let first = Cell::new(true);
-        let hear = |step: Step| {
-            let initial = first.replace(false);
-            let answer = record_ask_step(&sessions, mode, resumed.as_ref(), initial, step);
-            running.push(answer);
-        };
-        if let Some(Err(why)) = talk(&wanted, &hear) {
-            running.push(Err(Status::from(PreconditionFailed::new(why))));
-        }
-        running.finish();
-    });
-    task::spawn(async move {
-        if let Err(error) = talking.await {
-            if !error.is_cancelled() {
-                log::say(&format!("ask task failed: {error}"));
-            }
-            turn.finish_with_error(Status::from(InternalError::TurnRunnerFailed));
-        }
-    });
-}
-
 fn project_of(folder: &str) -> Result<String, InvalidRequest> {
     let folder = Path::new(folder);
     if !folder.is_absolute() {
@@ -6175,18 +5982,18 @@ impl Host {
         }
         self.trust_ask(asked.trust_target()).await;
         let sessions = Arc::clone(&self.ask_sessions);
-        if let Some(turn_key) = asked.chat_turn() {
-            let steps = match self.chat_turns.begin_or_attach(turn_key) {
-                ChatTurnLookup::Existing(turn) => turn.subscribe(),
-                ChatTurnLookup::Started(turn) => {
-                    let steps = turn.subscribe();
-                    talked_chat(
-                        turn,
+        if let Some(prompt) = asked.chat_prompt() {
+            let resumed = asked.resumed().cloned();
+            let steps = match self.chat_turns.begin(prompt, resumed.as_ref())? {
+                Begun::Attached(turn) => turn.subscribe(),
+                Begun::Started(started) => {
+                    let steps = started.turn().subscribe();
+                    task::spawn(started.run(
+                        Arc::clone(&self.watchers),
                         sessions,
-                        mode,
-                        asked.resumed().cloned(),
+                        resumed,
                         move |wanted, hear| asked.talk_with_gate(wanted, None, hear),
-                    );
+                    ));
                     steps
                 }
             };
@@ -8524,70 +8331,5 @@ mod tests {
         drop(flows_tx);
         core_thread.join().unwrap();
         flows_thread.join().unwrap();
-    }
-
-    #[test]
-    fn chat_turns_ledger_replays_attaches_and_evicts_fifo() {
-        use std::num::NonZeroU64;
-
-        use super::{AskResponse, ChatTurnLookup, ChatTurns};
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let ledger = ChatTurns::with_capacity(2);
-            let first = NonZeroU64::new(1).unwrap();
-            let second = NonZeroU64::new(2).unwrap();
-            let third = NonZeroU64::new(3).unwrap();
-
-            let ChatTurnLookup::Started(turn1) = ledger.begin_or_attach(first) else {
-                panic!("first key must start a turn");
-            };
-            let ChatTurnLookup::Existing(attached) = ledger.begin_or_attach(first) else {
-                panic!("duplicate key must attach to existing turn");
-            };
-            let mut live = attached.subscribe();
-            let first_msg = AskResponse {
-                step: Some(crate::api::ask_response::Step::Said("part 1".to_owned())),
-                runner: None,
-            };
-            let second_msg = AskResponse {
-                step: Some(crate::api::ask_response::Step::Said("part 2".to_owned())),
-                runner: None,
-            };
-            turn1.push(Ok(first_msg.clone()));
-            assert_eq!(live.next().await.unwrap().unwrap(), first_msg);
-            turn1.push(Ok(second_msg.clone()));
-            turn1.finish();
-            assert_eq!(live.next().await.unwrap().unwrap(), second_msg);
-            assert!(live.next().await.is_none());
-
-            let ChatTurnLookup::Existing(replayed_turn) = ledger.begin_or_attach(first) else {
-                panic!("finished key must still replay while within capacity");
-            };
-            let mut replayed = replayed_turn.subscribe();
-            assert_eq!(replayed.next().await.unwrap().unwrap(), first_msg);
-            assert_eq!(replayed.next().await.unwrap().unwrap(), second_msg);
-            assert!(replayed.next().await.is_none());
-
-            assert!(matches!(
-                ledger.begin_or_attach(second),
-                ChatTurnLookup::Started(_)
-            ));
-            assert!(matches!(
-                ledger.begin_or_attach(third),
-                ChatTurnLookup::Started(_)
-            ));
-            assert!(matches!(
-                ledger.begin_or_attach(second),
-                ChatTurnLookup::Existing(_)
-            ));
-            assert!(matches!(
-                ledger.begin_or_attach(first),
-                ChatTurnLookup::Started(_)
-            ));
-        });
     }
 }

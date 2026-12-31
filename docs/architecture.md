@@ -421,7 +421,10 @@ as not served:
   or `git worktree add`, and Talk gets no `lune start`, `lune ask` or
   `lune prune`. A session started at the ask box can't be resumed from the
   phone, nor the other way round; Talk is one session for both. Only Chat, which
-  runs no tools, reaches a bridged machine.
+  runs no tools, reaches a bridged machine. A Chat turn runs on in luned when the
+  phone stops or loses it, so that the same message sent again hears that turn
+  and runs no second one. A newer message in its session stops it first, and
+  one that failed runs again. luned keeps the last 256 turns in memory only.
 - `ListWork`, `IssueRepositories`, `Prunes`, `Prune` and `Rebase`.
 - `MakeWorktree`, only when it opens an agent.
 - `ChangeProjects`, only to close a view or a worktree, rename a project, a
