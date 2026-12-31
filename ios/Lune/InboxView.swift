@@ -240,7 +240,19 @@ private struct InboxList: View {
         let warnings = warningDismissals.visible(in: slice.launchWarnings, machineFilter: only)
         let needs = partition.needs
         let waiting = partition.waiting
+        let activeFilter = only.map { machine in
+            InboxActiveFilterBannerPresentation(
+                machine: machine,
+                hiddenAttentionCount: slice.layout.hiddenAttentionCount(only: machine))
+        }
         MoonList {
+            if let activeFilter {
+                Section {
+                    InboxActiveFilterBanner(
+                        presentation: activeFilter,
+                        clearFilter: clearFilter)
+                }
+            }
             OfflineMachinesSection(
                 machines: away,
                 staleFooter: MachineReachability.inboxStaleFooter(
@@ -264,20 +276,13 @@ private struct InboxList: View {
             }
             Section {
                 if waiting.isEmpty {
+                    let emptyState = InboxWaitingEmptyState(
+                        only: only,
+                        hasAwayMachines: !away.isEmpty)
                     ContentUnavailableView {
-                        if away.isEmpty {
-                            Label("No agents waiting", systemImage: "tray")
-                        } else {
-                            Label("Waiting status incomplete", systemImage: "wifi.exclamationmark")
-                        }
+                        Label(emptyState.title, systemImage: emptyState.systemImage)
                     } description: {
-                        if !away.isEmpty {
-                            Text("Waiting agents will appear here when machines reconnect.")
-                        } else if let only {
-                            Text("No agents on \(only) are waiting for a reply.")
-                        } else {
-                            Text("Agents that need a reply will appear here.")
-                        }
+                        Text(emptyState.description)
                     } actions: {
                         if only != nil {
                             TouchTargetButton("Show every machine", action: clearFilter)
