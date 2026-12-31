@@ -97,7 +97,8 @@ final class OvernightQueueCoordinator {
             reloading.insert(machine)
             return
         }
-        await runLoad(on: machine, in: luned, announcements: announcements)
+        await runLoad(
+            on: machine, in: luned, announcements: announcements, trigger: .automatic)
     }
 
     @discardableResult
@@ -106,7 +107,7 @@ final class OvernightQueueCoordinator {
         reached: Bool,
         in luned: some OvernightQueueFetching,
         announcements: AnnouncementBus,
-        onSensory: @escaping (SensoryFeedback) -> Void = { _ in }
+        onSensory: @escaping (SensoryFeedback) -> Void
     ) -> Task<Void, Never>? {
         guard
             OvernightQueueSection.retryStatus(
@@ -122,8 +123,7 @@ final class OvernightQueueCoordinator {
                 on: machine,
                 in: luned,
                 announcements: announcements,
-                manualRetry: true,
-                onSensory: onSensory
+                trigger: .retry(onSensory: onSensory)
             )
         }
     }
@@ -159,6 +159,31 @@ final class OvernightQueueCoordinator {
 }
 
 extension OvernightQueueCoordinator {
+    private enum LoadTrigger {
+        case automatic
+        case retry(onSensory: (SensoryFeedback) -> Void)
+
+        var isRetry: Bool {
+            switch self {
+            case .automatic: false
+            case .retry: true
+            }
+        }
+
+        func fire(_ feedback: SensoryFeedback) {
+            switch self {
+            case .automatic: break
+            case .retry(let onSensory): onSensory(feedback)
+            }
+        }
+    }
+
+    private enum LoadPassOutcome {
+        case answered
+        case superseded
+        case cancelled
+    }
+
     private enum Mutation {
         case remove(OvernightOrder)
         case clearNeedingYou
@@ -189,8 +214,7 @@ extension OvernightQueueCoordinator {
         on machine: String,
         in luned: some OvernightQueueFetching,
         announcements: AnnouncementBus,
-        manualRetry: Bool = false,
-        onSensory: @escaping (SensoryFeedback) -> Void = { _ in }
+        trigger: LoadTrigger
     ) async {
         defer {
             loading.remove(machine)
@@ -199,16 +223,17 @@ extension OvernightQueueCoordinator {
                 Task { await load(on: machine, in: luned, announcements: announcements) }
             }
         }
-        for pass in 0..<Self.reloadPassesMax {
+        var unanswered = trigger
+        for _ in 0..<Self.reloadPassesMax {
             reloading.remove(machine)
-            let completed = await runLoadPass(
-                on: machine,
-                in: luned,
-                announcements: announcements,
-                manualRetry: manualRetry && pass == 0,
-                onSensory: onSensory
-            )
-            guard completed, reloading.contains(machine) else { return }
+            let outcome = await runLoadPass(
+                on: machine, in: luned, announcements: announcements, trigger: unanswered)
+            switch outcome {
+            case .answered: unanswered = .automatic
+            case .superseded: break
+            case .cancelled: return
+            }
+            guard reloading.contains(machine) else { return }
         }
     }
 
@@ -216,12 +241,11 @@ extension OvernightQueueCoordinator {
         on machine: String,
         in luned: some OvernightQueueFetching,
         announcements: AnnouncementBus,
-        manualRetry: Bool,
-        onSensory: (SensoryFeedback) -> Void
-    ) async -> Bool {
+        trigger: LoadTrigger
+    ) async -> LoadPassOutcome {
         let version = changes[machine]
         let pendingBusy: PendingAnnouncement? =
-            if manualRetry, canAnnounce(in: announcements) {
+            if trigger.isRetry, canAnnounce(in: announcements) {
                 announcements.post(
                     .retryingOvernightQueue(on: machine),
                     settles: AnnouncementBus.busySettle,
@@ -237,42 +261,28 @@ extension OvernightQueueCoordinator {
         }
         do {
             let queue = try await luned.overnightQueue(on: machine)
-            guard !Task.isCancelled else { return false }
-            if changes[machine] == version {
-                finishLoadSuccess(
-                    on: machine,
-                    queue: queue,
-                    announcements: announcements,
-                    manualRetry: manualRetry,
-                    onSensory: onSensory
-                )
-            }
+            guard !Task.isCancelled else { return .cancelled }
+            guard changes[machine] == version else { return .superseded }
+            recordLoadSuccess(
+                on: machine, queue: queue, announcements: announcements, trigger: trigger)
         } catch {
-            guard !Task.isCancelled else { return false }
-            if changes[machine] == version {
-                recordLoadFailure(
-                    on: machine,
-                    reason: reason(error),
-                    announcements: announcements,
-                    forceAnnounce: manualRetry
-                )
-                if manualRetry {
-                    onSensory(.error)
-                }
-            }
+            guard !Task.isCancelled else { return .cancelled }
+            guard changes[machine] == version else { return .superseded }
+            recordLoadFailure(
+                on: machine, reason: reason(error), announcements: announcements,
+                trigger: trigger)
         }
-        return true
+        return .answered
     }
 
-    private func finishLoadSuccess(
+    private func recordLoadSuccess(
         on machine: String,
         queue: OvernightQueue?,
         announcements: AnnouncementBus,
-        manualRetry: Bool,
-        onSensory: (SensoryFeedback) -> Void
+        trigger: LoadTrigger
     ) {
         let hadLoadError = loadErrors.removeValue(forKey: machine) != nil
-        if manualRetry, hadLoadError, canAnnounce(in: announcements) {
+        if trigger.isRetry, hadLoadError, canAnnounce(in: announcements) {
             announcements.post(.loadedOvernightQueue(on: machine), on: surface)
         }
         if let queue {
@@ -283,9 +293,7 @@ extension OvernightQueueCoordinator {
         } else {
             queues.removeValue(forKey: machine)
         }
-        if manualRetry {
-            onSensory(.success)
-        }
+        trigger.fire(.success)
     }
 
     private func apply(
@@ -333,12 +341,13 @@ extension OvernightQueueCoordinator {
         on machine: String,
         reason message: String,
         announcements: AnnouncementBus,
-        forceAnnounce: Bool = false
+        trigger: LoadTrigger
     ) {
+        trigger.fire(.error)
         let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines)
         let alreadyAnnounced =
             loadErrors[machine].map { $0.normalized == normalized && $0.announced } ?? false
-        guard canAnnounce(in: announcements), forceAnnounce || !alreadyAnnounced else {
+        guard canAnnounce(in: announcements), trigger.isRetry || !alreadyAnnounced else {
             loadErrors[machine] = LoadError(
                 message: message, normalized: normalized, announced: alreadyAnnounced)
             return

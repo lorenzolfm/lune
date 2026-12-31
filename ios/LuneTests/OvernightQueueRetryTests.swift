@@ -278,6 +278,59 @@ extension OvernightQueueRetryTests {
         #expect(sensory == [.impact(weight: .light)])
     }
 
+    @Test func aRetrySupersededByAFailedChangeReportsTheReload() async throws {
+        try await withLuned(
+            watching: "other", machines: [emptyMachine("nixos", reached: .reached)]
+        ) { luned in
+            let coordinator = OvernightQueueCoordinator()
+            let fetcher = FakeOvernightQueueFetcher()
+            var posted: [Spoken] = []
+            var sensory: [SensoryFeedback] = []
+            var failures: [String] = []
+            let bus = AnnouncementBus(deliver: { posted.append($0) })
+            let err = Unanswered.Refused(why: Explained("timeout"))
+            let order = try #require(queue([.queued]).orders.first)
+
+            coordinator.isVisible = true
+            await loadSingle(
+                coordinator, fetcher: fetcher, announcements: bus, result: .failure(err))
+            posted.removeAll()
+
+            let task = try #require(
+                coordinator.retry(
+                    on: "nixos", reached: true, in: fetcher, announcements: bus,
+                    onSensory: { sensory.append($0) }))
+            await waitUntil { fetcher.pendingCount(for: "nixos") == 1 }
+            coordinator.remove(
+                order,
+                on: "nixos",
+                in: luned,
+                feedback: FlowControlFeedback(
+                    announcements: bus,
+                    onSensory: { _ in },
+                    onFailure: { failures.append($0) }
+                )
+            )
+            for _ in 0..<500 where !coordinator.busyOrders.isEmpty {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(coordinator.busyOrders.isEmpty)
+            #expect(failures.count == 1)
+
+            fetcher.resume("nixos", with: .success(nil))
+            await waitUntil { fetcher.pendingCount(for: "nixos") == 1 }
+            #expect(sensory == [.impact(weight: .light)])
+
+            fetcher.resume("nixos", with: .failure(err))
+            await task.value
+            #expect(
+                posted.last
+                    == Spoken("Error: Couldn’t load overnight queue on nixos: timeout", .high))
+            #expect(sensory == [.impact(weight: .light), .error])
+            #expect(fetcher.callCount(for: "nixos") == 3)
+        }
+    }
+
     private func loadSingle(
         _ coordinator: OvernightQueueCoordinator,
         fetcher: FakeOvernightQueueFetcher,

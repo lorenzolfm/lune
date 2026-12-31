@@ -134,18 +134,21 @@ struct OvernightQueuePresentationTests {
         let emptyQueue = OvernightQueue(orders: [], admission: .open(limits: limits), notices: [])
 
         let blocked = coordinator.retry(
-            on: "nixos", reached: false, in: fetcher, announcements: announcements)
+            on: "nixos", reached: false, in: fetcher, announcements: announcements,
+            onSensory: { _ in })
         #expect(blocked == nil)
         #expect(coordinator.loading.isEmpty)
         #expect(fetcher.callCount(for: "nixos") == 0)
 
         let first = try #require(
             coordinator.retry(
-                on: "nixos", reached: true, in: fetcher, announcements: announcements))
+                on: "nixos", reached: true, in: fetcher, announcements: announcements,
+                onSensory: { _ in }))
         #expect(coordinator.loading == ["nixos"])
 
         let duplicate = coordinator.retry(
-            on: "nixos", reached: true, in: fetcher, announcements: announcements)
+            on: "nixos", reached: true, in: fetcher, announcements: announcements,
+            onSensory: { _ in })
         #expect(duplicate == nil)
 
         for _ in 0..<100 where fetcher.pendingCount(for: "nixos") == 0 {
