@@ -370,12 +370,7 @@ private struct Marking: View {
                     if !badges.isEmpty {
                         BadgeWrapLayout(spacing: 6) {
                             ForEach(badges) { badge in
-                                Text(badge.text)
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .foregroundStyle(badge.tone.foreground)
-                                    .background(badge.tone.background, in: Capsule())
+                                WorkBadgeChip(badge: badge)
                             }
                         }
                     }
