@@ -26,7 +26,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use luned::Destination;
 use luned::files::{
@@ -125,6 +125,8 @@ const PICKER_WIDTH_MIN: u16 = 64;
 const PALETTE_WIDTH_MIN: u16 = 64;
 
 const PALETTE_WIDTH_MAX: u16 = 108;
+
+const _: () = assert!(PICKER_WIDTH_MIN >= MIN_HALF * 2 + BORDER_LINES);
 
 const _: () = assert!(PALETTE_WIDTH_MIN <= PALETTE_WIDTH_MAX);
 
@@ -5322,11 +5324,22 @@ impl Picker {
     }
 
     pub fn area(over: Rect) -> Rect {
-        let three_fifths = u16::try_from(u32::from(over.width) * 3 / 5)
+        let three_fifths_width = u16::try_from(u32::from(over.width) * 3 / 5)
             .expect("three fifths of a width fits its type");
-        let width = three_fifths.max(over.width.min(PICKER_WIDTH_MIN));
+        let three_fifths_height = u16::try_from(u32::from(over.height) * 3 / 5)
+            .expect("three fifths of a height fits its type");
+        let width = three_fifths_width.max(over.width.min(PICKER_WIDTH_MIN));
         let x = over.x + (over.width - width) / 2;
-        Rect::new(x, over.y + over.height / 5, width, over.height * 3 / 5)
+        let area = Rect::new(x, over.y + over.height / 5, width, three_fifths_height);
+        assert!(
+            area.right() <= over.right(),
+            "the picker fits the width it is drawn over"
+        );
+        assert!(
+            area.bottom() <= over.bottom(),
+            "the picker fits the height it is drawn over"
+        );
+        area
     }
 
     fn compact(over: Rect) -> Rect {
@@ -10094,7 +10107,12 @@ impl Picker {
         let Some(help) = help else {
             return Spots::default();
         };
-        let hints = fit_footer_hints(usize::from(help.width), self.keys(shortcuts));
+        let tiered = self
+            .keys(shortcuts)
+            .into_iter()
+            .map(|(hint, label)| (hint, label, HintDropOrder::of(hint)))
+            .collect();
+        let hints = menu::fit_hints(usize::from(help.width), tiered);
         let (keys, spots) = menu::keyed(usize::from(help.width), &hints);
         let keys = moonlight::line_on(keys, moonlight::LIFTED);
         buffer.set_line(help.x, help.y, &keys, help.width);
@@ -11156,59 +11174,29 @@ impl Layout {
     }
 }
 
-fn hint_label_width(hint: Hint) -> usize {
-    match hint {
-        Hint::Esc | Hint::Tab | Hint::Delete => 5,
-        Hint::Backspace | Hint::Moves => 4,
-        Hint::Enter | Hint::Space => 7,
-        Hint::Pages => 6,
-        Hint::Char(c) => 2 + c.width().unwrap_or(0),
-        Hint::Ctrl(c) => 7 + c.width().unwrap_or(0),
-        Hint::Alt(c) => 6 + c.width().unwrap_or(0),
-        Hint::AnyKey => 9,
-        Hint::AnyOtherKey => 15,
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HintDropOrder {
+    Dismiss,
+    Primary,
+    SwitchTab,
+    Destructive,
+    Shortcut,
+    Navigation,
 }
 
-fn shortest_labeled_width(hints: &[(Hint, &str)]) -> usize {
-    if hints.is_empty() {
-        return 0;
+impl HintDropOrder {
+    const fn of(hint: Hint) -> Self {
+        match hint {
+            Hint::Esc => Self::Dismiss,
+            Hint::Enter | Hint::Space | Hint::Backspace | Hint::AnyKey | Hint::AnyOtherKey => {
+                Self::Primary
+            }
+            Hint::Tab => Self::SwitchTab,
+            Hint::Delete => Self::Destructive,
+            Hint::Ctrl(_) | Hint::Alt(_) | Hint::Char(_) => Self::Shortcut,
+            Hint::Moves | Hint::Pages => Self::Navigation,
+        }
     }
-    let items: usize = hints
-        .iter()
-        .map(|(hint, label)| hint_label_width(*hint) + 1 + label.width())
-        .sum();
-    items + hints.len() - 1
-}
-
-fn hint_drop_rank(hint: Hint) -> u8 {
-    match hint {
-        Hint::Moves | Hint::Pages => 5,
-        Hint::Ctrl(_) | Hint::Alt(_) | Hint::Char(_) => 4,
-        Hint::Delete => 3,
-        Hint::Tab => 2,
-        Hint::Enter | Hint::Space | Hint::Backspace | Hint::AnyKey | Hint::AnyOtherKey => 1,
-        Hint::Esc => 0,
-    }
-}
-
-fn fit_footer_hints(
-    width: usize,
-    mut hints: Vec<(Hint, &'static str)>,
-) -> Vec<(Hint, &'static str)> {
-    let room = width.saturating_sub(1);
-    while hints.len() > 1 && shortest_labeled_width(&hints) > room {
-        let Some(drop_at) = hints
-            .iter()
-            .enumerate()
-            .max_by_key(|(index, (hint, _))| (hint_drop_rank(*hint), *index))
-            .map(|(index, _)| index)
-        else {
-            break;
-        };
-        hints.remove(drop_at);
-    }
-    hints
 }
 
 #[cfg(test)]

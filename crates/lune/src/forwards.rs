@@ -15,12 +15,10 @@ use luned::forwards::{
 };
 use luned::log;
 use luned::ports::ListeningPort;
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::cadence::Cadence;
 use crate::fuzzy::SingleLine;
@@ -31,6 +29,7 @@ use crate::menu::{self, Hint};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::sidebar::{ACCENT, ERROR, SpinnerFrame, WAITING};
+use crate::sweep;
 
 const WIDTH_MAX: u16 = 106;
 
@@ -856,29 +855,31 @@ impl ForwardsModal {
         }
 
         let active_selected = matches!(rows.get(self.cursor), Some(Row::Active { .. }));
-        let mut hints: Vec<(Hint, &str)> = vec![
-            (Hint::Enter, "open"),
-            (Hint::Ctrl('f'), "toggle"),
-            (Hint::Ctrl('y'), "yank"),
+        let mut hints = vec![
+            (Hint::Enter, "open", HintDropOrder::Open),
+            (Hint::Ctrl('f'), "toggle", HintDropOrder::Toggle),
+            (Hint::Ctrl('y'), "yank", HintDropOrder::Yank),
         ];
         if active_selected {
-            hints.push((Hint::Ctrl('d'), "stop"));
+            hints.push((Hint::Ctrl('d'), "stop", HintDropOrder::Stop));
         }
-        hints.push((Hint::Ctrl('r'), "refresh"));
+        hints.push((Hint::Ctrl('r'), "refresh", HintDropOrder::Refresh));
         if self.remotes.len() > 1 {
-            hints.push((Hint::Tab, "machine"));
+            hints.push((Hint::Tab, "machine", HintDropOrder::SwitchMachine));
         }
-        hints.push((Hint::Esc, "dismiss"));
+        hints.push((Hint::Esc, "dismiss", HintDropOrder::Dismiss));
         let footer_x = box_rect.x + 1;
-        let footer_area_width = box_rect.width.saturating_sub(2);
+        let footer_area_width = box_rect.width - 2;
+        assert!(footer_area_width >= 2);
         let footer_area_width_usize = usize::from(footer_area_width);
-        let hints = fit_footer_hints(footer_area_width_usize, hints);
+        let hints = menu::fit_hints(footer_area_width_usize, hints);
         let footer = moonlight::line_on(
             menu::keys_line(footer_area_width_usize, &hints),
             moonlight::LIFTED,
         );
         let footer_width = u16::try_from(footer.width().min(footer_area_width_usize))
             .expect("footer width <= footer_area_width <= WIDTH_MAX");
+        assert!(footer_x + footer_width < box_rect.right());
         buffer.set_line(footer_x, footer_y, &footer, footer_width);
         let input_area = Rect::new(inner_x, input_y, inner_width, 1);
         let input_col = 2u16.saturating_add(viewport_cursor_col);
@@ -995,94 +996,64 @@ fn render_row(
         }
     };
     let line = moonlight::selection_line(Line::from(spans), state, row_bg);
-    truncate_spans(line.spans, inner_width)
+    truncate_line(line, inner_width)
 }
 
-fn truncate_spans(spans: Vec<Span<'static>>, max_width: usize) -> Line<'static> {
-    let total: usize = spans.iter().map(Span::width).sum();
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HintDropOrder {
+    Dismiss,
+    Open,
+    Stop,
+    Toggle,
+    SwitchMachine,
+    Yank,
+    Refresh,
+}
+
+fn line_cells(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| sweep::cells(&span.content)).sum()
+}
+
+fn truncate_line(line: Line<'static>, max_width: usize) -> Line<'static> {
+    let line_style = line.style;
+    let total = line_cells(&line.spans);
     if total <= max_width {
-        return Line::from(spans);
+        return line;
     }
     if max_width == 0 {
-        return Line::default();
+        return Line::default().style(line_style);
     }
     let mut budget = max_width - 1;
-    let mut out = Vec::with_capacity(spans.len());
-    for span in spans {
-        let width = span.width();
+    let mut out = Vec::with_capacity(line.spans.len());
+    let mut truncated = false;
+    for span in line.spans {
+        let width = sweep::cells(&span.content);
         if width <= budget {
             out.push(span);
             budget -= width;
         } else {
             let style = span.style;
             let mut text = String::new();
-            for grapheme in span.content.graphemes(true) {
-                let grapheme_width = grapheme.width();
+            for grapheme in span.styled_graphemes(Style::new()) {
+                let grapheme_width = usize::from(grapheme.symbol.cell_width());
                 if grapheme_width > budget {
                     break;
                 }
-                text.push_str(grapheme);
+                text.push_str(grapheme.symbol);
                 budget -= grapheme_width;
             }
             text.push('…');
             out.push(Span::styled(text, style));
+            truncated = true;
             break;
         }
     }
-    Line::from(out)
-}
-
-fn hint_label_width(hint: Hint) -> usize {
-    match hint {
-        Hint::Esc | Hint::Tab | Hint::Delete => 5,
-        Hint::Backspace | Hint::Moves => 4,
-        Hint::Enter | Hint::Space => 7,
-        Hint::Pages => 6,
-        Hint::Char(c) => 2 + c.width().unwrap_or(0),
-        Hint::Ctrl(c) => 7 + c.width().unwrap_or(0),
-        Hint::Alt(c) => 6 + c.width().unwrap_or(0),
-        Hint::AnyKey => 9,
-        Hint::AnyOtherKey => 15,
-    }
-}
-
-fn shortest_labeled_width(hints: &[(Hint, &str)]) -> usize {
-    if hints.is_empty() {
-        return 0;
-    }
-    let items: usize = hints
-        .iter()
-        .map(|(hint, label)| hint_label_width(*hint) + 1 + label.width())
-        .sum();
-    items + hints.len() - 1
-}
-
-fn hint_drop_rank(hint: Hint) -> u8 {
-    match hint {
-        Hint::Ctrl('r') => 6,
-        Hint::Tab => 4,
-        Hint::Ctrl('f') => 3,
-        Hint::Ctrl('d') => 2,
-        Hint::Enter => 1,
-        Hint::Esc => 0,
-        _ => 5,
-    }
-}
-
-fn fit_footer_hints(width: usize, mut hints: Vec<(Hint, &str)>) -> Vec<(Hint, &str)> {
-    let room = width.saturating_sub(1);
-    while hints.len() > 1 && shortest_labeled_width(&hints) > room {
-        let Some(drop_at) = hints
-            .iter()
-            .enumerate()
-            .max_by_key(|(index, (hint, _))| (hint_drop_rank(*hint), *index))
-            .map(|(index, _)| index)
-        else {
-            break;
-        };
-        hints.remove(drop_at);
-    }
-    hints
+    assert!(truncated, "overflowing line must emit an ellipsis");
+    assert!(
+        line_cells(&out) <= max_width,
+        "truncated line must fit max_width"
+    );
+    Line::from(out).style(line_style)
 }
 
 fn port_detail(port: &ListeningPort) -> String {
@@ -2273,6 +2244,48 @@ mod tests {
             assert!(
                 active_text.ends_with('…'),
                 "expected overflowing active row at width {max_width} to end with ellipsis: {active_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_line_preserves_style_and_fits_wide_and_emoji_graphemes_in_buffer() {
+        let row_style = Style::new().bg(moonlight::LIFTED);
+        let family = "👩\u{200d}👩\u{200d}👧";
+        let sample = Line::from(vec![
+            Span::styled("⚠️ ", Style::new().fg(WAITING)),
+            Span::styled(
+                format!("{family} 日本語 service"),
+                Style::new().fg(moonlight::TEXT),
+            ),
+        ])
+        .style(row_style);
+
+        let zero = truncate_line(sample.clone(), 0);
+        assert_eq!(zero.spans.len(), 0);
+        assert_eq!(zero.style, row_style);
+
+        let one = truncate_line(sample.clone(), 1);
+        assert_eq!(one.style, row_style);
+        assert_eq!(line_cells(&one.spans), 1);
+        assert_eq!(one.to_string(), "…");
+
+        let exact_width = line_cells(&sample.spans);
+        let exact = truncate_line(sample.clone(), exact_width);
+        assert_eq!(exact.style, row_style);
+        assert!(!exact.to_string().ends_with('…'));
+
+        for width in 2..exact_width {
+            let cut = truncate_line(sample.clone(), width);
+            assert_eq!(cut.style, row_style);
+            assert!(line_cells(&cut.spans) <= width);
+            let area = Rect::new(0, 0, u16::try_from(width).unwrap(), 1);
+            let mut buffer = Buffer::empty(area);
+            buffer.set_line(0, 0, &cut, area.width);
+            let rendered = buffer_lines(&buffer, area).pop().unwrap();
+            assert!(
+                rendered.trim_end().ends_with('…'),
+                "ellipsis clipped at width {width}: {rendered:?}"
             );
         }
     }
