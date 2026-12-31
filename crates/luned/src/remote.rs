@@ -71,6 +71,16 @@ const ALIVE_EVERY: u32 = 5;
 const ALIVE_MISSES: u32 = 2;
 const CONNECT_SECS: u32 = 10;
 
+const SSH_LIVENESS_ARGS: usize = 6;
+const SSH_SHARING_ARGS: usize = 6;
+
+const _: () = assert!(SHARED_FOR > 0);
+const _: () = assert!(ALIVE_EVERY > 0);
+const _: () = assert!(ALIVE_MISSES > 0);
+const _: () = assert!(CONNECT_SECS > 0);
+const _: () = assert!((CONNECT_SECS as u64) < client::REACH.as_secs());
+const _: () = assert!((ALIVE_EVERY as u64) * (ALIVE_MISSES as u64) < client::REACH.as_secs());
+
 const SOCKET_PATH_MAX: usize = 103;
 
 const SOCKET_MAKING: usize = 17;
@@ -521,20 +531,21 @@ impl Drop for Bridged {
 }
 
 #[must_use]
-pub fn ssh_liveness() -> Vec<String> {
+pub fn ssh_liveness() -> [String; SSH_LIVENESS_ARGS] {
     [
+        "-o".to_owned(),
         format!("ServerAliveInterval={ALIVE_EVERY}"),
+        "-o".to_owned(),
         format!("ServerAliveCountMax={ALIVE_MISSES}"),
+        "-o".to_owned(),
         format!("ConnectTimeout={CONNECT_SECS}"),
     ]
-    .into_iter()
-    .flat_map(|option| ["-o".to_owned(), option])
-    .collect()
 }
 
 #[must_use]
 pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
-    let mut args: Vec<OsString> = ssh_liveness().into_iter().map(OsString::from).collect();
+    let mut args = Vec::with_capacity(SSH_LIVENESS_ARGS + SSH_SHARING_ARGS);
+    args.extend(ssh_liveness().into_iter().map(OsString::from));
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in destination.as_str().bytes() {
         hash ^= u64::from(byte);
@@ -544,9 +555,10 @@ pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
     let folder = folder.as_os_str().as_bytes();
     let too_long = folder.len() + name.len() + SOCKET_MAKING > SOCKET_PATH_MAX;
     if too_long || folder.iter().copied().any(misread) {
+        assert_eq!(args.len(), SSH_LIVENESS_ARGS);
         return args;
     }
-    assert!(folder.len() <= SOCKET_PATH_MAX);
+    assert!(folder.len() + name.len() + SOCKET_MAKING <= SOCKET_PATH_MAX);
     let mut path = Vec::new();
     for &byte in folder {
         path.extend_from_slice(if byte == b'%' {
@@ -568,6 +580,7 @@ pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
             .into_iter()
             .flat_map(|option| [OsString::from("-o"), option]),
     );
+    assert_eq!(args.len(), SSH_LIVENESS_ARGS + SSH_SHARING_ARGS);
     args
 }
 
@@ -1956,9 +1969,14 @@ mod tests {
         assert_ne!(path(tmpdir, "me@vps"), Some(nixos));
         assert!(options_of(tmpdir, "nixos").starts_with(&ssh_liveness()));
 
-        let too_long = format!("/{}", "x".repeat(70));
+        let max_folder_len = SOCKET_PATH_MAX - "/ssh-0123456789abcdef".len() - SOCKET_MAKING;
+        let fits_exact = format!("/{}", "x".repeat(max_folder_len - 1));
+        assert!(path(&fits_exact, "nixos").is_some(), "{fits_exact:?}");
+        assert!(options_of(&fits_exact, "nixos").starts_with(&ssh_liveness()));
+
+        let one_too_long = format!("/{}", "x".repeat(max_folder_len));
         let special = "/run/user/1000/two words/lune";
-        for unshared in [too_long.as_str(), special] {
+        for unshared in [one_too_long.as_str(), special] {
             let options = options_of(unshared, "nixos");
             assert_eq!(options, ssh_liveness(), "{unshared:?}");
             assert!(

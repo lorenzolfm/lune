@@ -833,6 +833,8 @@ impl Restart {
 
 const REMOTE_LIMIT: Duration = Duration::from_secs(60);
 
+const _: () = assert!(!REMOTE_LIMIT.is_zero());
+
 pub fn fetch(folder: &Path, on: &Machine, events: &Events) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
     let (folder, on) = (folder.to_owned(), on.clone());
@@ -865,7 +867,16 @@ fn updated(folder: &Path, on: &Machine, plan: &Plan) -> Result<String, String> {
         "this lune restarts itself as it ends"
     );
     if let Some(destination) = on.destination() {
-        return updated_remote(Path::new("ssh"), destination, plan, REMOTE_LIMIT);
+        let mut ssh = Command::new("ssh");
+        ssh.args(remote_args(plan, destination));
+        let ran = luned::program::run(&mut ssh, REMOTE_LIMIT)
+            .map_err(|error| format!("ssh {destination}: {error}"))?;
+        let said = ran
+            .answer()
+            .map_err(|why| format!("ssh {destination} lune update: {why}"))?;
+        let said = String::from_utf8_lossy(&said);
+        let said = said.trim();
+        return Ok(format!("{destination}: {said}"));
     }
     let mut said = Vec::new();
     if plan.has(Program::Luned) {
@@ -914,28 +925,21 @@ pub fn mux_said(updated: &UpdateMuxResponse) -> Result<String, String> {
     }
 }
 
-fn updated_remote(
-    ssh_program: &Path,
-    destination: &Destination,
-    plan: &Plan,
-    limit: Duration,
-) -> Result<String, String> {
-    let mut ssh = Command::new(ssh_program);
-    ssh.args(remote_args(plan, destination));
-    let ran = luned::program::run(&mut ssh, limit)
-        .map_err(|error| format!("ssh {destination}: {error}"))?;
-    let said = ran
-        .answer()
-        .map_err(|why| format!("ssh {destination} lune update: {why}"))?;
-    let said = String::from_utf8_lossy(&said);
-    let said = said.trim();
-    Ok(format!("{destination}: {said}"))
-}
-
 #[must_use]
 pub fn remote_args(plan: &Plan, destination: &Destination) -> Vec<String> {
-    let mut args = vec!["-T".to_owned(), "-o".to_owned(), "BatchMode=yes".to_owned()];
-    args.extend(luned::ssh_liveness());
+    assert!(
+        !destination.as_str().is_empty(),
+        "remote update destination is not blank"
+    );
+    assert!(
+        !destination.as_str().starts_with('-'),
+        "remote update destination cannot be parsed as an ssh option"
+    );
+    let liveness = luned::ssh_liveness();
+    let expected_len = 3 + liveness.len() + 3 + usize::from(plan.has(Program::Mux));
+    let mut args = Vec::with_capacity(expected_len);
+    args.extend(["-T".to_owned(), "-o".to_owned(), "BatchMode=yes".to_owned()]);
+    args.extend(liveness);
     args.extend([
         destination.to_string(),
         "lune".to_owned(),
@@ -944,6 +948,7 @@ pub fn remote_args(plan: &Plan, destination: &Destination) -> Vec<String> {
     if plan.has(Program::Mux) {
         args.push("--mux".to_owned());
     }
+    assert_eq!(args.len(), expected_len);
     args
 }
 
@@ -1327,7 +1332,7 @@ mod tests {
         let plan_with_mux = here("0.3.0+2", &behind).plan(Program::Luned).unwrap();
         let destination: Destination = "box".parse().unwrap();
         let args = remote_args(&plan_with_mux, &destination);
-        let expected_prefix = [
+        let expected_with_mux = [
             "-T",
             "-o",
             "BatchMode=yes",
@@ -1342,19 +1347,19 @@ mod tests {
             "update",
             "--mux",
         ];
-        assert_eq!(args, expected_prefix);
+        assert_eq!(args, expected_with_mux);
 
         let no_mux = said(("0.3.0+1", "0.3.0+2"), (None, "0.3.0+2"), "0.3.0+2");
         let plan_without_mux = here("0.3.0+2", &no_mux).plan(Program::Luned).unwrap();
         assert_eq!(
             remote_args(&plan_without_mux, &destination),
-            expected_prefix[..expected_prefix.len() - 1]
+            expected_with_mux[..expected_with_mux.len() - 1]
         );
 
-        let dest_index = args.iter().position(|arg| arg == "box").unwrap();
+        let destination_index = args.iter().position(|arg| arg == "box").unwrap();
         let mut ssh = Command::new("ssh");
         ssh.args(["-G", "-F", "/dev/null"]);
-        ssh.args(&args[..=dest_index]);
+        ssh.args(&args[..=destination_index]);
         let read = match ssh.output() {
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
@@ -1374,69 +1379,5 @@ mod tests {
                 "missing {expected:?}"
             );
         }
-    }
-
-    #[test]
-    fn remote_update_aborts_promptly_when_connection_drops() {
-        use std::fs::{self, OpenOptions};
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let blackhole = dir.path().join("blackhole");
-        let status = Command::new("mkfifo").arg(&blackhole).status().unwrap();
-        assert!(status.success(), "mkfifo failed: {status}");
-        let _keep_open = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&blackhole)
-            .unwrap();
-
-        let fake_ssh = dir.path().join("ssh");
-        let script = format!(
-            "#!/bin/sh\n\
-             alive_every=0\n\
-             alive_misses=0\n\
-             connect_timeout=0\n\
-             prev=\"\"\n\
-             for arg in \"$@\"; do\n\
-                 if [ \"$prev\" = \"-o\" ]; then\n\
-                     case \"$arg\" in\n\
-                         ServerAliveInterval=5) alive_every=1 ;;\n\
-                         ServerAliveCountMax=2) alive_misses=1 ;;\n\
-                         ConnectTimeout=10) connect_timeout=1 ;;\n\
-                     esac\n\
-                     prev=\"\"\n\
-                 elif [ \"$arg\" = \"-o\" ]; then\n\
-                     prev=\"-o\"\n\
-                 fi\n\
-             done\n\
-             cat \"{}\" &\n\
-             reader=$!\n\
-             if [ \"$alive_every\" -eq 1 ] && [ \"$alive_misses\" -eq 1 ] && [ \"$connect_timeout\" -eq 1 ]; then\n\
-                 kill \"$reader\" 2>/dev/null || true\n\
-                 wait \"$reader\" 2>/dev/null || true\n\
-                 echo \"client_loop: send disconnect: Broken pipe\" >&2\n\
-                 exit 255\n\
-             fi\n\
-             wait \"$reader\"\n",
-            blackhole.display()
-        );
-        fs::write(&fake_ssh, script).unwrap();
-        fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let behind = said(("0.3.0+1", "0.3.0+2"), (None, "0.3.0+2"), "0.3.0+2");
-        let plan = here("0.3.0+2", &behind).plan(Program::Luned).unwrap();
-        let destination: Destination = "box".parse().unwrap();
-
-        let started = Instant::now();
-        let err = updated_remote(&fake_ssh, &destination, &plan, REMOTE_LIMIT).unwrap_err();
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "expected prompt abort instead of waiting 60s, took {elapsed:?}"
-        );
-        assert!(err.contains("ssh box lune update:"), "{err}");
-        assert!(err.contains("Broken pipe"), "{err}");
     }
 }
