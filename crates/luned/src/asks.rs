@@ -931,6 +931,7 @@ enum AskKind {
     Chat {
         words: Said,
         resumed: Option<SessionId>,
+        turn: Option<Turn>,
         harness: Harness,
     },
     General {
@@ -958,6 +959,13 @@ enum AskKind {
 pub enum AskWire {
     General(AskRequest),
     Review(AskReviewRequest),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChatPrompt {
+    pub(crate) key: u64,
+    pub(crate) words: Said,
+    pub(crate) harness: Harness,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1355,6 +1363,23 @@ impl Asked {
     }
 
     #[must_use]
+    pub(crate) fn chat_prompt(&self) -> Option<ChatPrompt> {
+        match &self.kind {
+            AskKind::Chat {
+                words,
+                resumed: _,
+                turn,
+                harness,
+            } => turn.map(|turn| ChatPrompt {
+                key: turn.key(),
+                words: words.clone(),
+                harness: *harness,
+            }),
+            AskKind::General { .. } | AskKind::Talk { .. } | AskKind::Review { .. } => None,
+        }
+    }
+
+    #[must_use]
     pub const fn runner(&self) -> Harness {
         match &self.kind {
             AskKind::General { harness, .. } | AskKind::Talk { harness, .. } => harness.harness(),
@@ -1433,9 +1458,7 @@ impl Asked {
                 || !highlighted.is_empty()
                 || !marked_issues.is_empty()
                 || !marked_pulls.is_empty()
-                || harness.is_none()
-                || turn != 0
-                || before.is_some())
+                || harness.is_none())
         {
             return Err(
                 "chat requires an explicit agent and only chat words and an optional session"
@@ -1486,6 +1509,13 @@ impl Asked {
         };
         if let Some(chat) = chat_words {
             let words = parse_trimmed_said("chat_words", &chat, "nothing asked")?;
+            let turn = match (turn, before) {
+                (0, None) => None,
+                (0, Some(_)) => {
+                    return Err("before: a chat with no turn names no turn before it".to_owned());
+                }
+                (key, before) => Some(Turn::new(key, before)?),
+            };
             return Ok((
                 on,
                 Asked {
@@ -1493,6 +1523,7 @@ impl Asked {
                     kind: AskKind::Chat {
                         words,
                         resumed,
+                        turn,
                         harness,
                     },
                     launch_options,
@@ -1553,11 +1584,14 @@ impl Asked {
             AskKind::Chat {
                 words,
                 resumed,
+                turn,
                 harness,
             } => AskWire::General(AskRequest {
                 on,
                 chat_words: Some(words.as_str().to_owned()),
                 resumed: resumed.as_ref().map(|session| session.as_str().to_owned()),
+                turn: turn.map_or(0, Turn::key),
+                before: turn.and_then(Turn::before),
                 harness: Some(harness.to_api().into()),
                 launch_options: self.launch_options.to_api(),
                 ..AskRequest::default()
@@ -1759,6 +1793,7 @@ impl Asked {
             AskKind::Chat {
                 words,
                 resumed,
+                turn: _,
                 harness,
             } => self.run_without_tools(
                 *harness,
@@ -5122,6 +5157,45 @@ console.log(JSON.stringify(results));
             AskMode::Chat(Harness::Pi),
         ] {
             assert!(restored.check_resume(&id, mode).is_err());
+        }
+    }
+
+    #[test]
+    fn chat_round_trips_turn_and_before_and_accepts_legacy_zero_turn() {
+        let legacy = AskRequest {
+            harness: Some(Harness::Codex.to_api().into()),
+            chat_words: Some("hello".into()),
+            turn: 0,
+            before: None,
+            ..AskRequest::default()
+        };
+        let (_, parsed_legacy) = Asked::of(legacy).unwrap();
+        assert_eq!(parsed_legacy.chat_prompt(), None);
+        let wire_legacy = parsed_legacy.asked(None).unwrap();
+        assert_eq!((wire_legacy.turn, wire_legacy.before), (0, None));
+
+        let keyed = AskRequest {
+            harness: Some(Harness::Codex.to_api().into()),
+            chat_words: Some("hello".into()),
+            turn: 99,
+            before: Some(42),
+            ..AskRequest::default()
+        };
+        let (_, parsed) = Asked::of(keyed.clone()).unwrap();
+        let prompt = parsed.chat_prompt().unwrap();
+        assert_eq!((prompt.key, prompt.words.as_str()), (99, "hello"));
+        assert_eq!(prompt.harness, Harness::Codex);
+        let wire = parsed.asked(None).unwrap();
+        assert_eq!((wire.turn, wire.before), (99, Some(42)));
+        assert_eq!(Asked::of(wire).unwrap().1, parsed);
+
+        for (turn, before) in [(99, Some(99)), (0, Some(42))] {
+            let misnamed = AskRequest {
+                turn,
+                before,
+                ..keyed.clone()
+            };
+            assert!(Asked::of(misnamed).is_err(), "{turn} after {before:?}");
         }
     }
 

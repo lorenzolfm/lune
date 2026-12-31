@@ -127,11 +127,13 @@ use crate::{
     talk, terminate, topics, watch, work,
 };
 
+mod chat_turns;
 mod flow_terms;
 mod over_tailnet;
 pub(crate) mod status;
 mod watching;
 
+use chat_turns::{Begun, ChatTurns};
 use over_tailnet::{OverTailnet, TailnetGate};
 use status::{
     BridgeError, ChangeError, CloneUnopened, CoreError, DaemonError, HeldBridgeError, HoldersError,
@@ -483,6 +485,7 @@ pub async fn serve(
         git_refresher,
         github_wake,
         ask_sessions,
+        chat_turns: Arc::default(),
         hardware: Arc::default(),
         cloning: Arc::default(),
         promoting: Arc::default(),
@@ -1194,6 +1197,7 @@ struct Host {
     git_refresher: git::Refresher,
     github_wake: github::Wake,
     ask_sessions: Arc<SessionModes>,
+    chat_turns: Arc<ChatTurns>,
     hardware: Arc<AsyncMutex<hardware::Gauge>>,
     cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
     promoting: Arc<Mutex<HashSet<Dir>>>,
@@ -5517,6 +5521,34 @@ fn holders(projects: &api::projects::Held) -> Result<Holders, HoldersError> {
     }
 }
 
+fn record_ask_step(
+    sessions: &SessionModes,
+    mode: AskMode,
+    resumed: Option<&SessionId>,
+    initial: bool,
+    step: Step,
+) -> Result<AskResponse, Status> {
+    let recorded = match (&step, mode) {
+        (Step::Session { id, runner }, AskMode::Chat(harness)) if initial && *runner == harness => {
+            match resumed {
+                None => sessions.start_chat(id, harness),
+                Some(expected) if expected == id => Ok(()),
+                Some(_) => Err("the agent changed chat sessions".to_owned()),
+            }
+        }
+        (Step::Said(_), AskMode::Chat(_)) if !initial => Ok(()),
+        (_, AskMode::Chat(_)) => Err("unexpected reply for the chat session".to_owned()),
+        (Step::Session { id, .. }, _) => {
+            sessions.record(id.clone(), mode);
+            Ok(())
+        }
+        _ => Ok(()),
+    };
+    recorded
+        .map(|()| step.answer())
+        .map_err(|why| Status::from(PreconditionFailed::new(why)))
+}
+
 fn talked<T>(
     sessions: Arc<SessionModes>,
     mode: AskMode,
@@ -5550,27 +5582,7 @@ where
         let first = Cell::new(true);
         let hear = |step: Step| {
             let initial = first.replace(false);
-            let recorded = match (&step, mode) {
-                (Step::Session { id, runner }, AskMode::Chat(harness))
-                    if initial && *runner == harness =>
-                {
-                    match &resumed {
-                        None => sessions.start_chat(id, harness),
-                        Some(expected) if expected == id => Ok(()),
-                        Some(_) => Err("the agent changed chat sessions".to_owned()),
-                    }
-                }
-                (Step::Said(_), AskMode::Chat(_)) if !initial => Ok(()),
-                (_, AskMode::Chat(_)) => Err("unexpected reply for the chat session".to_owned()),
-                (Step::Session { id, .. }, _) => {
-                    sessions.record(id.clone(), mode);
-                    Ok(())
-                }
-                _ => Ok(()),
-            };
-            let answer = recorded
-                .map(|()| step.answer())
-                .map_err(|why| Status::from(PreconditionFailed::new(why)));
+            let answer = record_ask_step(&sessions, mode, resumed.as_ref(), initial, step);
             match heard.blocking_send(answer) {
                 Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
             }
@@ -5970,6 +5982,23 @@ impl Host {
         }
         self.trust_ask(asked.trust_target()).await;
         let sessions = Arc::clone(&self.ask_sessions);
+        if let Some(prompt) = asked.chat_prompt() {
+            let resumed = asked.resumed().cloned();
+            let steps = match self.chat_turns.begin(prompt, resumed.as_ref())? {
+                Begun::Attached(turn) => turn.subscribe(),
+                Begun::Started(started) => {
+                    let steps = started.turn().subscribe();
+                    task::spawn(started.run(
+                        Arc::clone(&self.watchers),
+                        sessions,
+                        resumed,
+                        move |wanted, hear| asked.talk_with_gate(wanted, None, hear),
+                    ));
+                    steps
+                }
+            };
+            return Ok(Response::new(self.counted(steps)));
+        }
         let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
         let steps = talked(
             sessions,
@@ -6772,6 +6801,7 @@ mod tests {
             git_refresher: crate::git::Refresher::disconnected(),
             github_wake: crate::github::Wake::disconnected(),
             ask_sessions: Arc::new(SessionModes::in_memory()),
+            chat_turns: Arc::default(),
             hardware: Arc::default(),
             cloning: Arc::default(),
             promoting: Arc::default(),
