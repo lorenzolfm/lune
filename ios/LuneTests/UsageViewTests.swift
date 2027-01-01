@@ -180,7 +180,7 @@ struct UsageViewTests {
         )
         #expect(titled.title == "Ship usage view")
         #expect(titled.subtitle == "Claude · lune › main · mac")
-        #expect(titled.dollars == Decimal(1_250_000) / 1_000_000)
+        #expect(titled.dollars == Decimal(1.25))
 
         let untitled = UsageCostPresentation(
             agent: sampleAgent(
@@ -193,7 +193,14 @@ struct UsageViewTests {
         )
         #expect(untitled.title == "claude")
         #expect(untitled.subtitle == "mac")
-        #expect(untitled.dollars == nil)
+    }
+
+    @Test func costPresentationDistinguishesZeroFromUnreportedCost() {
+        let free = UsageCostPresentation(agent: sampleAgent(sessionCostMicroUsd: 0))
+        let unreported = UsageCostPresentation(agent: sampleAgent(sessionCostMicroUsd: nil))
+
+        #expect(free.dollars == .zero)
+        #expect(unreported.dollars == nil)
     }
 
     @Test func costPresentationDistinguishesParallelFlowAgentsWithSameName() {

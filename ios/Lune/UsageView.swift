@@ -241,7 +241,7 @@ private struct CostRow: View {
 
     private var row: some View {
         let presentation = UsageCostPresentation(agent: agent)
-        VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
                 Label(presentation.title, systemImage: "bubble.left")
                     .font(Palette.Typography.rowTitle)
