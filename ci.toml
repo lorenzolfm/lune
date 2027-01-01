@@ -112,5 +112,5 @@ when.paths = [
 arch = "aarch64-darwin"
 labels = ["aarch64-darwin"]
 timeout_secs = 2400
-command = ["nix", "run", ".#dev.commands.ios-build"]
+command = ["nix", "run", ".#dev.commands.ios-test"]
 env = { CARGO_HOME = "/private/var/lib/garimpo-worker/cache/lune-ios/cargo", CARGO_TARGET_DIR = "/private/var/lib/garimpo-worker/cache/lune-ios/target", CARGO_INCREMENTAL = "0" }
