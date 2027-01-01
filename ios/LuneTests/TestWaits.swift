@@ -25,10 +25,14 @@ final class TestSleeps {
         let continuation: Waiter
     }
 
+    private struct Resumption {
+        var unreturned: Set<UInt64>
+        let allReturned: CheckedContinuation<Void, Never>
+    }
+
     private var entries: [Entry] = []
     private var nextID: UInt64 = 0
-    private var resumed: Set<UInt64> = []
-    private var allReturned: CheckedContinuation<Void, Never>?
+    private var resumption: Resumption?
     private(set) var durations: [Duration] = []
 
     func wait(for duration: Duration) async throws {
@@ -53,13 +57,13 @@ final class TestSleeps {
     }
 
     func resumeAll() async {
-        precondition(allReturned == nil, "test sleeps can only be resumed once at a time")
+        precondition(resumption == nil, "test sleeps can only be resumed once at a time")
         let pending = entries
         entries.removeAll()
         guard !pending.isEmpty else { return }
-        resumed = Set(pending.map(\.id))
         await withCheckedContinuation { allReturned in
-            self.allReturned = allReturned
+            resumption = Resumption(
+                unreturned: Set(pending.map(\.id)), allReturned: allReturned)
             for entry in pending {
                 entry.continuation.resume()
             }
@@ -67,9 +71,10 @@ final class TestSleeps {
     }
 
     private func returned(id: UInt64) {
-        guard resumed.remove(id) != nil, resumed.isEmpty else { return }
-        allReturned?.resume()
-        allReturned = nil
+        resumption?.unreturned.remove(id)
+        guard let resumption, resumption.unreturned.isEmpty else { return }
+        self.resumption = nil
+        resumption.allReturned.resume()
     }
 
     private func cancel(id: UInt64) {
