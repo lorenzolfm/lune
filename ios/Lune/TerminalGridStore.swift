@@ -4,7 +4,20 @@ import Observation
 @Observable
 @MainActor
 final class TerminalGridStore {
-    @ObservationIgnored private var rows: [Row]
+    struct VersionedRow {
+        let row: Row
+        let version: UInt64
+
+        fileprivate init(_ row: Row, next: inout UInt64) {
+            precondition(next > 0, "terminal row versions start at one")
+            self.row = row
+            self.version = next
+            next += 1
+        }
+    }
+
+    @ObservationIgnored private var rows: [VersionedRow]
+    @ObservationIgnored private var nextRowVersion: UInt64
 
     private(set) var revision: UInt64 = 0
     private(set) var cursor: TerminalCursor?
@@ -20,7 +33,9 @@ final class TerminalGridStore {
 
     init(_ grid: TerminalGrid) {
         Self.validate(grid)
-        self.rows = grid.rows
+        var initialNextVersion: UInt64 = 1
+        self.rows = grid.rows.map { VersionedRow($0, next: &initialNextVersion) }
+        self.nextRowVersion = initialNextVersion
         self.cursor = grid.cursor
         self.hasCursor = grid.cursor != nil
         self.scrolledBack = grid.scrolledBack
@@ -44,7 +59,9 @@ final class TerminalGridStore {
     }
 
     func apply(_ delta: GridDelta) {
-        TerminalGrid.applyRows(delta, to: &rows, width: width)
+        TerminalGrid.applyRows(delta, to: &rows, width: width) {
+            VersionedRow($0, next: &nextRowVersion)
+        }
         updateCursor(delta.cursor)
         updateScrollback(scrolledBack: delta.scrolledBack, scrollback: delta.scrollback)
         revision &+= 1
@@ -53,7 +70,7 @@ final class TerminalGridStore {
 
     func replace(with next: TerminalGrid) {
         Self.validate(next)
-        rows = next.rows
+        rows = next.rows.map { VersionedRow($0, next: &nextRowVersion) }
         updateCursor(next.cursor)
         updateScrollback(scrolledBack: next.scrolledBack, scrollback: next.scrollback)
         if width != next.width { width = next.width }
@@ -65,8 +82,14 @@ final class TerminalGridStore {
     }
 
     func row(at index: Int) -> Row {
+        versionedRow(at: index).row
+    }
+
+    func versionedRow(at index: Int) -> VersionedRow {
         precondition(rows.indices.contains(index), "terminal row index out of bounds")
-        return rows[index]
+        let entry = rows[index]
+        assert(entry.version < nextRowVersion, "terminal row version must have been issued")
+        return entry
     }
 
     func drawnRows(for visibleRows: Range<Int>?) -> Range<Int> {
@@ -87,14 +110,14 @@ final class TerminalGridStore {
 
     func spokenLine(at index: Int) -> String {
         precondition(rows.indices.contains(index), "spoken terminal row index out of bounds")
-        let text = rows[index].text
+        let text = rows[index].row.text
         let line = text.isEmpty ? "Blank line" : text
         guard let cursor, Int(cursor.row) == index else { return line }
         return "\(line), cursor at column \(Int(cursor.column) + 1)"
     }
 
     func withRowsUnsafeBufferPointer<Result>(
-        _ body: (UnsafeBufferPointer<Row>) -> Result
+        _ body: (UnsafeBufferPointer<VersionedRow>) -> Result
     ) -> Result {
         rows.withUnsafeBufferPointer(body)
     }

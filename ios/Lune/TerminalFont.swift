@@ -68,6 +68,16 @@ struct TerminalFont: Equatable {
         return clamped(base * magnification)
     }
 
+    func pinchLayout(
+        for textSize: TerminalTextSize, magnification: CGFloat
+    ) -> (scale: CGFloat, cell: CGSize) {
+        let shown = shownPoints(for: textSize, magnification: magnification)
+        let scale = shown / points(for: textSize)
+        assert(scale.isFinite)
+        assert(scale > 0)
+        return (scale, TerminalFont.cell(shown))
+    }
+
     func canZoomIn(from textSize: TerminalTextSize) -> Bool {
         points(for: textSize) < largest
     }
