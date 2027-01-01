@@ -6911,19 +6911,22 @@ impl Runner {
         let harness = app.sidebar.kept_harness();
         let events = self.events.to_loop();
         slot.run(move || {
-            let asked = ask.clone();
             let answer = caught(DIFF_PANICKED, || {
-                Ok(match Luned::at(&luned, &on, reach::ANSWER) {
-                    Ok(mut client) => asked.answered_by(&mut client, &dir, harness),
-                    Err(why) => asked.unsent(why),
+                let reached = Luned::at_wanted(&luned, &on, reach::ANSWER, &ask.wanted());
+                Ok(match reached {
+                    Some(Ok(mut client)) => ask.clone().answered_by(&mut client, &dir, harness),
+                    Some(Err(why)) => Some(ask.unsent(why)),
+                    None => None,
                 })
             })
-            .unwrap_or_else(|why| ask.lost(why));
-            events.deliver(Event::SourceControl {
-                on,
-                worktree,
-                answer,
-            });
+            .unwrap_or_else(|why| Some(ask.lost(why)));
+            if let Some(answer) = answer {
+                events.deliver(Event::SourceControl {
+                    on,
+                    worktree,
+                    answer,
+                });
+            }
         });
     }
 
@@ -20463,8 +20466,11 @@ impl App {
                     .sidebar
                     .free_agent(&open.source.machine(), open.worktree)
                     .is_some();
-            open.panel
-                .draw(buffer, diff_area, shortcuts, has_free_agent)
+            let (diff_cadence, cursor) =
+                open.panel
+                    .draw(buffer, diff_area, now.system, shortcuts, has_free_agent);
+            cadence.merge(diff_cadence);
+            cursor
         });
         let (beside, log_cursor) = match &mut self.log {
             Some(open) => {

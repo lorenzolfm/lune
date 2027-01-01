@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use lune_diff::patch::{Block, FileBody, FileChange, FilePatch, FilePath, Hunk, Patch};
@@ -28,6 +28,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::actions::DIFF_PANEL;
+use crate::cadence::Cadence;
 use crate::folder_watch::{self, Poll, System};
 use crate::host::{Event, ToLoop};
 use crate::menu::{self, PaneKey};
@@ -1594,12 +1595,13 @@ impl DiffPanel {
         &mut self,
         buffer: &mut Buffer,
         area: Rect,
+        wall: SystemTime,
         shortcuts: SingleKeyShortcuts,
         has_free_agent: bool,
-    ) -> Option<crate::cursor::CursorPlacement> {
+    ) -> (Cadence, Option<crate::cursor::CursorPlacement>) {
         self.last_area = area;
         if area.is_empty() {
-            return None;
+            return (Cadence::default(), None);
         }
         let border_style = Style::new().fg(ACCENT);
         for y in area.top()..area.bottom() {
@@ -1607,7 +1609,7 @@ impl DiffPanel {
         }
         let inner = inner_rect(area);
         if inner.is_empty() {
-            return None;
+            return (Cadence::default(), None);
         }
         for y in inner.top()..inner.bottom() {
             fill_row(buffer, Rect::new(inner.x, y, inner.width, 1), Style::new());
@@ -1715,7 +1717,7 @@ impl DiffPanel {
                 .draw_drawer(buffer, drawer_area, shortcuts);
             active_cursor = drawer_cursor.or(active_cursor);
         }
-        if has_footer {
+        if has_footer && !self.source_control.has_modal() {
             let effective_footer = if self.source_control.is_open() {
                 FooterMode::SourceControl(self.source_control.footer_state())
             } else {
@@ -1724,14 +1726,20 @@ impl DiffPanel {
             draw_footer(buffer, footer, effective_footer, shortcuts);
         }
         if let Some(panel_editor) = &mut self.editor {
-            return panel_editor.draw(buffer, inner, shortcuts);
+            return (
+                Cadence::default(),
+                panel_editor.draw(buffer, inner, shortcuts),
+            );
         }
         if self.source_control.has_modal() {
             return self
                 .source_control
-                .draw_modal(buffer, inner, has_free_agent, shortcuts);
+                .draw_modal(buffer, inner, wall, has_free_agent, shortcuts);
         }
-        active_cursor.or_else(|| crate::cursor::navigation_on_row(buffer, inner, header.y))
+        (
+            Cadence::default(),
+            active_cursor.or_else(|| crate::cursor::navigation_on_row(buffer, inner, header.y)),
+        )
     }
 
     fn content_body(&self) -> Rect {
@@ -4327,7 +4335,13 @@ index 3333333..4444444 100644
     fn render_lines(panel: &mut DiffPanel, width: u16, height: u16) -> (Buffer, Vec<String>) {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
+        let _ = panel.draw(
+            &mut buffer,
+            area,
+            SystemTime::UNIX_EPOCH,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
         let mut lines = Vec::new();
         for y in 0..height {
             let mut row = String::new();
@@ -5834,9 +5848,14 @@ new mode 100755\n";
 
         assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
         let mut buffer = Buffer::empty(area);
-        let cursor = panel
-            .draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false)
-            .expect("a row is active");
+        let (_, cursor) = panel.draw(
+            &mut buffer,
+            area,
+            SystemTime::UNIX_EPOCH,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
+        let cursor = cursor.expect("a row is active");
         let y = cursor.position.y;
         let row_at =
             |y: u16| -> String { (0..area.width).map(|x| buffer[(x, y)].symbol()).collect() };
@@ -5877,7 +5896,13 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 16);
         let mut active_buf = Buffer::empty(area);
-        panel.draw(&mut active_buf, area, SingleKeyShortcuts::Enabled, false);
+        let _ = panel.draw(
+            &mut active_buf,
+            area,
+            SystemTime::UNIX_EPOCH,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
         moonlight::Look::Colourless.recolour(&mut active_buf);
         let active_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -5904,7 +5929,13 @@ new mode 100755\n";
 
         assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
         let mut inactive_buf = Buffer::empty(area);
-        panel.draw(&mut inactive_buf, area, SingleKeyShortcuts::Enabled, false);
+        let _ = panel.draw(
+            &mut inactive_buf,
+            area,
+            SystemTime::UNIX_EPOCH,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
         moonlight::Look::Colourless.recolour(&mut inactive_buf);
         let inactive_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -5926,7 +5957,13 @@ new mode 100755\n";
         assert_eq!(panel.key(&key(KeyCode::Char('v'))), DiffPanelAction::None);
         assert_eq!(panel.key(&key(KeyCode::Char('k'))), DiffPanelAction::None);
         let mut selected_buf = Buffer::empty(area);
-        panel.draw(&mut selected_buf, area, SingleKeyShortcuts::Enabled, false);
+        let _ = panel.draw(
+            &mut selected_buf,
+            area,
+            SystemTime::UNIX_EPOCH,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
         moonlight::Look::Colourless.recolour(&mut selected_buf);
         let selected_lines: Vec<String> = (0..area.height)
             .map(|y| {
@@ -6344,11 +6381,23 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 30);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
+        let _ = panel.draw(
+            &mut buffer,
+            area,
+            SystemTime::UNIX_EPOCH,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
         let rebuilds_after_first = panel.comment_cache_rebuilds;
 
         for _ in 0..100 {
-            panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
+            let _ = panel.draw(
+                &mut buffer,
+                area,
+                SystemTime::UNIX_EPOCH,
+                SingleKeyShortcuts::Enabled,
+                false,
+            );
         }
 
         assert_eq!(
@@ -6378,7 +6427,13 @@ new mode 100755\n";
 
         let area = Rect::new(0, 0, 72, 30);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
+        let _ = panel.draw(
+            &mut buffer,
+            area,
+            SystemTime::UNIX_EPOCH,
+            SingleKeyShortcuts::Enabled,
+            false,
+        );
     }
 
     #[test]
@@ -6616,8 +6671,54 @@ new mode 100755\n";
     ) -> String {
         let area = Rect::new(0, 0, width, 16);
         let mut buffer = Buffer::empty(area);
-        panel.draw(&mut buffer, area, shortcuts, false);
+        let _ = panel.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, shortcuts, false);
         (0..width).map(|x| buffer[(x, 15)].symbol()).collect()
+    }
+
+    #[test]
+    fn a_draft_owns_the_panel_hints_and_animates_only_with_motion_enabled() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        let _ = panel.key(&key(KeyCode::Char('s')));
+        let _ = panel.key(&key(KeyCode::Char('c')));
+        let draft = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            panel.key(&draft),
+            DiffPanelAction::SourceControl(SourceControlAsk::Draft(_))
+        ));
+
+        let area = Rect::new(0, 0, 72, 20);
+        let draw = |panel: &mut DiffPanel, reduced, wall| {
+            crate::sidebar::with_reduced_motion(reduced, || {
+                let mut buffer = Buffer::empty(area);
+                let (cadence, cursor) =
+                    panel.draw(&mut buffer, area, wall, SingleKeyShortcuts::Enabled, false);
+                assert_eq!(
+                    cursor.unwrap().role,
+                    crate::cursor::CursorRole::NavigationRow
+                );
+                assert_eq!(cadence.spinning(), !reduced);
+                buffer
+            })
+        };
+        let first = SystemTime::UNIX_EPOCH;
+        let next = first + std::time::Duration::from_millis(100);
+        assert_ne!(
+            draw(&mut panel, false, first),
+            draw(&mut panel, false, next)
+        );
+        assert_eq!(draw(&mut panel, true, first), draw(&mut panel, true, next));
+
+        let (_, rows) = render_lines(&mut panel, area.width, area.height);
+        assert!(rows.iter().any(|row| row.contains("Cancel draft")));
+        assert_eq!(rows.last().unwrap().trim_end(), "│");
+        let _ = panel.key(&key(KeyCode::Esc));
+        assert!(panel.source_control().has_modal());
+        let _ = panel.key(&key(KeyCode::Esc));
+        assert!(!panel.source_control().has_modal());
+        assert!(
+            render_footer_with(&mut panel, area.width, SingleKeyShortcuts::Enabled)
+                .contains("Esc close")
+        );
     }
 
     #[test]
@@ -7293,7 +7394,13 @@ new mode 100755\n";
 
         let render = |panel: &mut DiffPanel| {
             let mut buffer = Buffer::empty(area);
-            let _ = panel.draw(&mut buffer, area, SingleKeyShortcuts::Enabled, false);
+            let _ = panel.draw(
+                &mut buffer,
+                area,
+                SystemTime::UNIX_EPOCH,
+                SingleKeyShortcuts::Enabled,
+                false,
+            );
             (0..area.height)
                 .map(|y| {
                     (0..area.width)
