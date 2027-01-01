@@ -17747,6 +17747,16 @@ mod tests {
         let count_before_refocus = layouts.layout(worktree).unwrap().views().count();
         assert_eq!(count_before_refocus, 6);
 
+        assert_eq!(layouts.open_findings_background(worktree), Ok(findings_id));
+        assert_eq!(
+            layouts.layout(worktree).unwrap().last_focus(),
+            Some(file_id)
+        );
+        assert_eq!(
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(file_id)))
+        );
+
         layouts.asked(client, Asked::Findings).unwrap();
         assert_eq!(
             layouts.layout(worktree).unwrap().last_focus(),
@@ -17828,21 +17838,24 @@ mod tests {
             Some((worktree, Some(welcome_id)))
         );
 
-        let bg_findings_id = layouts.open_findings_background(worktree).unwrap();
-        assert_ne!(bg_findings_id, welcome_id);
+        let findings_id = layouts.open_findings_background(worktree).unwrap();
+        assert_ne!(findings_id, welcome_id);
+        let layout = layouts.layout(worktree).unwrap();
+        assert_eq!(layout.tabs().len(), 2);
+        assert_eq!(layout.last_focus(), Some(welcome_id));
         assert_eq!(
-            layouts.layout(worktree).unwrap().last_focus(),
-            Some(welcome_id)
+            layouts.clients[&client].showing(),
+            Some((worktree, Some(welcome_id)))
         );
 
         layouts.asked(client, Asked::Findings).unwrap();
         assert_eq!(
             layouts.layout(worktree).unwrap().last_focus(),
-            Some(bg_findings_id)
+            Some(findings_id)
         );
         assert_eq!(
             layouts.clients[&client].showing(),
-            Some((worktree, Some(bg_findings_id)))
+            Some((worktree, Some(findings_id)))
         );
         assert_eq!(layouts.layout(worktree).unwrap().views().count(), 2);
     }
