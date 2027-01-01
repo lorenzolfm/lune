@@ -2963,12 +2963,9 @@ impl HistoryLookup {
     }
 }
 
-enum Resumes {
-    Focus(ViewPlace),
-    In {
-        folder: projects::Dir,
-        worktree: Option<WorktreeId>,
-    },
+enum Resumes<'a> {
+    Focus(&'a TerminalPlace),
+    In(&'a projects::Dir),
     Refused(&'static str),
 }
 
@@ -6557,26 +6554,17 @@ impl Picker {
             .find(|seated| seated.transcript.as_ref() == Some(&session.session_id))
     }
 
-    fn resumes(&self, key: &HistoryKey) -> Resumes {
+    fn resumes<'a>(&'a self, key: &'a HistoryKey) -> Resumes<'a> {
         if let Some(seated) = self.live_session(key) {
-            return Resumes::Focus(seated.place.view_place());
+            return Resumes::Focus(&seated.place);
         }
-        let HistoryKey { on, session } = key;
+        let session = &key.session;
         if session.live {
             return Resumes::Refused("it runs outside lune's views, so it can't be resumed here");
         }
-        let Some(folder) = &session.cwd else {
-            return Resumes::Refused("its transcript names no folder to resume it in");
-        };
-        let worktree = self
-            .projects_on(on)
-            .iter()
-            .flat_map(Housed::worktrees)
-            .filter(|worktree| worktree.folder.below(folder).is_some())
-            .max_by_key(|worktree| worktree.folder.as_str().len());
-        Resumes::In {
-            folder: folder.clone(),
-            worktree: worktree.map(|worktree| worktree.id),
+        match &session.cwd {
+            Some(folder) => Resumes::In(folder),
+            None => Resumes::Refused("its transcript names no folder to resume it in"),
         }
     }
 
@@ -6594,14 +6582,20 @@ impl Picker {
         };
         let HistoryKey { on, session } = &row.key;
         match self.resumes(&row.key) {
-            Resumes::Focus(view) => Picked::Go {
+            Resumes::Focus(place) => Picked::Go {
                 on: on.clone(),
-                place: Place::View(view),
+                place: Place::View(place.view_place()),
             },
-            Resumes::In { folder, worktree } => Picked::ResumeSession {
+            Resumes::In(folder) => Picked::ResumeSession {
                 on: on.clone(),
-                folder,
-                worktree,
+                folder: folder.clone(),
+                worktree: self
+                    .projects_on(on)
+                    .iter()
+                    .flat_map(Housed::worktrees)
+                    .filter(|worktree| worktree.folder.below(folder).is_some())
+                    .max_by_key(|worktree| worktree.folder.as_str().len())
+                    .map(|worktree| worktree.id),
                 argv: Argv::resume(session.harness, session.session_id.as_str()),
             },
             Resumes::Refused(why) => {
@@ -9779,7 +9773,7 @@ impl Picker {
         }
         let action = match self.resumes(&row.key) {
             Resumes::Focus(_) => "Enter focuses the running agent view".to_owned(),
-            Resumes::In { .. } => {
+            Resumes::In(_) => {
                 let argv = Argv::resume(session.harness, session.session_id.as_str());
                 format!("Enter resumes: {}", projects::quoted(argv.words()))
             }
@@ -9995,9 +9989,7 @@ impl Picker {
                     Resumes::Focus(_) => {
                         PromptRight::Enter(Cow::Owned(there("Focus live agent", &row.key.on)))
                     }
-                    Resumes::In { .. } => {
-                        PromptRight::Enter(Cow::Owned(there("Resume", &row.key.on)))
-                    }
+                    Resumes::In(_) => PromptRight::Enter(Cow::Owned(there("Resume", &row.key.on))),
                     Resumes::Refused(_) => PromptRight::None,
                 },
             },
@@ -10143,7 +10135,7 @@ impl Picker {
 
     fn keys(&self, shortcuts: SingleKeyShortcuts) -> Vec<(Hint, &'static str)> {
         let confirm_hint = menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y'));
-        match &self.mode {
+        let hints = match &self.mode {
             Mode::Commands { domain, stage } => match stage {
                 CommandStage::Asking { .. }
                 | CommandStage::TrustQuickCommand { .. }
@@ -10197,7 +10189,9 @@ impl Picker {
                         hints.push((Hint::Ctrl('t'), "Tab"));
                         hints.push((Hint::Ctrl('r'), "Split R"));
                         hints.push((Hint::Ctrl('d'), "Split D"));
-                        hints.push((Hint::Ctrl('e'), "Insert"));
+                        if matches!(command.mode, QuickCommandMode::Open(_)) {
+                            hints.push((Hint::Ctrl('e'), "Insert"));
+                        }
                         hints.push((Hint::Ctrl('y'), "Copy"));
                         if let Some(harness) = self.prompt_quick_command_harness(&command) {
                             hints.push((Hint::Tab, agents::name(harness)));
@@ -10224,18 +10218,27 @@ impl Picker {
                 }
                 BrowseStage::Search { .. } => match browse {
                     Browse::Worktrees { .. } => {
+                        let selected = self.worktrees.selected().map(|row| &row.key);
                         let mut hints = vec![(Hint::Moves, "Move")];
-                        if self.worktrees.selected().is_some() {
+                        if matches!(
+                            selected,
+                            Some(
+                                Key::Worktree { .. }
+                                    | Key::Unopened { .. }
+                                    | Key::New { .. }
+                                    | Key::Project {
+                                        lone: Lone::Clone | Lone::NoneOpen,
+                                        ..
+                                    }
+                            )
+                        ) {
                             hints.push((Hint::Enter, "Go"));
                         }
                         hints.push((Hint::Tab, BrowseKind::Worktrees.next().title()));
                         if self.rename_row().is_some() {
                             hints.push((Hint::Ctrl('r'), "Rename"));
                         }
-                        if matches!(
-                            self.worktrees.selected().map(|row| &row.key),
-                            Some(Key::Worktree { .. })
-                        ) {
+                        if matches!(selected, Some(Key::Worktree { .. })) {
                             hints.push((Hint::Delete, "End"));
                         }
                         hints.push((Hint::Esc, "Close"));
@@ -10271,12 +10274,20 @@ impl Picker {
                     }
                     Browse::History { on, scope, harness } => {
                         let mut hints = vec![(Hint::Moves, "Move")];
-                        if self.history_failed() {
-                            hints.push((Hint::Enter, "Retry"));
-                        } else if !matches!(self.history_lookup, HistoryLookup::Asking { .. })
-                            && self.history.selected().is_some()
-                        {
-                            hints.push((Hint::Enter, "Resume"));
+                        let enter = match (&self.history_lookup, self.history.selected()) {
+                            (HistoryLookup::Failed(_), _) => Some("Retry"),
+                            (HistoryLookup::Debouncing { .. }, Some(_)) => Some("Search"),
+                            (HistoryLookup::Listed(_), Some(row)) => match self.resumes(&row.key) {
+                                Resumes::Focus(_) => Some("Focus"),
+                                Resumes::In(_) => Some("Resume"),
+                                Resumes::Refused(_) => None,
+                            },
+                            (HistoryLookup::Idle | HistoryLookup::Asking { .. }, _) | (_, None) => {
+                                None
+                            }
+                        };
+                        if let Some(label) = enter {
+                            hints.push((Hint::Enter, label));
                         }
                         if self.listing.session_scopes_on(on).len() > 1 {
                             hints.push((Hint::Ctrl('s'), scope.label()));
@@ -10347,7 +10358,9 @@ impl Picker {
                     }
                 },
             },
-        }
+        };
+        assert!(matches!(hints.last(), Some((Hint::Esc, _))));
+        hints
     }
 
     fn draw_device_preview(&self, buffer: &mut Buffer, area: Rect) {
@@ -11911,6 +11924,7 @@ mod tests {
             !promised && !preview(&unlisted).contains("starts a worktree"),
             "no start"
         );
+        assert_footer_enter(&unlisted, None);
         assert_eq!(press(&mut unlisted, KeyCode::Enter), Picked::Nothing);
         assert!(
             !said(&unlisted).contains("─ New worktree ─"),
@@ -15276,7 +15290,9 @@ mod tests {
             ],
             ..two_machines()
         };
-        let machine_picker = opened(empty_machine);
+        let mut machine_picker = opened(empty_machine);
+        assert_footer_enter(&machine_picker, None);
+        assert_eq!(press(&mut machine_picker, KeyCode::Enter), Picked::Nothing);
         assert!(
             !machine_picker
                 .keys(luned::keys::SingleKeyShortcuts::Enabled)
@@ -17679,6 +17695,7 @@ mod tests {
             ..summary(PAST, Some("/home/you/fix"))
         };
         let mut picker = history_of(listing, vec![running.clone()]);
+        assert_footer_enter(&picker, Some("Focus"));
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
             Picked::Go {
@@ -17687,9 +17704,11 @@ mod tests {
             }
         );
         let mut picker = history_of(works(), vec![running]);
+        assert_footer_enter(&picker, None);
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         assert!(said(&picker).contains("runs outside lune's views"));
         let mut picker = history_of(works(), vec![summary(PAST, None)]);
+        assert_footer_enter(&picker, None);
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         assert!(said(&picker).contains("names no folder"));
     }
@@ -17853,18 +17872,22 @@ mod tests {
     fn enter_while_history_debounces_searches_at_once_and_opens_no_stale_row() {
         let past = || vec![summary(PAST, Some("/home/you/fix"))];
         let mut picker = history_of(works(), past());
+        assert_footer_enter(&picker, Some("Resume"));
         typed(&mut picker, "pick");
         assert!(said(&picker).contains("Fix session picker"));
+        assert_footer_enter(&picker, Some("Search"));
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         assert_eq!(picker.due(), None);
         let (ask, about) = sessions_asked(&mut picker).expect("Enter searches at once");
         assert_eq!(about.query, "pick");
         assert!(said(&picker).contains("Fix session picker"));
+        assert_footer_enter(&picker, None);
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         assert_eq!(sessions_asked(&mut picker), None);
 
         let found = Ok(page(past()));
         picker.heard(Heard::Sessions { ask, found });
+        assert_footer_enter(&picker, Some("Resume"));
         assert!(matches!(
             press(&mut picker, KeyCode::Enter),
             Picked::ResumeSession { .. }
@@ -18059,9 +18082,7 @@ mod tests {
         let shown = said(&picker);
         assert!(shown.contains("daemon busy"), "{shown}");
         assert!(shown.contains("Ctrl+r or Enter to retry"), "{shown}");
-        assert!(shown.contains("<ENTER>"), "{shown}");
-        assert!(shown.contains("Retry"), "{shown}");
-        assert!(!shown.contains("<Ctrl r>"), "{shown}");
+        assert_footer_enter(&picker, Some("Retry"));
 
         control(&mut picker, 'r');
         let (second_ask, _) = sessions_asked(&mut picker).expect("Ctrl+r retries failed lookup");
@@ -18992,6 +19013,7 @@ mod tests {
         typed(&mut picker, "fview");
         assert_eq!(picker.files.rows.len(), 1);
         assert_eq!(picker.files.rows[0].key.path.as_str(), "src/file_view.rs");
+        assert_footer_enter(&picker, Some("Open"));
 
         let due = picker.due().expect("selected file schedules preview");
         picker.ticked(due);
@@ -19101,9 +19123,7 @@ mod tests {
         let shown = said(&picker);
         assert!(shown.contains("worktree unreachable"), "{shown}");
         assert!(shown.contains("Ctrl+r or Enter to retry"), "{shown}");
-        assert!(shown.contains("<ENTER>"), "{shown}");
-        assert!(shown.contains("Retry"), "{shown}");
-        assert!(!shown.contains("<Ctrl r>"), "{shown}");
+        assert_footer_enter(&picker, Some("Retry"));
 
         control(&mut picker, 'r');
         let second_asks = picker.asks();
@@ -19778,6 +19798,7 @@ mod tests {
         });
         let failed = said(&picker);
         assert!(failed.contains("luned unreachable"), "{failed}");
+        assert_footer_enter(&picker, Some("Retry"));
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         let second_ask = match picker.asks().as_slice() {
             [Ask::Devices { ask }] => *ask,
@@ -20078,6 +20099,7 @@ mod tests {
 
         let worktree_listing = works();
         let worktrees_on_wt = opened(worktree_listing);
+        assert_footer_enter(&worktrees_on_wt, Some("Go"));
         let wt_keys = worktrees_on_wt.keys(luned::keys::SingleKeyShortcuts::Enabled);
         assert!(
             wt_keys.contains(&(Hint::Delete, "End")),
@@ -20104,6 +20126,7 @@ mod tests {
             ..Listing::default()
         };
         let active_agents = Picker::open(1, List::Agents, agent_listing, Machine::Local, at_host());
+        assert_footer_enter(&active_agents, Some("Go"));
         let active_agent_keys = active_agents.keys(luned::keys::SingleKeyShortcuts::Enabled);
         assert!(
             active_agent_keys.contains(&(Hint::Delete, "End")),
@@ -20233,264 +20256,118 @@ mod tests {
         );
     }
 
-    #[test]
-    fn picker_footer_guards_enter_on_empty_and_loading_states() {
-        let shortcuts = luned::keys::SingleKeyShortcuts::Enabled;
-
-        let mut actions_picker = Picker::open(1, List::Actions, works(), Machine::Local, at_host());
-        typed(&mut actions_picker, "zzz-no-command-match");
-        assert!(
-            !actions_picker
-                .keys(shortcuts)
-                .iter()
-                .any(|(hint, _)| *hint == Hint::Enter),
-            "empty Actions must omit Enter: {:?}",
-            actions_picker.keys(shortcuts)
-        );
-        assert_eq!(press(&mut actions_picker, KeyCode::Enter), Picked::Nothing);
-
-        let mut empty_worktrees = opened(Listing::default());
-        assert!(
-            !empty_worktrees
-                .keys(shortcuts)
-                .iter()
-                .any(|(hint, _)| *hint == Hint::Enter),
-            "empty Worktrees must omit Enter: {:?}",
-            empty_worktrees.keys(shortcuts)
-        );
-        assert_eq!(press(&mut empty_worktrees, KeyCode::Enter), Picked::Nothing);
-
-        let mut empty_agents = Picker::open(
-            1,
-            List::Agents,
-            Listing::default(),
-            Machine::Local,
-            at_host(),
-        );
-        assert!(
-            !empty_agents
-                .keys(shortcuts)
-                .iter()
-                .any(|(hint, _)| *hint == Hint::Enter),
-            "empty Agents must omit Enter: {:?}",
-            empty_agents.keys(shortcuts)
-        );
-        assert_eq!(press(&mut empty_agents, KeyCode::Enter), Picked::Nothing);
-
-        let mut empty_projects = Picker::open(
-            1,
-            List::Projects,
-            Listing::default(),
-            Machine::Local,
-            at_host(),
-        );
-        assert!(
-            !empty_projects
-                .keys(shortcuts)
-                .iter()
-                .any(|(hint, _)| *hint == Hint::Enter),
-            "empty Projects must omit Enter: {:?}",
-            empty_projects.keys(shortcuts)
-        );
-        assert_eq!(press(&mut empty_projects, KeyCode::Enter), Picked::Nothing);
-
-        let mut history_picker = Picker::open(1, List::History, works(), Machine::Local, at_host());
-        let (first_ask, _) = sessions_asked(&mut history_picker).unwrap();
-        assert!(
-            !history_picker
-                .keys(shortcuts)
-                .iter()
-                .any(|(hint, _)| *hint == Hint::Enter),
-            "loading History must omit Enter: {:?}",
-            history_picker.keys(shortcuts)
-        );
-        assert_eq!(press(&mut history_picker, KeyCode::Enter), Picked::Nothing);
-
-        history_picker.heard(Heard::Sessions {
-            ask: first_ask,
-            found: Ok(page(Vec::new())),
-        });
-        assert!(
-            !history_picker
-                .keys(shortcuts)
-                .iter()
-                .any(|(hint, _)| *hint == Hint::Enter),
-            "empty History must omit Enter: {:?}",
-            history_picker.keys(shortcuts)
-        );
-
-        let mut debouncing_history =
-            history_of(works(), vec![summary(PAST, Some("/home/you/fix"))]);
-        typed(&mut debouncing_history, "fix");
-        assert!(
-            matches!(
-                debouncing_history.history_lookup,
-                HistoryLookup::Debouncing { .. }
-            ),
-            "typing into History should enter Debouncing"
-        );
-        assert!(
-            debouncing_history
-                .keys(shortcuts)
-                .contains(&(Hint::Enter, "Resume")),
-            "debouncing History with selection must keep Enter: {:?}",
-            debouncing_history.keys(shortcuts)
-        );
-
-        let mut files_idle = Picker::open(
-            1,
-            List::Files,
-            Listing::default(),
-            Machine::Local,
-            at_host(),
-        );
-        assert!(
-            !files_idle
-                .keys(shortcuts)
-                .iter()
-                .any(|(hint, _)| *hint == Hint::Enter),
-            "idle Files must omit Enter: {:?}",
-            files_idle.keys(shortcuts)
-        );
-        assert_eq!(press(&mut files_idle, KeyCode::Enter), Picked::Nothing);
-
-        let listing = works();
-        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
-        let mut files_picker = Picker::open(1, List::Files, listing, Machine::Local, at_host());
-        let _ = files_picker.asks();
-        assert!(
-            !files_picker
-                .keys(shortcuts)
-                .iter()
-                .any(|(hint, _)| *hint == Hint::Enter),
-            "loading Files must omit Enter: {:?}",
-            files_picker.keys(shortcuts)
-        );
-        for width in [80u16, 120, 200] {
-            let line = footer_at(&files_picker, width, 30);
+    #[track_caller]
+    fn assert_footer_enter(picker: &Picker, expected: Option<&str>) {
+        let keys = picker.keys(SingleKeyShortcuts::Enabled);
+        let mut labels = std::collections::HashSet::new();
+        for (_, label) in &keys {
             assert!(
-                !line.contains("<ENTER>"),
-                "loading Files footer must omit <ENTER> at {width} cols: {line:?}"
+                labels.insert(*label),
+                "duplicate label {label:?} in {keys:?}"
+            );
+        }
+        let mut enter = keys.iter().filter(|(hint, _)| *hint == Hint::Enter);
+        assert_eq!(enter.next().map(|(_, label)| *label), expected, "{keys:?}");
+        assert_eq!(enter.next(), None, "{keys:?}");
+        if expected == Some("Retry") {
+            assert!(
+                !keys.iter().any(|(hint, _)| *hint == Hint::Ctrl('r')),
+                "{keys:?}"
             );
         }
 
-        files_picker.heard(Heard::WorktreeFiles {
-            on: Machine::Local,
-            worktree: expected_wt,
-            ask: 1,
-            found: Ok(luned::files::ListedWorktreeFiles {
+        for width in [80, 120, 200] {
+            let line = footer_at(picker, width, 30);
+            assert!(!line.contains(">/<"), "{width} columns: {line:?}");
+            assert!(line.contains("<ESC>"), "{width} columns: {line:?}");
+            assert!(line.contains("Close"), "{width} columns: {line:?}");
+            assert_eq!(
+                line.contains("<ENTER>"),
+                expected.is_some(),
+                "{width} columns: {line:?}"
+            );
+            if let Some(label) = expected {
+                assert!(line.contains(label), "{width} columns: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn picker_footer_omits_enter_without_a_selection() {
+        for list in [
+            List::Actions,
+            List::Worktrees,
+            List::Agents,
+            List::Projects,
+            List::Files,
+        ] {
+            let mut picker = Picker::open(1, list, Listing::default(), Machine::Local, at_host());
+            if list == List::Actions {
+                typed(&mut picker, "zzz-no-command-match");
+            }
+            assert_footer_enter(&picker, None);
+            assert_eq!(
+                press(&mut picker, KeyCode::Enter),
+                Picked::Nothing,
+                "{list:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn picker_footer_omits_enter_while_loading_and_after_empty_replies() {
+        let mut history = Picker::open(1, List::History, works(), Machine::Local, at_host());
+        let (ask, _) = sessions_asked(&mut history).expect("History asks for sessions");
+        assert_footer_enter(&history, None);
+        assert_eq!(press(&mut history, KeyCode::Enter), Picked::Nothing);
+        history.heard(Heard::Sessions {
+            ask,
+            found: Ok(page(Vec::new())),
+        });
+        assert!(matches!(history.history_lookup, HistoryLookup::Listed(_)));
+        assert_footer_enter(&history, None);
+
+        let mut files = Picker::open(1, List::Files, works(), Machine::Local, at_host());
+        let (on, worktree, ask) = files
+            .asks()
+            .into_iter()
+            .find_map(|ask| match ask {
+                Ask::WorktreeFiles { on, worktree, ask } => Some((on, worktree, ask)),
+                _ => None,
+            })
+            .expect("Files asks for worktree files");
+        assert_footer_enter(&files, None);
+        assert_eq!(press(&mut files, KeyCode::Enter), Picked::Nothing);
+        files.heard(Heard::WorktreeFiles {
+            on,
+            worktree,
+            ask,
+            found: Ok(ListedWorktreeFiles {
                 files: Vec::new(),
                 truncated: false,
             }),
         });
-        assert!(
-            !files_picker
-                .keys(shortcuts)
-                .iter()
-                .any(|(hint, _)| *hint == Hint::Enter),
-            "empty listed Files must omit Enter: {:?}",
-            files_picker.keys(shortcuts)
-        );
+        assert!(matches!(files.files_lookup, FilesLookup::Listed { .. }));
+        assert_footer_enter(&files, None);
     }
 
     #[test]
-    fn picker_footer_has_no_duplicate_labels_across_widths() {
-        let shortcuts = luned::keys::SingleKeyShortcuts::Enabled;
-        let assert_unique = |name: &str, picker: &Picker| {
-            let keys = picker.keys(shortcuts);
-            let mut seen = std::collections::HashSet::new();
-            for (_, label) in &keys {
-                assert!(
-                    seen.insert(*label),
-                    "{name} has duplicate footer label {label:?} in {keys:?}"
-                );
-            }
-            for width in [80u16, 120, 200] {
-                let line = footer_at(picker, width, 30);
-                assert!(
-                    !line.contains(">/<"),
-                    "{name} collapsed to bare keycaps at {width} cols: {line:?}"
-                );
-                assert!(
-                    line.contains("<ESC>") && line.contains("Close"),
-                    "{name} clipped <ESC> Close at {width} cols: {line:?}"
-                );
-            }
-        };
-
-        let worktrees = opened(works());
-        assert_unique("Worktrees", &worktrees);
-
-        let agent_listing = Listing {
-            local: agents(vec![seated("c", 30, 4, "fold", Mark::Idle)]),
-            ..Listing::default()
-        };
-        let agents_picker = Picker::open(1, List::Agents, agent_listing, Machine::Local, at_host());
-        assert_unique("Agents", &agents_picker);
-
-        let mut failed_history = Picker::open(1, List::History, works(), Machine::Local, at_host());
-        let (ask, _) = sessions_asked(&mut failed_history).unwrap();
-        failed_history.heard(Heard::Sessions {
-            ask,
-            found: Err("daemon busy".to_owned()),
-        });
-        assert_unique("History failed", &failed_history);
-        assert_eq!(
-            failed_history
-                .keys(shortcuts)
-                .iter()
-                .filter(|(_, label)| *label == "Retry")
-                .count(),
-            1
+    fn insert_mode_advertises_enter_once_and_keeps_the_control_shortcut() {
+        let command = quick_command(
+            QuickCommandSource::Global,
+            QuickCommandMode::Insert,
+            "cargo test",
         );
-
-        let listing = works();
-        let expected_wt = listing.shown.as_ref().unwrap().1.worktree;
-        let mut failed_files = Picker::open(1, List::Files, listing, Machine::Local, at_host());
-        let _ = failed_files.asks();
-        failed_files.heard(Heard::WorktreeFiles {
-            on: Machine::Local,
-            worktree: expected_wt,
-            ask: 1,
-            found: Err("unreachable".to_owned()),
-        });
-        assert_unique("Files failed", &failed_files);
-        assert_eq!(
-            failed_files
-                .keys(shortcuts)
-                .iter()
-                .filter(|(_, label)| *label == "Retry")
-                .count(),
-            1
+        let mut picker = palette_of(Ok(listing_of(vec![command.clone()], Vec::new())));
+        typed(&mut picker, "cargo-test");
+        assert_footer_enter(&picker, Some("Insert"));
+        let insert = picked(
+            &picker,
+            &command,
+            QuickCommandAction::Run(QuickCommandMode::Insert),
+            None,
         );
-
-        let mut failed_devices = Picker::open(
-            1,
-            List::Devices,
-            Listing::default(),
-            Machine::Local,
-            at_host(),
-        );
-        let device_ask = failed_devices
-            .asks()
-            .into_iter()
-            .find_map(|ask| match ask {
-                Ask::Devices { ask } => Some(ask),
-                _ => None,
-            })
-            .unwrap();
-        failed_devices.heard(Heard::Devices {
-            ask: device_ask,
-            found: Err("unreachable".to_owned()),
-        });
-        assert_unique("Devices failed", &failed_devices);
-        assert_eq!(
-            failed_devices
-                .keys(shortcuts)
-                .iter()
-                .filter(|(_, label)| *label == "Retry")
-                .count(),
-            1
-        );
+        assert_eq!(press(&mut picker, KeyCode::Enter), insert);
+        assert_eq!(control(&mut picker, 'e'), insert);
     }
 }
