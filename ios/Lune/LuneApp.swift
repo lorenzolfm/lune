@@ -149,11 +149,6 @@ private struct MainTabs: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             if pairing.isPairing && !machines {
                 PairingProgressOverlay()
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-                    .padding(.bottom, 4)
-                    .background(Palette.ink)
             }
         }
         .sheet(isPresented: $asking) {
@@ -273,7 +268,6 @@ struct PairingProgressOverlay: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        let shape = PillShape(for: dynamicTypeSize)
         HStack(spacing: 8) {
             DecorativeSpinner(controlSize: .small)
             Text("Pairing…")
@@ -283,19 +277,26 @@ struct PairingProgressOverlay: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Palette.surface, in: shape.anyShape)
-        .overlay {
-            switch shape {
+        .background {
+            switch PillShape(for: dynamicTypeSize) {
             case .capsule:
-                Capsule()
-                    .strokeBorder(Palette.border, lineWidth: 1)
+                pillBackground(Capsule())
             case .roundedRectangle:
-                RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius)
-                    .strokeBorder(Palette.border, lineWidth: 1)
+                pillBackground(RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius))
             }
         }
-        .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+        .background(Palette.ink)
+        .allowsHitTesting(false)
+    }
+
+    private func pillBackground(_ shape: some InsettableShape) -> some View {
+        shape.fill(Palette.surface)
+            .overlay { shape.strokeBorder(Palette.border, lineWidth: 1) }
     }
 }
 
