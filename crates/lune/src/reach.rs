@@ -956,12 +956,15 @@ impl Luned {
         dir: &Dir,
         kind: DraftKind,
         harness: Harness,
-    ) -> Result<DraftedText, String> {
+        wanted: &Wanted,
+    ) -> Option<Result<DraftedText, String>> {
         let request = source_control::draft_request(self.asked_on(), dir, kind, harness);
-        self.answer_of(source_control::DRAFTING, |daemon, patience| async move {
-            daemon.draft_source_control(patience, request).await
-        })
-        .map(DraftedText::of_api)
+        let drafted = self.answer_if_wanted(
+            source_control::DRAFTING,
+            wanted,
+            |daemon, patience| async move { daemon.draft_source_control(patience, request).await },
+        )?;
+        Some(drafted.map(DraftedText::of_api))
     }
 
     pub fn start_flow(

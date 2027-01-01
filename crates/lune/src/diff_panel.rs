@@ -1717,7 +1717,7 @@ impl DiffPanel {
                 .draw_drawer(buffer, drawer_area, shortcuts);
             active_cursor = drawer_cursor.or(active_cursor);
         }
-        if has_footer {
+        if has_footer && !self.source_control.has_modal() {
             let effective_footer = if self.source_control.is_open() {
                 FooterMode::SourceControl(self.source_control.footer_state())
             } else {
@@ -6673,6 +6673,52 @@ new mode 100755\n";
         let mut buffer = Buffer::empty(area);
         let _ = panel.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, shortcuts, false);
         (0..width).map(|x| buffer[(x, 15)].symbol()).collect()
+    }
+
+    #[test]
+    fn a_draft_owns_the_panel_hints_and_animates_only_with_motion_enabled() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        let _ = panel.key(&key(KeyCode::Char('s')));
+        let _ = panel.key(&key(KeyCode::Char('c')));
+        let draft = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            panel.key(&draft),
+            DiffPanelAction::SourceControl(SourceControlAsk::Draft(_))
+        ));
+
+        let area = Rect::new(0, 0, 72, 20);
+        let draw = |panel: &mut DiffPanel, reduced, wall| {
+            crate::sidebar::with_reduced_motion(reduced, || {
+                let mut buffer = Buffer::empty(area);
+                let (cadence, cursor) =
+                    panel.draw(&mut buffer, area, wall, SingleKeyShortcuts::Enabled, false);
+                assert_eq!(
+                    cursor.unwrap().role,
+                    crate::cursor::CursorRole::NavigationRow
+                );
+                assert_eq!(cadence.spinning(), !reduced);
+                buffer
+            })
+        };
+        let first = SystemTime::UNIX_EPOCH;
+        let next = first + std::time::Duration::from_millis(100);
+        assert_ne!(
+            draw(&mut panel, false, first),
+            draw(&mut panel, false, next)
+        );
+        assert_eq!(draw(&mut panel, true, first), draw(&mut panel, true, next));
+
+        let (_, rows) = render_lines(&mut panel, area.width, area.height);
+        assert!(rows.iter().any(|row| row.contains("Cancel draft")));
+        assert_eq!(rows.last().unwrap().trim_end(), "│");
+        let _ = panel.key(&key(KeyCode::Esc));
+        assert!(panel.source_control().has_modal());
+        let _ = panel.key(&key(KeyCode::Esc));
+        assert!(!panel.source_control().has_modal());
+        assert!(
+            render_footer_with(&mut panel, area.width, SingleKeyShortcuts::Enabled)
+                .contains("Esc close")
+        );
     }
 
     #[test]
