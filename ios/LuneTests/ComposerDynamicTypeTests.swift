@@ -55,6 +55,23 @@ struct ComposerDynamicTypeTests {
         }
     }
 
+    @Test func askComposerStacksControlsInQueueMode() async throws {
+        let standardUnfocused = try await measureAskComposer(
+            typeSize: .large, focused: false, stop: {})
+
+        for size in [DynamicTypeSize.large, .xxxLarge] {
+            let stackedUnfocused = try await measureAskComposer(
+                typeSize: size, focused: false, stop: {}, access: .queueOnly)
+            let stackedFocused = try await measureAskComposer(
+                typeSize: size, focused: true, stop: {}, access: .queueOnly)
+            assertAskComposerStacked(
+                unfocused: stackedUnfocused,
+                focused: stackedFocused,
+                comparedTo: standardUnfocused
+            )
+        }
+    }
+
     @Test func newAgentPromptRowStacksAtAccessibilityDynamicType() async throws {
         let standardLarge = try await measureNewAgentPromptRow(typeSize: .large)
         let standardXXXLarge = try await measureNewAgentPromptRow(typeSize: .xxxLarge)
@@ -105,13 +122,15 @@ struct ComposerDynamicTypeTests {
     private func measureAskComposer(
         typeSize: DynamicTypeSize,
         focused: Bool,
-        stop: (() -> Void)?
+        stop: (() -> Void)?,
+        access: ComposerAccess = .full
     ) async throws -> ComposerMeasurement {
         let outbox = Outbox()
         outbox.typed = "Draft reply"
         let probe = FocusProbe()
         let view = StagedAskComposer(
             outbox: outbox,
+            access: access,
             stop: stop,
             onTypingChange: { probe.isTyping = $0 }
         )
@@ -205,6 +224,7 @@ struct ComposerDynamicTypeTests {
 
 private struct StagedAskComposer: View {
     let outbox: Outbox
+    var access: ComposerAccess = .full
     let stop: (() -> Void)?
     let onTypingChange: (Bool) -> Void
     @State private var dictation = VoiceDictation()
@@ -215,7 +235,7 @@ private struct StagedAskComposer: View {
             outbox: outbox,
             dictation: dictation,
             prompt: "Ask",
-            access: .full,
+            access: access,
             typing: $typing,
             send: {},
             toggleDictation: {},

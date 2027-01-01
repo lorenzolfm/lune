@@ -295,9 +295,13 @@ struct AskComposer: View {
         .background(Palette.ink)
     }
 
+    private var usesStackedLayout: Bool {
+        dynamicTypeSize.isAccessibilitySize || (stop != nil && access.canQueue)
+    }
+
     @ViewBuilder
     private var composerContainer: some View {
-        if dynamicTypeSize.isAccessibilitySize {
+        if usesStackedLayout {
             VStack(alignment: .leading, spacing: 4) {
                 composerField
                     .frame(maxWidth: .infinity, alignment: .leading)
