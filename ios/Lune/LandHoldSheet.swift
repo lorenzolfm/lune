@@ -8,13 +8,33 @@ enum LandHoldKind: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum LandAfterResolution: Equatable {
+enum LandHoldDraft: Equatable {
+    case manual(reason: String)
+    case landAfter(LandAfterChoice)
+
+    func submission(replacing existing: LandHoldDraft?, among flows: [FlowEntry])
+        -> HoldResolution<LandHold>
+    {
+        guard self != existing else { return .empty }
+        return switch self {
+        case .manual(let reason): .valid(.manual(reason: reason))
+        case .landAfter(let choice):
+            switch choice.resolved(among: flows) {
+            case .empty: .empty
+            case .invalid(let error): .invalid(error)
+            case .valid(let target): .valid(.landAfter(target: target))
+            }
+        }
+    }
+}
+
+enum HoldResolution<Value: Equatable>: Equatable {
     case empty
-    case valid(LandAfterTarget)
+    case valid(Value)
     case invalid(String)
 
-    var target: LandAfterTarget? {
-        if case .valid(let target) = self { target } else { nil }
+    var value: Value? {
+        if case .valid(let value) = self { value } else { nil }
     }
 
     var error: String? {
@@ -63,7 +83,7 @@ enum LandAfterChoice: Equatable {
         }
     }
 
-    func resolved(among flows: [FlowEntry]) -> LandAfterResolution {
+    func resolved(among flows: [FlowEntry]) -> HoldResolution<LandAfterTarget> {
         switch self {
         case .typed(let text):
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -82,7 +102,7 @@ enum LandAfterChoice: Equatable {
     }
 
     func target(among flows: [FlowEntry]) -> LandAfterTarget? {
-        resolved(among: flows).target
+        resolved(among: flows).value
     }
 
     var validationError: String? {
@@ -146,21 +166,22 @@ struct LandHoldSheet<Options: View>: View {
     let message: String
     let submitLabel: String
     let seat: WorktreeSeat
+    let existingHold: LandHoldDraft?
     let options: Options
     let onSubmit: (LandHold) -> Void
     let onCancel: () -> Void
 
     @Environment(Luned.self) private var luned
     @State private var kind: LandHoldKind
-    @State private var reason = ""
-    @State private var after: LandAfterChoice = .typed("")
+    @State private var reason: String
+    @State private var after: LandAfterChoice
 
     init(
         title: String,
         message: String,
         submitLabel: String,
         seat: WorktreeSeat,
-        initialKind: LandHoldKind = .manual,
+        existingHold: LandHoldDraft? = nil,
         @ViewBuilder options: () -> Options,
         onSubmit: @escaping (LandHold) -> Void,
         onCancel: @escaping () -> Void
@@ -169,10 +190,20 @@ struct LandHoldSheet<Options: View>: View {
         self.message = message
         self.submitLabel = submitLabel
         self.seat = seat
+        self.existingHold = existingHold
         self.options = options()
         self.onSubmit = onSubmit
         self.onCancel = onCancel
-        _kind = State(initialValue: initialKind)
+        switch existingHold ?? .manual(reason: "") {
+        case .manual(let reason):
+            _kind = State(initialValue: .manual)
+            _reason = State(initialValue: reason)
+            _after = State(initialValue: .typed(""))
+        case .landAfter(let after):
+            _kind = State(initialValue: .landAfter)
+            _reason = State(initialValue: "")
+            _after = State(initialValue: after)
+        }
     }
 
     private var targetReach: MachineReach? {
@@ -191,18 +222,17 @@ struct LandHoldSheet<Options: View>: View {
         (luned.model?.flows ?? []).landingBefore(seat)
     }
 
-    private func hold(for afterResolution: LandAfterResolution) -> LandHold? {
+    private var draft: LandHoldDraft {
         switch kind {
         case .manual: .manual(reason: reason)
-        case .landAfter: afterResolution.target.map { .landAfter(target: $0) }
+        case .landAfter: .landAfter(after)
         }
     }
 
     var body: some View {
         let reach = sheetReach
         let flows = activeFlows
-        let afterResolution = after.resolved(among: flows)
-        let submission = reach.isReached ? hold(for: afterResolution) : nil
+        let resolution = draft.submission(replacing: existingHold, among: flows)
         NavigationStack {
             MoonList {
                 switch reach {
@@ -231,7 +261,7 @@ struct LandHoldSheet<Options: View>: View {
 
                 switch kind {
                 case .manual: manualSection
-                case .landAfter: landAfterSections(flows: flows, error: afterResolution.error)
+                case .landAfter: landAfterSections(flows: flows, error: resolution.error)
                 }
             }
             .scrollDismissesKeyboard(.immediately)
@@ -243,13 +273,15 @@ struct LandHoldSheet<Options: View>: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(submitLabel) {
-                        let liveResolution = after.resolved(among: activeFlows)
-                        guard let liveHold = hold(for: liveResolution),
+                        guard
+                            let liveHold = draft.submission(
+                                replacing: existingHold, among: activeFlows
+                            ).value,
                             luned.isMachineReached(seat.machine)
                         else { return }
                         onSubmit(liveHold)
                     }
-                    .disabled(submission == nil)
+                    .disabled(!reach.isReached || resolution.value == nil)
                 }
             }
         }

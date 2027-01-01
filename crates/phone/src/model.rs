@@ -475,7 +475,7 @@ pub struct Flow {
     pub land_hold_editable: bool,
     pub up_next: Option<u32>,
     pub start_after: Option<String>,
-    pub land_after: Option<String>,
+    pub land_after: Option<LandAfter>,
 }
 
 #[uniffi::export]
@@ -483,6 +483,33 @@ impl Flow {
     #[must_use]
     pub fn lands(&self) -> bool {
         flow_lands(&self.flow_name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum LandAfter {
+    PullRequest { label: String, url: String },
+    Worktree { label: String, id: u64 },
+    LabelOnly { label: String },
+}
+
+impl From<&DependencySummary> for LandAfter {
+    fn from(after: &DependencySummary) -> Self {
+        let label = after.target.clone();
+        assert_ne!(label.trim(), "");
+        if let Some(pull) = &after.pull {
+            return Self::PullRequest {
+                label,
+                url: pull.url().to_owned(),
+            };
+        }
+        match after.worktree {
+            Some(worktree) => Self::Worktree {
+                label,
+                id: worktree.get(),
+            },
+            None => Self::LabelOnly { label },
+        }
     }
 }
 
@@ -1577,7 +1604,7 @@ fn flow_of_row(row: &rows::FlowRow, offset: ClockOffset) -> Flow {
         land_hold_editable: row.land_hold_editable,
         up_next: row.up_next.map(NonZeroU32::get),
         start_after: row.start_after.as_ref().map(|after| after.target.clone()),
-        land_after: row.land_after.as_ref().map(|after| after.target.clone()),
+        land_after: row.land_after.as_ref().map(LandAfter::from),
     };
     assert!(flow.controls.len() <= lune_domain::flows::FlowControl::ALL.len());
     assert!(
@@ -4531,7 +4558,12 @@ mod tests {
         );
         let first = &model.flows[0].flow;
         assert_eq!(first.start_after.as_deref(), Some("#7"));
-        assert_eq!(first.land_after.as_deref(), Some("#8"));
+        assert_eq!(
+            first.land_after,
+            Some(LandAfter::LabelOnly {
+                label: "#8".to_owned(),
+            })
+        );
         assert_eq!(model.flows[2].flow.start_after, None);
 
         assert!(flow_of(1, &queued(1, Some(0))).is_err());
@@ -4542,6 +4574,35 @@ mod tests {
         assert!(flow_of(2, &running(2, None)).is_ok());
         assert!(flow_of(2, &running(2, Some(1))).is_err());
         assert!(flow_of(1, &running(1, None)).is_err());
+    }
+
+    #[test]
+    fn land_after_keeps_the_dependency_even_when_the_label_and_awaited_flow_are_identical() {
+        let waiting = |pr_url: Option<&str>| api::FlowSummary {
+            pending_land_hold: Some("lands after #42".to_owned()),
+            land_after: Some(api::FlowDependency {
+                target: "#42".to_owned(),
+                worktree: Some(2),
+                pr_url: pr_url.map(str::to_owned),
+            }),
+            ..paused(1)
+        };
+        assert_eq!(
+            flow_of(1, &waiting(None)).unwrap().land_after,
+            Some(LandAfter::Worktree {
+                label: "#42".to_owned(),
+                id: 2,
+            })
+        );
+        let url = "https://github.com/other/repo/pull/42";
+        assert_eq!(
+            flow_of(1, &waiting(Some(url))).unwrap().land_after,
+            Some(LandAfter::PullRequest {
+                label: "#42".to_owned(),
+                url: url.to_owned(),
+            })
+        );
+        assert!(flow_of(1, &waiting(Some("invalid"))).is_err());
     }
 
     #[test]

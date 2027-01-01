@@ -119,7 +119,7 @@ struct LandHoldSheetAccessibilityTests {
     }
 
     private func withSheet(
-        initialKind: LandHoldKind,
+        existingHold: LandHoldDraft? = nil,
         machines: [Machine] = [emptyMachine("mac", reached: .reached)],
         flows: [FlowEntry]? = nil,
         expectedFieldLabel: String,
@@ -140,7 +140,7 @@ struct LandHoldSheetAccessibilityTests {
                     message: "Pause feat before landing until released.",
                     submitLabel: "Save hold",
                     seat: WorktreeSeat(machine: "mac", worktree: 1),
-                    initialKind: initialKind,
+                    existingHold: existingHold,
                     options: { EmptyView() },
                     onSubmit: { _ in },
                     onCancel: {}
@@ -163,7 +163,6 @@ struct LandHoldSheetAccessibilityTests {
 
     @Test func manualHoldFieldExposesExplicitPromptedTextFieldLabel() async throws {
         try await withSheet(
-            initialKind: .manual,
             expectedFieldLabel: "Hold reason"
         ) { window in
             let field = try #require(fieldNode(labeled: "Hold reason", in: window))
@@ -174,9 +173,21 @@ struct LandHoldSheetAccessibilityTests {
         }
     }
 
+    @Test func existingWorktreeIsSelectedAndCannotBeResubmittedUnchanged() async throws {
+        try await withSheet(
+            existingHold: .landAfter(.flow(worktree: 2)),
+            expectedFieldLabel: "Pull request"
+        ) { window in
+            let option = try #require(optionNode(named: "feat-other", in: window))
+            #expect(option.accessibilityTraits.contains(.selected))
+            let submit = try #require(buttonNode(labeled: "Save hold", in: window))
+            #expect(submit.accessibilityTraits.contains(.notEnabled))
+        }
+    }
+
     @Test func landAfterFieldExposesExplicitPromptedTextFieldLabel() async throws {
         try await withSheet(
-            initialKind: .landAfter,
+            existingHold: .landAfter(.typed("#42")),
             expectedFieldLabel: "Pull request"
         ) { window in
             let field = try #require(fieldNode(labeled: "Pull request", in: window))
@@ -189,7 +200,7 @@ struct LandHoldSheetAccessibilityTests {
 
     @Test func landAfterFooterOmitsActiveFlowCopyWhenNoActiveFlowsExist() async throws {
         try await withSheet(
-            initialKind: .landAfter,
+            existingHold: .landAfter(.typed("#42")),
             flows: [],
             expectedFieldLabel: "Pull request"
         ) { window in
@@ -202,7 +213,6 @@ struct LandHoldSheetAccessibilityTests {
     @Test func offlineMachineDisablesSubmitAndShowsOfflineNotice() async throws {
         let offline = emptyMachine("mac", reached: .unreached(why: Explained("lost"), since: nil))
         try await withSheet(
-            initialKind: .manual,
             machines: [offline],
             expectedFieldLabel: "Hold reason"
         ) { window in
@@ -216,7 +226,6 @@ struct LandHoldSheetAccessibilityTests {
     @Test func reachingMachineDisablesSubmitAndShowsReachingNotice() async throws {
         let reaching = emptyMachine("mac", reached: .reaching)
         try await withSheet(
-            initialKind: .manual,
             machines: [reaching],
             expectedFieldLabel: "Hold reason"
         ) { window in
@@ -229,7 +238,6 @@ struct LandHoldSheetAccessibilityTests {
 
     @Test func missingMachineDisablesSubmitAndShowsBlockedReason() async throws {
         try await withSheet(
-            initialKind: .manual,
             machines: [],
             expectedFieldLabel: "Hold reason"
         ) { window in

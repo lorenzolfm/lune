@@ -14,7 +14,7 @@ struct FlowHoldTests {
         landHoldEditable: Bool = false,
         upNext: UInt32? = nil,
         startAfter: String? = nil,
-        landAfter: String? = nil
+        landAfter: LandAfter? = nil
     ) -> Flow {
         Flow(
             harness: .claudeCode,
@@ -124,7 +124,7 @@ struct FlowHoldTests {
             state: .queued,
             pendingLandHold: "lands after #42",
             upNext: 1,
-            landAfter: "#42"
+            landAfter: .labelOnly(label: "#42")
         )
         #expect(queuedHeld.pendingLandHoldLine == "Lands after #42")
 
@@ -242,5 +242,83 @@ struct FlowHoldTests {
             #expect(failures == ["The flow changed. Check its current state and try again."])
             #expect(!coordinator.isBusy(target.seat))
         }
+    }
+}
+
+extension FlowHoldTests {
+    @Test func onlyAnExistingHoldSeedsTheEditor() {
+        let heldManual = flow(
+            state: .held(noticeDismissed: false), detail: "wait for migration window")
+        #expect(heldManual.holdEditTitle == "Edit land hold")
+        #expect(heldManual.landHoldDraft == .manual(reason: "wait for migration window"))
+
+        let heldWithoutDetail = flow(state: .held(noticeDismissed: false))
+        #expect(heldWithoutDetail.holdEditTitle == "Edit land hold")
+        #expect(heldWithoutDetail.landHoldDraft == .manual(reason: ""))
+
+        let pendingManual = flow(
+            state: .paused(noticeDismissed: false), detail: "paused at review",
+            pendingLandHold: "wait for deploy")
+        #expect(pendingManual.holdEditTitle == "Edit land hold")
+        #expect(pendingManual.landHoldDraft == .manual(reason: "wait for deploy"))
+
+        let unheld = flow(state: .running, detail: "implementing")
+        #expect(unheld.holdEditTitle == "Hold before land")
+        #expect(unheld.landHoldDraft == nil)
+    }
+
+    @Test func savingAnUnchangedHoldCannotTurnStatusTextIntoAManualReason() throws {
+        let held = flow(
+            state: .held(noticeDismissed: true),
+            detail: "feat-other landed; waiting for a free slot")
+        let existing = try #require(held.landHoldDraft)
+        #expect(existing.submission(replacing: existing, among: []) == .empty)
+
+        let blank = LandHoldDraft.manual(reason: "")
+        #expect(blank.submission(replacing: nil, among: []) == .valid(.manual(reason: "")))
+        #expect(blank.submission(replacing: existing, among: []) == .valid(.manual(reason: "")))
+        #expect(blank.submission(replacing: blank, among: []) == .empty)
+    }
+
+    @Test func landAfterKeepsThePullRequestRepositoryAndSupportsOlderLabels() {
+        let url = "https://github.com/other/repo/pull/42"
+        let held = flow(
+            state: .held(noticeDismissed: false), detail: "waits for other/repo#42 to land",
+            landAfter: .pullRequest(label: "other/repo#42", url: url))
+        #expect(held.landHoldDraft == .landAfter(.typed(url)))
+        #expect(held.holdEditTitle == "Edit land hold")
+        #expect(
+            held.landHoldDraft?.submission(replacing: nil, among: [])
+                == .valid(.landAfter(target: .prUrl(url: url))))
+        let invalid = LandHoldDraft.landAfter(.typed("#0"))
+        #expect(invalid.submission(replacing: held.landHoldDraft, among: []).error != nil)
+
+        let pending = flow(state: .queued, landAfter: .labelOnly(label: "#42"))
+        #expect(pending.landHoldDraft == .landAfter(.typed("#42")))
+        #expect(pending.pendingLandHoldLine == "Lands after #42")
+        #expect(pending.holdEditTitle == "Edit land hold")
+    }
+
+    @Test func aNumberedWorktreeDependencyNeverTurnsIntoAPullRequestOrNamesake() throws {
+        let waiting = flow(
+            state: .running, pendingLandHold: "lands after #42",
+            landAfter: .worktree(label: "#42", id: 2))
+        let draft = try #require(waiting.landHoldDraft)
+        #expect(waiting.pendingLandHoldLine == "Lands after #42")
+        #expect(draft == .landAfter(.flow(worktree: 2)))
+        let seat = WorktreeSeat(machine: "mac", worktree: 1)
+        let eligible = [
+            sampleFlowEntry(worktree: 3, worktreeName: "#42", state: .running),
+            sampleFlowEntry(machine: "linux", worktree: 2, state: .running),
+            sampleFlowEntry(worktree: 2, state: .merged),
+        ].landingBefore(seat)
+        #expect(draft.submission(replacing: nil, among: eligible) == .empty)
+
+        let flows =
+            eligible + [sampleFlowEntry(worktree: 2, worktreeName: "renamed", state: .running)]
+        #expect(draft.submission(replacing: draft, among: flows) == .empty)
+        #expect(
+            draft.submission(replacing: .manual(reason: ""), among: flows)
+                == .valid(.landAfter(target: .worktree(id: 2))))
     }
 }

@@ -1,6 +1,23 @@
 import Foundation
 import LunePhone
 
+extension LandAfter {
+    var label: String {
+        switch self {
+        case .pullRequest(let label, _), .worktree(let label, _), .labelOnly(let label):
+            label
+        }
+    }
+
+    var choice: LandAfterChoice {
+        switch self {
+        case .pullRequest(_, let url): .typed(url)
+        case .worktree(_, let id): .flow(worktree: id)
+        case .labelOnly(let label): .typed(label)
+        }
+    }
+}
+
 extension WorktreeFlow {
     var active: Flow? {
         if case .active(let flow) = self { flow } else { nil }
@@ -56,7 +73,7 @@ extension Flow {
     }
 
     var hasLandHold: Bool {
-        isHeld || pendingLandHold != nil
+        landHoldDraft != nil
     }
 
     var startAfterLine: String? {
@@ -64,11 +81,25 @@ extension Flow {
     }
 
     var pendingLandHoldLine: String? {
-        guard !isHeld, let hold = pendingLandHold else { return nil }
+        guard !isHeld else { return nil }
         if let landAfter {
-            return "Lands after \(landAfter)"
+            return "Lands after \(landAfter.label)"
         }
-        return "Hold before land: \(hold)"
+        return pendingLandHold.map { "Hold before land: \($0)" }
+    }
+
+    var holdEditTitle: String {
+        hasLandHold ? "Edit land hold" : "Hold before land"
+    }
+
+    var landHoldDraft: LandHoldDraft? {
+        if let landAfter {
+            return .landAfter(landAfter.choice)
+        }
+        if isHeld {
+            return .manual(reason: detail ?? "")
+        }
+        return pendingLandHold.map { .manual(reason: $0) }
     }
 
     func holdEditMessage(worktree: String) -> String {
