@@ -2285,19 +2285,8 @@ fn draw_loaded_pane(
     } else {
         "PR review"
     };
-    let mut header_spans = vec![
-        Span::styled(
-            format!(" {}{} ", view.pr.repository(), view.pr.number()),
-            Style::new()
-                .fg(ACCENT)
-                .bg(moonlight::LIFTED)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("· {short_reviewed} · {mode_badge} "),
-            moonlight::on(moonlight::MUTE, moonlight::LIFTED),
-        ),
-    ];
+    let pr_text = format!(" {}{} ", view.pr.repository(), view.pr.number());
+    let meta_text = format!("· {short_reviewed} · {mode_badge} ");
     let filed_segment = if counts.filed > 0 {
         format!(" · {} filed", counts.filed)
     } else {
@@ -2318,8 +2307,27 @@ fn draw_loaded_pane(
             view.loaded.report.findings().len()
         )
     };
-    let left_width: usize = header_spans.iter().map(|s| s.content.width()).sum();
+    let pr_style = Style::new()
+        .fg(ACCENT)
+        .bg(moonlight::LIFTED)
+        .add_modifier(Modifier::BOLD);
+    let meta_style = moonlight::on(moonlight::MUTE, moonlight::LIFTED);
     let right_width = right_summary.width();
+    let left_budget = width.saturating_sub(right_width.saturating_add(1));
+    let mut header_spans = Vec::new();
+    let mut left_width = 0usize;
+    if left_budget > 0 {
+        let pr_shown = sidebar::cut(&pr_text, left_budget);
+        left_width += pr_shown.width();
+        header_spans.push(Span::styled(pr_shown, pr_style));
+        let meta_budget = left_budget.saturating_sub(left_width);
+        if meta_budget > 0 {
+            let meta_shown = sidebar::cut(&meta_text, meta_budget);
+            left_width += meta_shown.width();
+            header_spans.push(Span::styled(meta_shown, meta_style));
+        }
+    }
+    assert!(left_width <= left_budget);
     let pad = width.saturating_sub(left_width.saturating_add(right_width));
     if pad > 0 {
         header_spans.push(Span::styled(
@@ -2371,7 +2379,8 @@ fn draw_loaded_pane(
     }
     rows.push(Line::default());
 
-    let total = selectable_items(&view.loaded.report).len();
+    let items = selectable_items(&view.loaded.report);
+    let total = items.len();
     if total == 0 {
         view.cursor = 0;
         rows.push(Line::styled(
@@ -2553,44 +2562,74 @@ fn draw_loaded_pane(
         line.render(Rect::new(area.x, top_y + row_y, area.width, 1), buffer);
     }
 
-    let picked_replies = view.loaded.report.postable_replies().count();
-    let total_picked = counts.picked + picked_replies;
-    let unposted_ack = view
-        .loaded
-        .report
-        .draft_ack()
-        .is_some_and(|a| !a.is_posted());
-    let action_label = if mode.is_own_pr() {
-        format!("Fix {} picked", counts.picked)
-    } else if total_picked > 0 {
-        format!("Post {total_picked} picked")
-    } else if unposted_ack {
-        "ACK PR".to_owned()
-    } else {
-        "Post 0 picked".to_owned()
-    };
-    let has_unfiled_followups = view
-        .loaded
-        .report
-        .findings()
-        .iter()
-        .any(|finding| finding.tag() == FindingTag::FollowUp && !finding.is_terminal());
-    let shortcut = |plain| menu::pane_hint(plain, shortcuts);
-    let file = has_unfiled_followups.then(|| shortcut('f')).flatten();
-    let footer_hints: Vec<(Hint, &str)> = [
-        (shortcut('x'), "Pick"),
-        (shortcut('e'), "Edit"),
-        (Some(Hint::Enter), "Diff"),
-        (shortcut('a'), action_label.as_str()),
-        (file, "File issue"),
-    ]
-    .into_iter()
-    .filter_map(|(hint, does)| Some((hint?, does)))
-    .collect();
-    let footer = menu::keys_line(width, &footer_hints);
+    let footer = loaded_footer(
+        &view.loaded.report,
+        items.get(view.cursor),
+        counts.picked,
+        shortcuts,
+        width,
+    );
     let footer_y = area.bottom().saturating_sub(1);
     footer.render(Rect::new(area.x, footer_y, area.width, 1), buffer);
     selected_y
+}
+
+fn loaded_footer(
+    report: &ReviewReport,
+    selected: Option<&SelectableItem>,
+    picked_findings: usize,
+    shortcuts: SingleKeyShortcuts,
+    width: usize,
+) -> Line<'static> {
+    assert!(picked_findings <= report.findings().len());
+    assert_eq!(selected.is_none(), selectable_items_len(report) == 0);
+    let Some(selected) = selected else {
+        return Line::default();
+    };
+    let pending = report.pending_post();
+    let draft_ack = report.draft_ack().filter(|ack| !ack.is_posted());
+    let total_picked = picked_findings + report.postable_replies().count();
+    let action = match (report.mode(), total_picked) {
+        (_, 0) if draft_ack.is_some() && !matches!(selected, SelectableItem::DraftAck) => {
+            Some("ACK PR".to_owned())
+        }
+        (_, 0) => None,
+        (ReviewMode::OwnPr, count) => Some(format!("Fix {count} picked")),
+        (ReviewMode::OthersPr, count) if pending.is_none() => Some(format!("Post {count} picked")),
+        (ReviewMode::OthersPr, _) => None,
+    };
+    let (toggle, enter, fileable) = match selected {
+        SelectableItem::DraftAck => (
+            draft_ack.map(|_| "Toggle ACK"),
+            draft_ack.map(|_| "ACK PR"),
+            false,
+        ),
+        SelectableItem::ThreadReply(index) => {
+            let reply = &report.thread_replies()[*index];
+            let locked = pending.is_some_and(|post| post.reply_ids().contains(reply.id()));
+            let editable = !reply.is_posted() && !locked;
+            (editable.then_some("Pick"), None, false)
+        }
+        SelectableItem::Finding(index) => {
+            let finding = &report.findings()[*index];
+            let locked = pending.is_some_and(|post| post.finding_ids().contains(finding.id()));
+            let editable = !finding.is_terminal() && !locked;
+            let fileable = editable && finding.tag() == FindingTag::FollowUp;
+            (editable.then_some("Pick"), Some("Diff"), fileable)
+        }
+    };
+    let shortcut = |plain| menu::pane_hint(plain, shortcuts);
+    let hints: Vec<_> = [
+        (shortcut('x'), toggle),
+        (shortcut('e'), toggle.map(|_| "Edit")),
+        (Some(Hint::Enter), enter),
+        (shortcut('a'), action.as_deref()),
+        (shortcut('f'), fileable.then_some("File issue")),
+    ]
+    .into_iter()
+    .filter_map(|(hint, label)| hint.zip(label))
+    .collect();
+    menu::keys_line(width, &hints)
 }
 
 #[must_use]
@@ -2626,9 +2665,11 @@ fn format_draft_ack_row(
     let mut status_badges = Vec::new();
     if ack.is_posted() {
         status_badges.push((Cow::Borrowed(" [posted]"), moonlight::GREEN));
-    } else {
-        let presses = menu::press_hint(&[('a', "to ACK"), ('t', "to toggle utACK")], shortcuts);
+    } else if active {
+        let presses = menu::press_hint(&[('t', "to toggle utACK")], shortcuts);
         status_badges.push((Cow::Owned(format!(" [ready{presses}]")), moonlight::GREEN));
+    } else {
+        status_badges.push((Cow::Borrowed(" [ready]"), moonlight::GREEN));
     }
     if ack.is_edited() {
         status_badges.push((Cow::Borrowed(" [edited]"), moonlight::CYAN));
@@ -3023,11 +3064,13 @@ impl PastReviewsPicker {
         if inner < 10 || room < 5 {
             return None;
         }
-        let footer = [
-            Line::default(),
-            menu::keys_line(inner, &[(Hint::Enter, "Open"), (Hint::Esc, "Close")]),
-        ];
-        let body_room = room.saturating_sub(footer.len()).max(1);
+        let footer_hints: &[(Hint, &str)] = if self.loading || self.reviews.is_empty() {
+            &[(Hint::Esc, "Close")]
+        } else {
+            &[(Hint::Enter, "Open"), (Hint::Esc, "Close")]
+        };
+        let footer = [Line::default(), menu::keys_line(inner, footer_hints)];
+        let body_room = room - footer.len();
         let mut lines: Vec<Line<'static>> = Vec::new();
         if self.loading {
             lines.push(Line::styled(
@@ -3035,10 +3078,20 @@ impl PastReviewsPicker {
                 Style::new().fg(moonlight::MUTE),
             ));
         } else if self.reviews.is_empty() {
-            lines.push(Line::styled(
-                " No saved reviews found yet. Run Space r l on a PR link to start one.",
-                Style::new().fg(moonlight::MUTE),
-            ));
+            let columns = inner - 2;
+            let mut message = wrap_box_text(
+                "No saved reviews found yet. Run Space r l on a PR link to start one.",
+                columns,
+            );
+            if message.len() > body_room {
+                message = wrap_box_text("No saved reviews.", columns);
+            }
+            for wrapped in message {
+                lines.push(Line::styled(
+                    format!(" {wrapped}"),
+                    Style::new().fg(moonlight::MUTE),
+                ));
+            }
         } else {
             self.cursor = self.cursor.min(self.reviews.len() - 1);
             if self.cursor < self.scroll {
@@ -3109,6 +3162,7 @@ impl PastReviewsPicker {
                 ));
             }
         }
+        assert!(lines.len() <= body_room);
         lines.extend(footer);
         let right = format!("{} saved", self.reviews.len());
         let box_area = box_room.draw(buffer, "Past reviews", &right, &lines);
@@ -3941,7 +3995,7 @@ mod tests {
         };
 
         let before = draw_text(&mut pane);
-        assert!(before.contains("File issue"), "{before}");
+        assert!(!before.contains("File issue"), "{before}");
 
         let wrong_tag = pane.key(
             &KeyEvent::from(KeyCode::Char('f')),
@@ -3959,6 +4013,8 @@ mod tests {
             ),
             FindingsAction::Redraw
         );
+        let on_followup = draw_text(&mut pane);
+        assert!(on_followup.contains("File issue"), "{on_followup}");
         let action = pane.key(
             &KeyEvent::from(KeyCode::Char('f')),
             SingleKeyShortcuts::Enabled,
@@ -5016,5 +5072,422 @@ mod tests {
         assert_eq!(modified.key(&press_esc), EditorOutcome::Continue);
         assert!(render(&mut modified).contains("Press again to discard"));
         assert_eq!(modified.key(&press_esc), EditorOutcome::Cancel);
+    }
+
+    #[test]
+    fn loaded_pane_pins_header_counts_at_80_120_and_200_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr =
+            GitHubPullPage::parse("https://github.com/acme-org/payments-api/pull/1876").unwrap();
+        let head = GitOid::parse("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678").unwrap();
+        let mut findings = Vec::new();
+        for idx in 1..=3 {
+            findings.push(format!(
+                r#"{{"id":"p{idx}","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":{idx},"side":"RIGHT","summary":"picked {idx}","body":"draft {idx}","picked":true}}"#
+            ));
+        }
+        for idx in 1..=2 {
+            findings.push(format!(
+                r#"{{"id":"s{idx}","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":{idx},"side":"RIGHT","summary":"posted {idx}","body":"done {idx}","posted_url":"https://github.com/acme-org/payments-api/pull/1876#discussion_r{idx}"}}"#
+            ));
+        }
+        findings.push(
+            r#"{"id":"fl1","tag":"follow-up","skill":"illegal-states","path":"src/lib.rs","line":10,"side":"RIGHT","summary":"filed","body":"later","issue_url":"https://github.com/acme-org/payments-api/issues/99"}"#.to_owned(),
+        );
+        for idx in 1..=6 {
+            findings.push(format!(
+                r#"{{"id":"d{idx}","tag":"drop","skill":"thermo-nuclear","path":"src/lib.rs","line":{idx},"side":"RIGHT","summary":"drop {idx}","body":"note {idx}"}}"#
+            ));
+        }
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"others-pr","summary":"Summary","findings":[{}]}}"#,
+            findings.join(",")
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Summary")).unwrap();
+
+        let target = FindingsSyncTarget::Available {
+            pr,
+            source: ReviewSource::Local(dir.path().to_path_buf()),
+            head_sha: head.clone(),
+            worktree_head: Some(head),
+        };
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(&mut pane, target, false));
+
+        let expected_counts = "3 picked · 2 posted · 1 filed · 12 total ";
+        let counts_width = u16::try_from(expected_counts.width()).unwrap();
+        for width in [
+            counts_width,
+            counts_width + 1,
+            counts_width + 2,
+            80,
+            120,
+            200,
+        ] {
+            let area = Rect::new(0, 0, width, 20);
+            let mut buf = Buffer::empty(area);
+            pane.draw(&mut buf, area, SingleKeyShortcuts::Enabled);
+            let header: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+            assert!(
+                header.ends_with(expected_counts),
+                "width {width} clipped right-hand counts: {header:?}"
+            );
+            if width <= counts_width + 2 {
+                let prefix = header.strip_suffix(expected_counts).unwrap();
+                assert_eq!(prefix, ["", " ", "… "][usize::from(width - counts_width)]);
+                continue;
+            }
+            assert!(
+                header.contains("acme-org/payments-api!1876"),
+                "width {width} lost PR label: {header:?}"
+            );
+            if width == 80 {
+                assert!(
+                    header.contains('…'),
+                    "width 80 should truncate left metadata: {header:?}"
+                );
+            } else {
+                assert!(
+                    header.contains("· a1b2c3d · PR review "),
+                    "width {width} should keep full left metadata: {header:?}"
+                );
+            }
+        }
+    }
+
+    fn render_footer(pane: &mut FindingsPane, shortcuts: SingleKeyShortcuts) -> String {
+        let area = Rect::new(0, 0, 120, 20);
+        let mut buffer = Buffer::empty(area);
+        pane.draw(&mut buffer, area, shortcuts);
+        let footer_y = area.bottom() - 1;
+        (0..area.width)
+            .map(|x| buffer[(x, footer_y)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn footer_respects_pending_post_locks_and_distinguishes_reply_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let mut report = ReviewReport::parse(&format!(
+            r#"{{
+                "head_sha":"{head}",
+                "thread_replies":[
+                    {{"id":"r1","comment_id":101,"path":"a.rs","line":10,"status":"addressed","reason":"fixed","body":"thanks"}}
+                ],
+                "findings":[
+                    {{"id":"f1","tag":"follow-up","skill":"test","path":"a.rs","line":4,"side":"RIGHT","summary":"later","body":"draft","picked":true}},
+                    {{"id":"r1","tag":"follow-up","skill":"test","path":"a.rs","line":5,"side":"RIGHT","summary":"other","body":"draft"}}
+                ]
+            }}"#
+        )).unwrap();
+        let pending = FindingId::parse("f1").unwrap();
+        report
+            .begin_post_items(vec![pending.clone()], vec![FindingId::parse("r1").unwrap()])
+            .unwrap();
+        review_store::save_review_dir(dir.path(), &report, None).unwrap();
+        let target = FindingsSyncTarget::Available {
+            pr,
+            source: ReviewSource::Local(dir.path().to_path_buf()),
+            head_sha: head.clone(),
+            worktree_head: Some(head),
+        };
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(&mut pane, target.clone(), false));
+        let shortcuts = SingleKeyShortcuts::Enabled;
+        let reply = render_footer(&mut pane, shortcuts);
+        assert!(reply.trim().is_empty(), "{reply}");
+        assert!(pane.select_finding(&pending));
+        let locked = render_footer(&mut pane, shortcuts);
+        assert_eq!(locked.trim(), "<ENTER> - Diff");
+        assert!(matches!(
+            pane.key(&KeyEvent::from(KeyCode::Char('f')), shortcuts),
+            FindingsAction::Notice(_)
+        ));
+        assert!(pane.select_finding(&FindingId::parse("r1").unwrap()));
+        let other = render_footer(&mut pane, shortcuts);
+        assert!(other.contains("Pick"), "{other}");
+        assert!(other.contains("Edit"), "{other}");
+        assert!(other.contains("File issue"), "{other}");
+        assert!(!other.contains("Post"), "{other}");
+
+        report.clear_pending_post();
+        review_store::save_review_dir(dir.path(), &report, None).unwrap();
+        assert!(sync_from_disk(&mut pane, target, true));
+        assert!(pane.select_finding(&pending));
+        let unlocked = render_footer(&mut pane, SingleKeyShortcuts::Alt);
+        assert!(unlocked.contains("<Alt f> - File issue"), "{unlocked}");
+        assert!(unlocked.contains("<Alt a> - Post 2 picked"), "{unlocked}");
+    }
+
+    #[test]
+    fn footer_omits_empty_batches_and_keeps_the_ack_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let shortcuts = SingleKeyShortcuts::Enabled;
+        for (mode, ack) in [("own-pr", false), ("others-pr", false), ("others-pr", true)] {
+            let draft = if ack {
+                r#""draft_ack":{"kind":"ack"},"#
+            } else {
+                ""
+            };
+            let report = ReviewReport::parse(&format!(
+                r#"{{"head_sha":"{head}","mode":"{mode}",{draft}"findings":[
+                    {{"id":"f1","tag":"follow-up","skill":"test","path":"a.rs","line":4,"side":"RIGHT","summary":"later"}}
+                ]}}"#
+            )).unwrap();
+            review_store::save_review_dir(dir.path(), &report, None).unwrap();
+            let mut pane = FindingsPane::empty();
+            assert!(sync_from_disk(
+                &mut pane,
+                FindingsSyncTarget::Available {
+                    pr: pr.clone(),
+                    source: ReviewSource::Local(dir.path().to_path_buf()),
+                    head_sha: head.clone(),
+                    worktree_head: Some(head.clone()),
+                },
+                false
+            ));
+            assert_eq!(pane.select_finding(&FindingId::parse("f1").unwrap()), ack);
+            let footer = render_footer(&mut pane, shortcuts);
+            assert!(footer.contains("Diff"), "{footer}");
+            assert_eq!(footer.contains("<a>"), ack, "{footer}");
+            let action = pane.key(&KeyEvent::from(KeyCode::Char('a')), shortcuts);
+            if ack {
+                assert!(footer.contains("ACK PR"), "{footer}");
+                assert_eq!(action, FindingsAction::AckPull { pr: pr.clone() });
+            } else {
+                assert!(matches!(action, FindingsAction::Notice(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn loaded_pane_footer_hints_match_selected_item_and_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let raw = format!(
+            r#"{{
+                "head_sha": "{head}",
+                "mode": "others-pr",
+                "summary": "Summary",
+                "draft_ack": {{ "kind": "ack", "note": "looks good" }},
+                "thread_replies": [
+                    {{"id":"r1","comment_id":101,"path":"src/lib.rs","line":10,"status":"addressed","reason":"fixed","body":"ty"}},
+                    {{"id":"r2","comment_id":102,"path":"src/lib.rs","line":12,"status":"addressed","reason":"fixed","body":"done","posted_url":"https://github.com/acme/widget/pull/42#discussion_r102"}}
+                ],
+                "findings": [
+                    {{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"check","body":"body","picked":true}},
+                    {{"id":"f2","tag":"comment","skill":"thermo-nuclear","path":"src/lib.rs","line":5,"side":"RIGHT","summary":"posted","body":"body","posted_url":"https://github.com/acme/widget/pull/42#discussion_r201"}},
+                    {{"id":"f3","tag":"follow-up","skill":"illegal-states","path":"src/lib.rs","line":6,"side":"RIGHT","summary":"later","body":"body"}},
+                    {{"id":"f4","tag":"follow-up","skill":"illegal-states","path":"src/lib.rs","line":7,"side":"RIGHT","summary":"filed","body":"body","issue_url":"https://github.com/acme/widget/issues/7"}}
+                ]
+            }}"#
+        );
+        let report = ReviewReport::parse(&raw).unwrap();
+        review_store::save_review_dir(dir.path(), &report, Some("Summary")).unwrap();
+
+        let target = FindingsSyncTarget::Available {
+            pr: pr.clone(),
+            source: ReviewSource::Local(dir.path().to_path_buf()),
+            head_sha: head.clone(),
+            worktree_head: Some(head),
+        };
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(&mut pane, target, false));
+
+        let area = Rect::new(0, 0, 120, 20);
+        let mut buffer = Buffer::empty(area);
+        pane.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        for y in 0..area.height {
+            let line: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
+            assert!(!line.contains("press a to ACK"), "{line}");
+        }
+        let enabled = SingleKeyShortcuts::Enabled;
+        assert_eq!(
+            render_footer(&mut pane, enabled).trim(),
+            "<x> - Toggle ACK, <e> - Edit, <ENTER> - ACK PR, <a> - Post 2 picked"
+        );
+        assert_eq!(
+            render_footer(&mut pane, SingleKeyShortcuts::Disabled).trim(),
+            "<ENTER> - ACK PR"
+        );
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Enter), enabled),
+            FindingsAction::AckPull { pr: pr.clone() }
+        );
+        assert_eq!(
+            pane.key(&KeyEvent::from(KeyCode::Char('a')), enabled),
+            FindingsAction::PostComments { pr }
+        );
+
+        for (row, expected) in [
+            ("reply", "<x> - Pick, <e> - Edit, <a> - Post 2 picked"),
+            ("posted reply", "<a> - Post 2 picked"),
+            (
+                "comment",
+                "<x> - Pick, <e> - Edit, <ENTER> - Diff, <a> - Post 2 picked",
+            ),
+            ("posted comment", "<ENTER> - Diff, <a> - Post 2 picked"),
+            (
+                "follow-up",
+                "<x> - Pick, <e> - Edit, <ENTER> - Diff, <a> - Post 2 picked, <f> - File issue",
+            ),
+            ("filed follow-up", "<ENTER> - Diff, <a> - Post 2 picked"),
+        ] {
+            assert_eq!(
+                pane.key(&KeyEvent::from(KeyCode::Char('j')), enabled),
+                FindingsAction::Redraw
+            );
+            assert_eq!(render_footer(&mut pane, enabled).trim(), expected, "{row}");
+        }
+    }
+
+    #[test]
+    fn footer_without_findings_only_offers_an_unposted_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let target = FindingsSyncTarget::Available {
+            pr,
+            source: ReviewSource::Local(dir.path().to_path_buf()),
+            head_sha: head.clone(),
+            worktree_head: Some(head.clone()),
+        };
+        let mut pane = FindingsPane::empty();
+        for (draft, expected) in [
+            (
+                r#"{"kind":"ack","note":"looks good"}"#,
+                "<x> - Toggle ACK, <e> - Edit, <ENTER> - ACK PR",
+            ),
+            (
+                r#"{"kind":"ack","posted_url":"https://github.com/acme/widget/pull/42#pullrequestreview-1"}"#,
+                "",
+            ),
+            ("null", ""),
+        ] {
+            let report = ReviewReport::parse(&format!(
+                r#"{{"head_sha":"{head}","mode":"others-pr","draft_ack":{draft},"summary":"All clean.","findings":[]}}"#
+            )).unwrap();
+            review_store::save_review_dir(dir.path(), &report, None).unwrap();
+            assert!(sync_from_disk(&mut pane, target.clone(), true));
+            assert_eq!(
+                render_footer(&mut pane, SingleKeyShortcuts::Enabled).trim(),
+                expected,
+                "{draft}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_past_reviews_keeps_close_visible_in_a_short_box() {
+        let mut picker = PastReviewsPicker::open(Vec::new(), None);
+        for width in 12..=40 {
+            let area = Rect::new(0, 0, width, 7);
+            let mut buffer = Buffer::empty(area);
+            picker.draw(&mut buffer, area);
+            let text: String = buffer
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect();
+            assert!(text.contains("<ESC>"), "{buffer:?}");
+            if width >= 14 {
+                assert!(text.contains("Close"), "{buffer:?}");
+            }
+            assert!(!text.contains("Open"), "{buffer:?}");
+        }
+    }
+
+    #[test]
+    fn past_reviews_picker_footers_and_empty_copy_at_80_120_and_200_columns() {
+        let render_picker = |picker: &mut PastReviewsPicker, width: u16| -> String {
+            let area = Rect::new(0, 0, width, 16);
+            let mut buf = Buffer::empty(area);
+            picker.draw(&mut buf, area);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = GitOid::parse(&"c".repeat(40)).unwrap();
+        let saved = PastReview::from_local(review_store::SavedReview {
+            pr,
+            head_sha: head,
+            dir: dir.path().to_path_buf(),
+            mode: ReviewMode::OthersPr,
+            summary: Some("Looks solid".to_owned()),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            counts: review_store::SavedReviewCounts {
+                total: 1,
+                picked: 1,
+                fixed: 0,
+                posted: 0,
+                filed: 0,
+            },
+            stage: lune_domain::reviews::ReviewStage::Findings,
+        });
+
+        for width in [80u16, 120, 200] {
+            let mut loading = PastReviewsPicker::loading(NonZeroU64::new(1).unwrap(), None);
+            let loading_screen = render_picker(&mut loading, width);
+            assert!(
+                !loading_screen.contains("Open"),
+                "width {width} loading picker must omit Enter Open:\n{loading_screen}"
+            );
+            assert!(
+                loading_screen.contains("Close"),
+                "width {width} loading picker must keep Esc Close:\n{loading_screen}"
+            );
+
+            let mut empty = PastReviewsPicker::open(Vec::new(), None);
+            let empty_screen = render_picker(&mut empty, width);
+            assert!(
+                !empty_screen.contains("Open"),
+                "width {width} empty picker must omit Enter Open:\n{empty_screen}"
+            );
+            assert!(
+                empty_screen.contains("Close"),
+                "width {width} empty picker must keep Esc Close:\n{empty_screen}"
+            );
+            let normalized: String = empty_screen
+                .lines()
+                .map(|line| {
+                    line.trim_matches(|ch| {
+                        ch == ' ' || ch == '│' || ch == '╭' || ch == '╮' || ch == '╰' || ch == '╯'
+                    })
+                })
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                normalized.contains(
+                    "No saved reviews found yet. Run Space r l on a PR link to start one."
+                ),
+                "width {width} empty copy was truncated:\n{empty_screen}"
+            );
+
+            let mut populated = PastReviewsPicker::open(vec![saved.clone()], None);
+            let populated_screen = render_picker(&mut populated, width);
+            assert!(
+                populated_screen.contains("Open"),
+                "width {width} populated picker must show Enter Open:\n{populated_screen}"
+            );
+            assert!(
+                populated_screen.contains("Close"),
+                "width {width} populated picker must show Esc Close:\n{populated_screen}"
+            );
+        }
     }
 }
