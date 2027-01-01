@@ -208,6 +208,13 @@ extension Luned {
         return core.holdSize(on: far, terminal: terminal, size: size)
     }
 
+    func watchedHost(for terminal: TerminalKey) -> String? {
+        let name = terminal.machine()
+        guard let via = model?.machines.first(where: { $0.name == name })?.at.via, !via.isEmpty
+        else { return nil }
+        return via
+    }
+
     func reachedRoute(to terminal: TerminalKey) -> At? {
         let name = terminal.machine()
         guard let machine = model?.machines.first(where: { $0.name == name }),

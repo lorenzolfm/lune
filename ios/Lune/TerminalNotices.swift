@@ -125,3 +125,59 @@ struct TerminalRetryButton: View {
         }
     }
 }
+
+struct TerminalTopBanner: View {
+    let seeing: Seeing
+    let failed: String?
+    let pendingInput: UInt32
+    let sizeMode: SizeMode
+    let retry: () -> Void
+    let dismissFailed: () -> Void
+    let fitPhone: () -> Void
+    let dismissSizeNotice: () -> Void
+
+    private var isShown: Bool { if case .shown = seeing { true } else { false } }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            switch seeing {
+            case .ended(let why, .some):
+                ReconnectNotice(why, retry: retry)
+            case .reopening:
+                ReopeningNotice()
+            case .opening, .shown, .paused, .closed, .ended(_, nil):
+                if let failed {
+                    ErrorBanner(failed, dismiss: dismissFailed)
+                } else if pendingInput > 0, isShown {
+                    PendingInputNotice(count: pendingInput)
+                }
+            }
+            if let notice = sizeMode.notice {
+                SizeNotice(notice, fitPhone: fitPhone, dismiss: dismissSizeNotice)
+            }
+        }
+    }
+}
+
+struct TerminalClosedView: View {
+    var body: some View {
+        ContentUnavailableView(
+            "The terminal closed", systemImage: "terminal",
+            description: Text("Its program ended, or the desktop closed it."))
+    }
+}
+
+struct TerminalUnavailableView: View {
+    let reason: String
+    let retry: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("The terminal is not shown", systemImage: "terminal")
+        } description: {
+            Text(reason)
+        } actions: {
+            TerminalRetryButton(retry: retry)
+        }
+    }
+}

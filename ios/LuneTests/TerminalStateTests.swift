@@ -296,6 +296,77 @@ extension TerminalStateTests {
         }
         #expect(Seeing.ended("lost", last: nil).isEnded)
     }
+
+    @Test func watchedHostResolvesDirectRelayedAndMissingMachines() async throws {
+        let refused = Reached.unreached(why: Explained("refused"), since: nil)
+        let direct = emptyMachine("mac", reached: refused)
+        let relayed = Machine(
+            name: "vps", at: At(via: "hub", on: "vps"), reached: refused,
+            mainOrchestrator: nil, held: .untold, tally: Tally(waiting: 0, dots: 0, busy: 0))
+        try await withLuned(watching: "hub", machines: [direct, relayed]) { luned in
+            #expect(luned.watchedHost(for: FakeTerminalKey(machine: "mac", visitKey: "1")) == "mac")
+            #expect(luned.watchedHost(for: FakeTerminalKey(machine: "vps", visitKey: "2")) == "hub")
+            #expect(luned.watchedHost(for: FakeTerminalKey(machine: "box", visitKey: "3")) == nil)
+        }
+    }
+
+    @Test func manualRetryPreventsOverlapAndCoordinatesSingleOpenWithReachedRoute() throws {
+        var retry = TerminalManualRetry()
+        let route = At(via: "hub", on: "vps")
+        let backup = At(via: "mac", on: "vps")
+        let ended = Seeing.ended("refused", last: TerminalGridStore(sampleGrid()))
+        let retrying = ended.retrying
+        func begin() -> UInt64? { retry.begin(seeing: ended) }
+        func finish(_ attempt: UInt64, route: At?) -> Bool {
+            retry.finish(attempt: attempt, isViewing: true, seeing: retrying, reachedRoute: route)
+        }
+        func routeReopen(_ route: At) -> Bool {
+            retry.shouldReopenForRoute(route, seeing: retrying, isSceneActive: true)
+        }
+
+        let first = try #require(begin())
+        #expect(retry.isRefreshing)
+        #expect(begin() == nil)
+        #expect(routeReopen(route))
+        #expect(!finish(first, route: route))
+        #expect(!retry.isRefreshing)
+
+        let second = try #require(begin())
+        #expect(finish(second, route: route))
+        #expect(!routeReopen(route))
+        #expect(routeReopen(backup))
+
+        let third = try #require(begin())
+        #expect(finish(third, route: route))
+        retry.noteRouteLost()
+        #expect(routeReopen(route))
+
+        let cancelled = try #require(begin())
+        retry.cancel()
+        #expect(!retry.isRefreshing)
+        #expect(!finish(cancelled, route: nil))
+    }
+
+    @Test func manualRetryIsNoOpForClosedTerminals() throws {
+        var retry = TerminalManualRetry()
+        let route = At(via: "mac", on: nil)
+        guard case .closed = Seeing.closed.retrying else {
+            Issue.record("expected closed to remain closed on retry")
+            return
+        }
+        let closedBegin = retry.begin(seeing: .closed)
+        #expect(closedBegin == nil)
+        #expect(!retry.isRefreshing)
+        let closedRoute = retry.shouldReopenForRoute(route, seeing: .closed, isSceneActive: true)
+        #expect(!closedRoute)
+
+        let started = retry.begin(seeing: .ended("refused", last: nil))
+        let attempt = try #require(started)
+        let finished = retry.finish(
+            attempt: attempt, isViewing: true, seeing: .closed, reachedRoute: route)
+        #expect(!finished)
+        #expect(!retry.isRefreshing)
+    }
 }
 
 private func gridWithRows(_ texts: [String]) -> TerminalGrid {

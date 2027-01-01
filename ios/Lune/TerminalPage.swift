@@ -2,11 +2,6 @@ import LunePhone
 import SwiftUI
 import UIKit
 
-struct TerminalPlace: Hashable {
-    let terminal: TerminalKey
-    let title: String
-}
-
 struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
@@ -29,6 +24,8 @@ struct TerminalContent: View {
     @State private var seeing = Seeing.opening
     @State private var opens: UInt64 = 0
     @State private var autoRetry = TerminalAutoRetry()
+    @State private var manualRetry = TerminalManualRetry()
+    @State private var retryTask: Task<Void, Never>?
     @State private var activeShow: UUID?
     @State private var typing = false
     @State private var ctrl = false
@@ -77,7 +74,13 @@ struct TerminalContent: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .top) { topBanner }
+            .safeAreaInset(edge: .top) {
+                TerminalTopBanner(
+                    seeing: seeing, failed: failed, pendingInput: pendingInput,
+                    sizeMode: sizeMode, retry: retry, dismissFailed: { failed = nil },
+                    fitPhone: { sizeMode = .wantPhone },
+                    dismissSizeNotice: { sizeMode = sizeMode.dismissed })
+            }
             .announce(isActive ? status : nil, isActive: isActive, surface: surface)
             .announce(
                 isActive ? sizeMode.notice.map { Spoken($0) } : nil,
@@ -96,6 +99,7 @@ struct TerminalContent: View {
                 if !active {
                     typing = false
                     ctrl = false
+                    cancelRetry()
                 }
             }
             .onChange(of: phase) { _, now in
@@ -103,19 +107,27 @@ struct TerminalContent: View {
                     autoRetry.reset()
                 } else {
                     forgetHiddenViewport()
+                    cancelRetry()
                 }
             }
-            .onDisappear { forgetHiddenViewport() }
+            .onDisappear {
+                forgetHiddenViewport()
+                cancelRetry()
+            }
             .onChange(of: viewport) { _, updated in
                 guard let updated, case .holding(let hold) = sizeMode else { return }
                 resizeHold(hold, to: updated)
             }
             .onChange(of: luned.reachedRoute(to: terminal)) { _, route in
-                if route != nil {
+                if let route {
                     autoRetry.reset()
-                    if phase == .active, seeing.awaitsFrames {
+                    if manualRetry.shouldReopenForRoute(
+                        route, seeing: seeing, isSceneActive: phase == .active)
+                    {
                         reopen()
                     }
+                } else {
+                    manualRetry.noteRouteLost()
                 }
             }
             .task(id: lifecycle.viewing) { await show() }
@@ -141,60 +153,56 @@ struct TerminalContent: View {
                 holdingSize: false, isActive: isActive, input: nil,
                 surface: surface)
         case .closed:
-            ContentUnavailableView(
-                "The terminal closed", systemImage: "terminal",
-                description: Text("Its program ended, or the desktop closed it."))
+            TerminalClosedView()
         case .ended(let why, nil):
-            ContentUnavailableView {
-                Label("The terminal is not shown", systemImage: "terminal")
-            } description: {
-                Text(why)
-            } actions: {
-                TerminalRetryButton(retry: retry)
-            }
+            TerminalUnavailableView(reason: why, retry: retry)
         }
     }
 
     private var status: Spoken? {
         seeing.status(failed: failed)
     }
-
-    @ViewBuilder
-    private var topBanner: some View {
-        VStack(spacing: 0) {
-            switch seeing {
-            case .ended(let why, .some):
-                ReconnectNotice(why, retry: retry)
-            case .reopening:
-                ReopeningNotice()
-            case .opening, .shown, .paused, .closed, .ended(_, nil):
-                if let failed {
-                    ErrorBanner(failed) { self.failed = nil }
-                } else if pendingInput > 0, isShown {
-                    PendingInputNotice(count: pendingInput)
-                }
-            }
-            if let notice = sizeMode.notice {
-                SizeNotice(
-                    notice,
-                    fitPhone: { sizeMode = .wantPhone },
-                    dismiss: { sizeMode = sizeMode.dismissed })
-            }
-        }
-    }
 }
 
 extension TerminalContent {
     private func retry() {
+        guard let attempt = manualRetry.begin(seeing: seeing) else { return }
         autoRetry.reset()
-        reopen()
+        seeing = seeing.retrying
+        sizeMode = sizeMode.retried
+        let host = luned.watchedHost(for: terminal)
+        retryTask = Task { await finishRetry(attempt: attempt, host: host) }
+    }
+
+    private func finishRetry(attempt: UInt64, host: String?) async {
+        if let host {
+            _ = await luned.refreshHost(via: host)
+        } else {
+            await luned.refresh()
+            guard !Task.isCancelled else { return }
+            await luned.waitForGather()
+        }
+        guard !Task.isCancelled else { return }
+        let shouldReopen = manualRetry.finish(
+            attempt: attempt,
+            isViewing: isActive && phase == .active,
+            seeing: seeing,
+            reachedRoute: luned.reachedRoute(to: terminal))
+        if !manualRetry.isRefreshing { retryTask = nil }
+        if shouldReopen { reopen() }
+    }
+
+    private func cancelRetry() {
+        retryTask?.cancel()
+        retryTask = nil
+        manualRetry.cancel()
     }
 
     private func reopen() {
         if case .closed = seeing {
             preconditionFailure("cannot reopen a closed terminal")
         }
-        seeing = seeing.store.map(Seeing.reopening) ?? .opening
+        seeing = seeing.retrying
         sizeMode = sizeMode.retried
         opens += 1
     }
@@ -272,15 +280,9 @@ extension TerminalContent {
     }
 
     private func endSizeHold(_ end: HoldEnd) {
-        switch end {
-        case .takenBack: sizeMode = .takenBack
-        case .unsupported: sizeMode = .unsupported
-        case .closed: sizeMode = .dropped
-        case .released: break
-        case .lost(let why), .refused(let why):
-            sizeMode = .dropped
-            failed = why
-        }
+        let outcome = sizeMode.ended(end)
+        sizeMode = outcome.mode
+        if let failure = outcome.failure { failed = failure }
     }
 
     private func show() async {

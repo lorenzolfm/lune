@@ -1,6 +1,11 @@
 import Accessibility
 import LunePhone
 
+struct TerminalPlace: Hashable {
+    let terminal: TerminalKey
+    let title: String
+}
+
 enum TerminalRun: Equatable {
     case idle
     case running(opens: UInt64)
@@ -78,6 +83,66 @@ struct TerminalAutoRetry: Equatable {
     }
 }
 
+struct TerminalManualRetry: Equatable {
+    private var activeAttempt: UInt64?
+    private var nextAttempt: UInt64 = 0
+    private var reopenedDuringAttempt = false
+    private var lastReopenedRoute: At?
+
+    var isRefreshing: Bool { activeAttempt != nil }
+
+    mutating func begin(seeing: Seeing) -> UInt64? {
+        if case .closed = seeing { return nil }
+        guard activeAttempt == nil else { return nil }
+        nextAttempt += 1
+        activeAttempt = nextAttempt
+        reopenedDuringAttempt = false
+        lastReopenedRoute = nil
+        return nextAttempt
+    }
+
+    mutating func shouldReopenForRoute(
+        _ route: At, seeing: Seeing, isSceneActive: Bool
+    ) -> Bool {
+        if lastReopenedRoute == route {
+            lastReopenedRoute = nil
+            return false
+        }
+        lastReopenedRoute = nil
+        guard isSceneActive, seeing.awaitsFrames else { return false }
+        if activeAttempt != nil {
+            reopenedDuringAttempt = true
+        }
+        return true
+    }
+
+    mutating func noteRouteLost() {
+        lastReopenedRoute = nil
+    }
+
+    mutating func finish(
+        attempt: UInt64,
+        isViewing: Bool,
+        seeing: Seeing,
+        reachedRoute: At?
+    ) -> Bool {
+        guard activeAttempt == attempt else { return false }
+        let alreadyReopened = reopenedDuringAttempt
+        activeAttempt = nil
+        reopenedDuringAttempt = false
+        if case .closed = seeing { return false }
+        guard isViewing, !alreadyReopened else { return false }
+        lastReopenedRoute = reachedRoute
+        return true
+    }
+
+    mutating func cancel() {
+        activeAttempt = nil
+        reopenedDuringAttempt = false
+        lastReopenedRoute = nil
+    }
+}
+
 enum Seeing {
     case opening
     case shown(TerminalGridStore, through: TerminalView)
@@ -109,6 +174,16 @@ enum Seeing {
         switch self {
         case .paused(let store): .reopening(store)
         case .opening, .shown, .reopening, .closed, .ended: self
+        }
+    }
+
+    var retrying: Seeing {
+        switch self {
+        case .closed: .closed
+        case .shown(let store, _), .paused(let store), .reopening(let store), .ended(_, let store?):
+            .reopening(store)
+        case .opening, .ended(_, nil):
+            .opening
         }
     }
 
@@ -187,6 +262,16 @@ enum SizeMode {
         switch self {
         case .takenBack: .desktop
         case .wantPhone, .opening, .holding, .desktop, .dropped, .unsupported: self
+        }
+    }
+
+    func ended(_ end: HoldEnd) -> (mode: SizeMode, failure: String?) {
+        switch end {
+        case .takenBack: (.takenBack, nil)
+        case .unsupported: (.unsupported, nil)
+        case .closed: (.dropped, nil)
+        case .released: (self, nil)
+        case .lost(let why), .refused(let why): (.dropped, why)
         }
     }
 }
