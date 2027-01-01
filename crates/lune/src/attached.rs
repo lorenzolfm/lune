@@ -547,13 +547,6 @@ pub(crate) fn printable(text: &str) -> String {
         .collect()
 }
 
-pub(crate) fn tab_spans<'a, T: Copy>(
-    tabs: impl IntoIterator<Item = (T, &'a str)>,
-    width: u16,
-) -> Vec<TabSpan<T>> {
-    tab_spans_capped(tabs, width, u16::MAX)
-}
-
 pub(crate) fn tab_spans_capped<'a, T: Copy>(
     tabs: impl IntoIterator<Item = (T, &'a str)>,
     width: u16,
@@ -565,7 +558,7 @@ pub(crate) fn tab_spans_capped<'a, T: Copy>(
         let name = printable(name);
         let wanted = tab_columns(&name).min(columns_max);
         let columns = wanted.min(width.saturating_sub(column));
-        if columns == 0 {
+        if columns == 0 || (!spans.is_empty() && columns < wanted && columns < 2 * TAB_PAD + 1) {
             break;
         }
         let name = fitted(&name, columns.saturating_sub(2 * TAB_PAD));
@@ -614,16 +607,24 @@ pub(crate) fn tab_columns_max<T>(tabs: &[(T, &str)], width: u16) -> u16 {
 }
 
 fn fitted(text: &str, room: u16) -> String {
+    let room = usize::from(room);
+    if text.width() <= room {
+        return text.to_owned();
+    }
+    let ellipsis = room >= 2;
+    let budget = if ellipsis { room - 1 } else { room };
     let mut taken = 0;
-    let kept = text.graphemes(true).take_while(|shown| {
-        taken += shown.width();
-        taken <= usize::from(room)
-    });
-    let kept: String = kept.collect();
-    assert!(
-        kept.width() <= usize::from(room),
-        "a tab's name fits between its pads"
-    );
+    let mut kept: String = text
+        .graphemes(true)
+        .take_while(|shown| {
+            taken += shown.width();
+            taken <= budget
+        })
+        .collect();
+    if ellipsis {
+        kept.push('…');
+    }
+    assert!(kept.width() <= room, "a tab's name fits between its pads");
     kept
 }
 
@@ -2368,5 +2369,41 @@ mod tests {
             .map(|x| partial[(x, views.y)].symbol())
             .collect();
         assert_eq!(top, "abcdef ╮  ");
+    }
+
+    #[test]
+    fn fitted_appends_ellipsis_when_truncated_with_at_least_two_columns() {
+        assert_eq!(fitted("auth-token-retry", 16), "auth-token-retry");
+        assert_eq!(fitted("auth-token-retry", 11), "auth-token…");
+        assert_eq!(fitted("auth-token-retry", 10), "auth-toke…");
+        assert_eq!(fitted("auth-token-retry", 2), "a…");
+        assert_eq!(fitted("auth-token-retry", 1), "a");
+        assert_eq!(fitted("auth-token-retry", 0), "");
+        assert_eq!(fitted("日a", 2), "…");
+        assert_eq!(fitted("日本語", 5), "日本…");
+    }
+
+    #[test]
+    fn tab_spans_capped_never_emits_narrow_trailing_stub_after_placed_tabs() {
+        let tabs = [(1u8, "auth-token-retry"), (2u8, "api-v2-streaming")];
+        for trailing in 1..=(2 * TAB_PAD) {
+            let width = 20 + 1 + trailing;
+            let spans = tab_spans_capped(tabs, width, u16::MAX);
+            assert_eq!(
+                spans.len(),
+                1,
+                "trailing {trailing} columns must not paint an empty stub"
+            );
+            assert_eq!(spans[0].id, 1);
+            assert_eq!(spans[0].columns, 20);
+        }
+        let spans = tab_spans_capped(tabs, 20 + 1 + (2 * TAB_PAD + 1), u16::MAX);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[1].columns, 2 * TAB_PAD + 1);
+        assert_eq!(spans[1].name(), "a");
+
+        let single = tab_spans_capped([(1u8, "auth-token-retry")], 3, u16::MAX);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].columns, 3);
     }
 }

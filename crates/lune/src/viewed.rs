@@ -46,7 +46,7 @@ use crate::actions::Action;
 use crate::attached::{
     Applied, Clean, Pointer, Screen, ScreenHighlight, Selection, Spot, TAB_BAR_ROWS, TAB_PAD,
     TabSpan, below_bar, border_cropped, draw_screen_cropped, draw_tab_spans, key_said, link,
-    mouse_said, on_views, screen_rect, selects, span_under, spot_in, tab_columns_max, tab_spans,
+    mouse_said, on_views, screen_rect, selects, span_under, spot_in, tab_columns_max,
     tab_spans_capped, text, within,
 };
 use crate::cadence::Cadence;
@@ -141,11 +141,14 @@ const OTHER_SIZE_BAR_TYPING_HINT: &str = " other size · click or type to take "
 
 const OTHER_SIZE_BAR_SHORT: &str = " other size ";
 
+const WORKTREE_TAB_MIN: u16 = 14;
+
 const _: () = assert!(ZOOM_BADGE.len() == ZOOM_BADGE_COLUMNS as usize);
 const _: () = assert!(ZOOM_BADGE_HINT.len() == ZOOM_BADGE_HINT_COLUMNS as usize);
 const _: () = assert!(ZOOM_BADGE_COLUMNS < ZOOM_BADGE_HINT_COLUMNS);
 const _: () = assert!(OTHER_SIZE_BAR_SHORT.len() < OTHER_SIZE_BAR_CLICK_HINT.len());
 const _: () = assert!(OTHER_SIZE_BAR_SHORT.len() < OTHER_SIZE_BAR_TYPING_HINT.len());
+const _: () = assert!(WORKTREE_TAB_MIN > 2 * TAB_PAD);
 
 const UNSENT_MAX: usize = 256;
 
@@ -2286,6 +2289,55 @@ impl Layout {
         tabs.map(|tab| (tab.worktree, tab.name.as_str()))
     }
 
+    fn worktree_tab_bar(&self, width: u16) -> WorktreeTabBar {
+        let tabs: Vec<(WorktreeId, &str)> = self.named_tabs().collect();
+        if width == 0 || tabs.is_empty() {
+            return WorktreeTabBar {
+                spans: Vec::new(),
+                hidden: 0,
+            };
+        }
+        let badge_reserve =
+            u16::try_from(OTHER_SIZE_BAR_SHORT.width()).expect("short badge fits in u16") + 1;
+        let available = if self.foreign_size().is_some()
+            && width >= badge_reserve.saturating_add(WORKTREE_TAB_MIN)
+        {
+            width - badge_reserve
+        } else {
+            width
+        };
+        let all_cap = tab_columns_max(&tabs, available);
+        if tabs.len() == 1 || all_cap >= WORKTREE_TAB_MIN {
+            let spans = tab_spans_capped(tabs.iter().copied(), available, all_cap);
+            return WorktreeTabBar { spans, hidden: 0 };
+        }
+        let active = tabs
+            .iter()
+            .position(|(id, _)| *id == self.worktree)
+            .unwrap_or(0);
+        for count in (1..tabs.len()).rev() {
+            let hidden = tabs.len() - count;
+            let cue_width = u16::try_from(format!("+{hidden}").width())
+                .expect("overflow cue width fits in u16");
+            let cue_reserve = cue_width.saturating_add(1);
+            if available <= cue_reserve {
+                continue;
+            }
+            let tabs_budget = available - cue_reserve;
+            let start = active.saturating_sub(count / 2).min(tabs.len() - count);
+            let window = &tabs[start..start + count];
+            let cap = tab_columns_max(window, tabs_budget);
+            if cap >= WORKTREE_TAB_MIN || count == 1 {
+                let spans = tab_spans_capped(window.iter().copied(), tabs_budget, cap);
+                return WorktreeTabBar { spans, hidden };
+            }
+        }
+        let window = &tabs[active..=active];
+        let cap = tab_columns_max(window, available);
+        let spans = tab_spans_capped(window.iter().copied(), available, cap);
+        WorktreeTabBar { spans, hidden: 0 }
+    }
+
     fn bar_holder(&self) -> Option<(&View, Placed)> {
         let laid = self.laid().filter(|laid| laid.tabs().len() > 1)?;
         match laid.shows()? {
@@ -2463,18 +2515,20 @@ impl Layout {
             return Moused::Board(view, clamped_in(seen, spot));
         }
         let Some(spot) = on_views(at) else {
-            let spans = tab_spans(self.named_tabs(), width);
+            let worktree_bar = self.worktree_tab_bar(width);
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && let Some(foreign) = self.foreign_size()
                 && foreign.can_take()
                 && let Some((column, badge_width, _)) =
-                    foreign_size_bar_badge(width, &spans, foreign)
+                    foreign_size_bar_badge(width, worktree_bar.occupied(), foreign)
                 && at.column >= column
                 && at.column < column.saturating_add(badge_width)
             {
                 return Moused::TakeSize;
             }
-            let tab = down.then(|| span_under(&spans, at.column)).flatten();
+            let tab = down
+                .then(|| span_under(&worktree_bar.spans, at.column))
+                .flatten();
             return match tab {
                 Some(tab) if tab != self.worktree => Moused::Go(tab),
                 Some(_) | None => Moused::Nothing,
@@ -2729,12 +2783,20 @@ impl Layout {
             ..area
         };
         self.viewport = Some((views.width, views.height));
-        let spans = tab_spans(self.named_tabs(), bar.width);
+        let worktree_bar = self.worktree_tab_bar(bar.width);
         let worktree_tabs = self.worktree_tabs.as_ref();
         let colour = worktree_tabs.map_or(moonlight::GREEN, |it| colour_of(it.project));
-        draw_tab_spans(buffer, bar, &spans, self.worktree, colour);
+        draw_tab_spans(buffer, bar, &worktree_bar.spans, self.worktree, colour);
+        if let Some((column, label)) = worktree_bar.overflow_cue() {
+            buffer.set_string(
+                bar.x + column,
+                bar.y,
+                &label,
+                Style::new().fg(moonlight::MUTE),
+            );
+        }
         if let Some(foreign) = self.foreign_size() {
-            draw_foreign_size_bar(buffer, bar, &spans, foreign);
+            draw_foreign_size_bar(buffer, bar, worktree_bar.occupied(), foreign);
         }
         let crop = self.crop(views);
         let active_agent = worktree_tabs.and_then(|tabs| tabs.active_agent);
@@ -3112,16 +3174,50 @@ fn draw_pending_go_border(buffer: &mut Buffer, views: Rect, outer: Rect) {
     );
 }
 
+struct WorktreeTabBar {
+    spans: Vec<TabSpan<WorktreeId>>,
+    hidden: usize,
+}
+
+impl WorktreeTabBar {
+    fn spans_end(&self) -> u16 {
+        self.spans
+            .last()
+            .map_or(0, |span| span.column.saturating_add(span.columns))
+    }
+
+    fn overflow_cue(&self) -> Option<(u16, String)> {
+        if self.hidden == 0 {
+            return None;
+        }
+        let spans_end = self.spans_end();
+        let column = if spans_end > 0 {
+            spans_end.saturating_add(1)
+        } else {
+            0
+        };
+        Some((column, format!("+{}", self.hidden)))
+    }
+
+    fn occupied(&self) -> u16 {
+        match self.overflow_cue() {
+            Some((column, label)) => {
+                let cue_width =
+                    u16::try_from(label.width()).expect("overflow cue width fits in u16");
+                column.saturating_add(cue_width)
+            }
+            None => self.spans_end(),
+        }
+    }
+}
+
 fn foreign_size_bar_badge(
     width: u16,
-    spans: &[TabSpan<WorktreeId>],
+    occupied: u16,
     foreign: ForeignSize,
 ) -> Option<(u16, u16, &'static str)> {
-    let tabs_end = spans
-        .last()
-        .map_or(0, |span| span.column.saturating_add(span.columns));
-    let free = width.saturating_sub(tabs_end);
-    let room = usize::from(if tabs_end > 0 {
+    let free = width.saturating_sub(occupied);
+    let room = usize::from(if occupied > 0 {
         free.saturating_sub(1)
     } else {
         free
@@ -3142,16 +3238,11 @@ fn foreign_size_bar_badge(
     };
     let badge_width = u16::try_from(label.width()).expect("bar badge width fits in u16");
     let column = width - badge_width;
-    assert!(column >= tabs_end, "size badge never covers worktree tabs");
+    assert!(column >= occupied, "size badge never covers worktree tabs");
     Some((column, badge_width, label))
 }
 
-fn draw_foreign_size_bar(
-    buffer: &mut Buffer,
-    bar: Rect,
-    spans: &[TabSpan<WorktreeId>],
-    foreign: ForeignSize,
-) {
+fn draw_foreign_size_bar(buffer: &mut Buffer, bar: Rect, occupied: u16, foreign: ForeignSize) {
     if bar.is_empty() {
         return;
     }
@@ -3160,7 +3251,7 @@ fn draw_foreign_size_bar(
         bar,
         "foreign size bar paints inside the buffer"
     );
-    let Some((column, _, label)) = foreign_size_bar_badge(bar.width, spans, foreign) else {
+    let Some((column, _, label)) = foreign_size_bar_badge(bar.width, occupied, foreign) else {
         return;
     };
     let style = Style::new()
@@ -11436,7 +11527,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             layout.forget_step(now);
             let area = Rect::new(0, 0, 80, 1);
             let mut buffer = Buffer::empty(area);
-            draw_foreign_size_bar(&mut buffer, area, &[], layout.foreign_size().unwrap());
+            draw_foreign_size_bar(&mut buffer, area, 0, layout.foreign_size().unwrap());
             let row: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
             assert!(row.contains(OTHER_SIZE_BAR_CLICK_HINT), "{row}");
             assert!(!row.contains("type to take"), "{row}");
@@ -11495,19 +11586,22 @@ diff --git a/src/lib.rs b/src/lib.rs
         terminal_layout.forget_step(now);
 
         let wide = Rect::new(0, 0, 80, 1);
-        let spans = tab_spans(terminal_layout.named_tabs(), wide.width);
+        let wide_bar = terminal_layout.worktree_tab_bar(wide.width);
         let mut wide_buf = Buffer::empty(wide);
         draw_foreign_size_bar(
             &mut wide_buf,
             wide,
-            &spans,
+            wide_bar.occupied(),
             terminal_layout.foreign_size().unwrap(),
         );
         let wide_row: String = (0..wide.width).map(|x| wide_buf[(x, 0)].symbol()).collect();
         assert!(wide_row.contains(OTHER_SIZE_BAR_TYPING_HINT), "{wide_row}");
-        let (badge_col, _, _) =
-            foreign_size_bar_badge(wide.width, &spans, terminal_layout.foreign_size().unwrap())
-                .unwrap();
+        let (badge_col, _, _) = foreign_size_bar_badge(
+            wide.width,
+            wide_bar.occupied(),
+            terminal_layout.foreign_size().unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             terminal_layout.moused(
                 mouse(MouseEventKind::Down(MouseButton::Left)),
@@ -11519,7 +11613,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             ),
             Moused::TakeSize
         );
-        let second_tab = spans[1].column;
+        let second_tab = wide_bar.spans[1].column;
         assert_eq!(
             terminal_layout.moused(
                 mouse(MouseEventKind::Down(MouseButton::Left)),
@@ -11533,12 +11627,12 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
 
         let compact = Rect::new(0, 0, 32, 1);
-        let compact_spans = tab_spans(terminal_layout.named_tabs(), compact.width);
+        let compact_bar = terminal_layout.worktree_tab_bar(compact.width);
         let mut compact_buf = Buffer::empty(compact);
         draw_foreign_size_bar(
             &mut compact_buf,
             compact,
-            &compact_spans,
+            compact_bar.occupied(),
             terminal_layout.foreign_size().unwrap(),
         );
         let compact_row: String = (0..compact.width)
@@ -11548,7 +11642,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(!compact_row.contains("type to take"), "{compact_row}");
         let (compact_col, _, _) = foreign_size_bar_badge(
             compact.width,
-            &compact_spans,
+            compact_bar.occupied(),
             terminal_layout.foreign_size().unwrap(),
         )
         .unwrap();
@@ -11568,7 +11662,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         inner.laid_out(make_laid(Said::Key(api_key(1)), None));
         assert_eq!(inner.foreign_size(), Some(ForeignSize::InTerminal));
         let (inner_col, _, inner_label) =
-            foreign_size_bar_badge(wide.width, &[], ForeignSize::InTerminal).unwrap();
+            foreign_size_bar_badge(wide.width, 0, ForeignSize::InTerminal).unwrap();
         assert_eq!(inner_label, OTHER_SIZE_BAR_SHORT);
         assert_eq!(
             inner.moused(
@@ -12038,5 +12132,181 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(buf.total_events(), UNACKED_EVENTS_MAX);
         assert_eq!(buf.clear_all(), UNACKED_EVENTS_MAX);
         assert_eq!(buf.total_events(), 0);
+    }
+
+    #[test]
+    fn worktree_tab_bar_windows_ten_worktrees_across_terminal_widths_with_active_and_badge() {
+        let names = [
+            "auth-token-retry",
+            "api-v2-streaming",
+            "billing-webhooks",
+            "cache-key-prefix",
+            "db-pool-timeouts",
+            "email-digest-job",
+            "form-field-focus",
+            "graph-query-plan",
+            "index-backfill-2",
+            "queue-deadletter",
+        ];
+        let active = worktree(10);
+        let project = ProjectId::of(1).unwrap();
+        let colour = colour_of(project);
+        let mut layout = Layout::new(active, None);
+        layout.worktree_tabs = Some(WorktreeTabs {
+            active_agent: None,
+            project,
+            tabs: names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| Tab {
+                    worktree: worktree(u64::try_from(index + 1).unwrap()),
+                    name: (*name).to_owned(),
+                })
+                .collect(),
+        });
+        let laid = Laid::heard(show_response::Laid {
+            worktree: 10,
+            size: Some(show_request::Size {
+                columns: 80,
+                rows: 10,
+            }),
+            views: vec![view(11, (0, 0, 80, 10), Some(1))],
+            shown: Some(show_response::laid::Shown::Tiled(11)),
+            version: None,
+            owns_size: Some(false),
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        layout.laid_out(laid);
+        let foreign = layout.foreign_size().unwrap();
+        let left_click = mouse(MouseEventKind::Down(MouseButton::Left));
+        let sidebar_width = 32u16;
+
+        let cases: [(u16, usize, usize, &[&str]); 3] = [
+            (80, 2, 8, &["index-back…", "queue-dead…"]),
+            (
+                120,
+                4,
+                6,
+                &[
+                    "form-field-f…",
+                    "graph-query-…",
+                    "index-backfi…",
+                    "queue-deadle…",
+                ],
+            ),
+            (
+                200,
+                10,
+                0,
+                &[
+                    "auth-toke…",
+                    "api-v2-st…",
+                    "billing-w…",
+                    "cache-key…",
+                    "db-pool-t…",
+                    "email-dig…",
+                    "form-fiel…",
+                    "graph-que…",
+                    "index-bac…",
+                    "queue-dea…",
+                ],
+            ),
+        ];
+
+        for (terminal_width, expected_visible, expected_hidden, expected_names) in cases {
+            let bar_width = terminal_width - sidebar_width;
+            let bar = layout.worktree_tab_bar(bar_width);
+            assert_eq!(bar.spans.len(), expected_visible, "width={terminal_width}");
+            assert_eq!(bar.hidden, expected_hidden, "width={terminal_width}");
+            let rendered_names: Vec<&str> = bar.spans.iter().map(TabSpan::name).collect();
+            assert_eq!(rendered_names, expected_names, "width={terminal_width}");
+            assert!(
+                bar.spans.iter().all(|span| span.columns > 2 * TAB_PAD),
+                "no narrow blank stub at width={terminal_width}: {:?}",
+                bar.spans
+            );
+            let active_span = bar
+                .spans
+                .iter()
+                .find(|span| span.id == active)
+                .expect("active worktree is visible");
+
+            let area = Rect::new(0, 0, bar_width, 4);
+            let mut buffer = Buffer::empty(area);
+            layout.draw(Clean::of_empty(&mut buffer, area), None, None);
+            let top_row: String = (0..bar_width).map(|x| buffer[(x, 0)].symbol()).collect();
+
+            assert!(
+                top_row.contains(active_span.name()),
+                "active tab missing at width={terminal_width}: {top_row:?}"
+            );
+            let active_cell = &buffer[(active_span.column + TAB_PAD, 0)];
+            assert_eq!(active_cell.fg, moonlight::INK);
+            assert_eq!(active_cell.bg, colour);
+
+            if let Some((cue_col, cue_label)) = bar.overflow_cue() {
+                assert_eq!(cue_label, format!("+{expected_hidden}"));
+                let drawn_cue: String = (cue_col
+                    ..cue_col + u16::try_from(cue_label.width()).unwrap())
+                    .map(|x| buffer[(x, 0)].symbol())
+                    .collect();
+                assert_eq!(drawn_cue, cue_label, "width={terminal_width}");
+                assert_eq!(buffer[(cue_col, 0)].fg, moonlight::MUTE);
+                for x in cue_col..cue_col + u16::try_from(cue_label.width()).unwrap() {
+                    assert_eq!(
+                        layout.moused(left_click, Spot { row: 0, column: x }, bar_width),
+                        Moused::Nothing,
+                        "clicking overflow cue must do nothing"
+                    );
+                }
+            } else {
+                assert_eq!(expected_hidden, 0);
+                assert!(
+                    !top_row.contains('+'),
+                    "unexpected overflow cue: {top_row:?}"
+                );
+            }
+
+            let (badge_col, badge_width, badge_label) =
+                foreign_size_bar_badge(bar_width, bar.occupied(), foreign)
+                    .expect("other size badge stays visible");
+            assert_eq!(badge_label, OTHER_SIZE_BAR_SHORT);
+            assert!(
+                top_row.contains(OTHER_SIZE_BAR_SHORT),
+                "badge missing at width={terminal_width}: {top_row:?}"
+            );
+            assert_eq!(buffer[(badge_col, 0)].fg, moonlight::INK);
+            assert_eq!(buffer[(badge_col, 0)].bg, moonlight::CYAN);
+            for x in badge_col..badge_col + badge_width {
+                assert_eq!(
+                    layout.moused(left_click, Spot { row: 0, column: x }, bar_width),
+                    Moused::TakeSize,
+                    "clicking badge at col {x} must take size"
+                );
+            }
+
+            for span in &bar.spans {
+                let expected = if span.id == active {
+                    Moused::Nothing
+                } else {
+                    Moused::Go(span.id)
+                };
+                for x in [span.column, span.column + span.columns - 1] {
+                    assert_eq!(
+                        layout.moused(left_click, Spot { row: 0, column: x }, bar_width),
+                        expected,
+                        "click at col {x} must match span {:?}",
+                        span.id
+                    );
+                }
+            }
+        }
+
+        layout.worktree = worktree(5);
+        let centered = layout.worktree_tab_bar(88);
+        assert_eq!(centered.spans.len(), 4);
+        assert_eq!(centered.hidden, 6);
+        assert!(centered.spans.iter().any(|span| span.id == worktree(5)));
     }
 }
