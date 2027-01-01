@@ -11,16 +11,98 @@ enum TurnStop: Equatable {
     }
 }
 
+nonisolated enum StepMarkdown {
+    static func parse(_ text: String) -> AttributedString {
+        parse(text) { markdown, options in
+            try AttributedString(markdown: markdown, options: options)
+        }
+    }
+
+    static func parse(
+        _ text: String,
+        using parser: (String, AttributedString.MarkdownParsingOptions) throws -> AttributedString
+    ) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? parser(text, options)) ?? AttributedString(text)
+    }
+}
+
+struct TurnStep: Identifiable, Equatable {
+    enum Content: Equatable {
+        case said(text: String, rendered: AttributedString)
+        case ran(id: String, command: String)
+        case denied(id: String)
+    }
+
+    let id: Int
+    let content: Content
+
+    init(
+        id: Int,
+        step: Step,
+        parseMarkdown: (String) -> AttributedString = StepMarkdown.parse
+    ) {
+        self.id = id
+        switch step {
+        case .said(let text):
+            self.content = .said(text: text, rendered: parseMarkdown(text))
+        case .ran(let stepID, let command):
+            self.content = .ran(id: stepID, command: command)
+        case .denied(let stepID):
+            self.content = .denied(id: stepID)
+        }
+    }
+}
+
 struct AskTurn: Identifiable, Equatable {
     let id = UUID()
     let words: String
-    var tackles: Marked?
-    var steps: [Step] = []
+    let tackles: Marked?
+    private(set) var steps: [TurnStep]
     var stopped: TurnStop?
+
+    init(
+        words: String,
+        tackles: Marked? = nil,
+        steps: [Step] = [],
+        stopped: TurnStop? = nil
+    ) {
+        self.words = words
+        self.tackles = tackles
+        self.steps = steps.enumerated().map { TurnStep(id: $0.offset, step: $0.element) }
+        self.stopped = stopped
+    }
 
     var failed: String? {
         guard case .failed(let why)? = stopped else { return nil }
         return why
+    }
+
+    mutating func append(
+        _ step: Step,
+        parseMarkdown: (String) -> AttributedString = StepMarkdown.parse
+    ) {
+        precondition(stopped == nil, "a stopped turn must be restarted before it receives steps")
+        let index = steps.count
+        steps.append(TurnStep(id: index, step: step, parseMarkdown: parseMarkdown))
+        assert(steps[index].id == index)
+    }
+}
+
+nonisolated struct TurnActions: Sendable {
+    let retry: (@MainActor (AskTurn) -> Void)?
+    let edit: (@MainActor (String) -> Void)?
+}
+
+nonisolated private struct TurnActionsKey: EnvironmentKey {
+    static let defaultValue = TurnActions(retry: nil, edit: nil)
+}
+
+extension EnvironmentValues {
+    nonisolated var turnActions: TurnActions {
+        get { self[TurnActionsKey.self] }
+        set { self[TurnActionsKey.self] = newValue }
     }
 }
 
@@ -94,32 +176,53 @@ struct TurnStopNotice: View {
     }
 }
 
-struct TurnSection: View {
+struct TurnStopActionsNotice: View {
+    private let stopped: TurnStop
+    private let turn: AskTurn
+    @Environment(\.turnActions) private var turnActions
+
+    init?(turn: AskTurn) {
+        guard let stopped = turn.stopped else { return nil }
+        self.stopped = stopped
+        self.turn = turn
+    }
+
+    var body: some View {
+        notice(using: turnActions)
+    }
+
+    func notice(using actions: TurnActions) -> TurnStopNotice {
+        let edit = turn.tackles == nil ? actions.edit : nil
+        return TurnStopNotice(
+            stopped: stopped,
+            retry: actions.retry.map { retry in { retry(turn) } },
+            edit: edit.map { edit in { edit(turn.words) } }
+        )
+    }
+}
+
+struct TurnSection: View, Equatable {
     let turn: AskTurn
-    var retry: (() -> Void)?
-    var edit: (() -> Void)?
 
     var body: some View {
         Section {
-            ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                StepRow(step: step)
+            ForEach(turn.steps) { step in
+                StepRow(step: step).equatable()
             }
-            if let stopped = turn.stopped {
-                TurnStopNotice(stopped: stopped, retry: retry, edit: edit)
-            }
+            TurnStopActionsNotice(turn: turn)
         } header: {
             Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
         }
     }
 }
 
-struct StepRow: View {
-    let step: Step
+struct StepRow: View, Equatable {
+    let step: TurnStep
 
     var body: some View {
-        switch step {
-        case .said(let text):
-            Text(LocalizedStringKey(text)).textSelection(.enabled)
+        switch step.content {
+        case .said(_, let rendered):
+            Text(rendered).textSelection(.enabled)
         case .ran(_, let command):
             Text("$ \(command)")
                 .font(.system(.caption, design: .monospaced))

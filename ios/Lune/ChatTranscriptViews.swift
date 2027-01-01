@@ -162,11 +162,9 @@ struct RemovedHostBanner: View {
     }
 }
 
-struct ChatExchange: View {
+struct ChatExchange: View, Equatable {
     let turn: AskTurn
     let harness: Harness
-    let retry: (() -> Void)?
-    let edit: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -182,13 +180,11 @@ struct ChatExchange: View {
                 Label(harness.title, image: "harness-\(harness.program)")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Palette.mute)
-                ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                    StepRow(step: step).lineSpacing(4)
+                ForEach(turn.steps) { step in
+                    StepRow(step: step).equatable().lineSpacing(4)
                 }
             }
-            if let stopped = turn.stopped {
-                TurnStopNotice(stopped: stopped, retry: retry, edit: edit)
-            }
+            TurnStopActionsNotice(turn: turn)
         }
     }
 }

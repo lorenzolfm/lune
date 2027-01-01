@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import Testing
 
@@ -237,5 +238,110 @@ struct AskTurnTests {
 
         #expect(AskConfirmation.close.valid(for: "alpha", in: [alpha]) == .close)
         #expect(AskConfirmation.close.valid(for: nil, in: []) == .close)
+    }
+}
+
+extension AskTurnTests {
+    @Test func appendingStepsParsesEachSaidStepOnceAndFallsBackOnMalformedMarkdown() throws {
+        var turn = AskTurn(words: "stream")
+        var parseCount = 0
+
+        for index in 0..<20 {
+            turn.append(.said(text: "Step **\(index)** with `code`\nline")) { text in
+                parseCount += 1
+                return StepMarkdown.parse(text)
+            }
+        }
+        turn.append(.ran(id: "r1", command: "ls -la")) { text in
+            parseCount += 1
+            return StepMarkdown.parse(text)
+        }
+        turn.append(.denied(id: "d1")) { text in
+            parseCount += 1
+            return StepMarkdown.parse(text)
+        }
+
+        #expect(parseCount == 20)
+        #expect(turn.steps.count == 22)
+        #expect(turn.steps.map(\.id) == Array(0..<22))
+
+        let first = try #require(turn.steps.first)
+        guard case .said(let rawText, let rendered) = first.content else {
+            Issue.record("expected .said content for first step")
+            return
+        }
+        #expect(rawText == "Step **0** with `code`\nline")
+        #expect(String(rendered.characters) == "Step 0 with code\nline")
+
+        let malformed = "**unclosed [link(https://example.com"
+        #expect(String(StepMarkdown.parse(malformed).characters) == malformed)
+
+        var receivedSyntax: AttributedString.MarkdownParsingOptions.InterpretedSyntax?
+        let fallback = StepMarkdown.parse("plain **fallback**") { _, options in
+            receivedSyntax = options.interpretedSyntax
+            throw Unreached()
+        }
+        #expect(receivedSyntax == .inlineOnlyPreservingWhitespace)
+        #expect(fallback == AttributedString("plain **fallback**"))
+    }
+
+    @Test func turnViewsTrackStepsAndStopsOnTheSameTurn() throws {
+        var active = AskTurn(words: "current", steps: [.said(text: "Done **now**")])
+        let before = active
+        let exchange = ChatExchange(turn: before, harness: .claudeCode)
+        let section = TurnSection(turn: before)
+
+        #expect(exchange == ChatExchange(turn: active, harness: .claudeCode))
+        #expect(section == TurnSection(turn: active))
+        #expect(exchange != ChatExchange(turn: active, harness: .codex))
+        #expect(TurnStopActionsNotice(turn: active) == nil)
+
+        active.append(.said(text: "streaming"))
+        #expect(active.id == before.id)
+        #expect(before.steps.count == 1)
+        #expect(active.steps.map(\.id) == [0, 1])
+        #expect(exchange != ChatExchange(turn: active, harness: .claudeCode))
+        #expect(section != TurnSection(turn: active))
+
+        let first = try #require(before.steps.first)
+        let unchanged = try #require(active.steps.first)
+        let changed = TurnStep(id: first.id, step: .said(text: "different"))
+        #expect(StepRow(step: first) == StepRow(step: unchanged))
+        #expect(StepRow(step: first) != StepRow(step: changed))
+
+        let streaming = active
+        active.stopped = .cancelled
+        #expect(
+            ChatExchange(turn: streaming, harness: .claudeCode)
+                != ChatExchange(turn: active, harness: .claudeCode))
+        #expect(TurnSection(turn: streaming) != TurnSection(turn: active))
+    }
+
+    @Test func stoppedTurnsOnlyOfferAvailableActions() throws {
+        let turn = AskTurn(words: "retry me", stopped: .failed("offline"))
+        let stopped = try #require(TurnStopActionsNotice(turn: turn))
+        let unavailable = stopped.notice(using: TurnActions(retry: nil, edit: nil))
+        #expect(unavailable.retry == nil)
+        #expect(unavailable.edit == nil)
+
+        var retried: [UUID] = []
+        var edited: [String] = []
+        let actions = TurnActions(
+            retry: { retried.append($0.id) },
+            edit: { edited.append($0) }
+        )
+        let available = stopped.notice(using: actions)
+        available.retry?()
+        available.edit?()
+        #expect(retried == [turn.id])
+        #expect(edited == ["retry me"])
+
+        let marked = Marked(issues: [], pulls: [])
+        let tackle = AskTurn(words: "tackle", tackles: marked, stopped: .cancelled)
+        let cancelled = try #require(TurnStopActionsNotice(turn: tackle))
+        let notice = cancelled.notice(using: actions)
+        #expect(notice.edit == nil)
+        notice.retry?()
+        #expect(retried == [turn.id, tackle.id])
     }
 }
