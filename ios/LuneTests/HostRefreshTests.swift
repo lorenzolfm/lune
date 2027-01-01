@@ -8,13 +8,6 @@ private final class ObserverStore {
     var value: [Observer] = []
 }
 
-private final class RefreshProbe {
-    var calls = 0
-    var resumeFirst: CheckedContinuation<Void, Never>?
-    var started = false
-    var cancelled = false
-}
-
 nonisolated private final class FakeTelling: Telling, @unchecked Sendable {
     private let machineID: UInt64?
 
@@ -110,17 +103,20 @@ struct HostRefreshTests {
     @Test func refreshHostSettlesForOnlineHostWhileAnotherHostRemainsUnreached() async throws {
         try await withObservedLuned(host: "mac") { luned, observers in
             try luned.add("linux")
-            await waitUntil { observers.value.count == 2 }
-
+            try #require(observers.value.count == 2)
             observers.value[0].changed(telling: FakeTelling(id: 1))
             observers.value[1].lost(why: Explained("offline"))
             await waitUntil {
-                luned.isMachineReached("mac") && luned.directReach(via: "linux")?.isReached == false
+                guard case .unreached? = luned.directReach(via: "linux") else { return false }
+                return luned.directReach(via: "mac") == .reached
             }
+            await luned.waitForGather()
+            #expect(luned.isMachineReached("mac"))
 
             let refresh = refreshing(luned, via: "mac")
             await waitUntil { observers.value.count == 3 }
-            observers.value[2].changed(telling: FakeTelling(id: 1))
+            let observer = try #require(observers.value.last)
+            observer.changed(telling: FakeTelling(id: 1))
             let result = await refresh.value
 
             #expect(result.elapsed < Self.stalled)
@@ -132,51 +128,62 @@ struct HostRefreshTests {
         }
     }
 
-    @Test func newAgentRefreshDeduplicatesConcurrentTriggers() async {
-        let coordinator = NewAgentRefresh()
-        let probe = RefreshProbe()
+    @Test func newAgentPullJoinsTheHandoffRefresh() async throws {
+        try await withObservedLuned(host: "mac") { luned, observers in
+            observers.value[0].changed(telling: FakeTelling(id: 1))
+            await waitUntil { luned.directReach(via: "mac") == .reached }
 
-        let started = coordinator.start {
-            probe.calls += 1
-            await withCheckedContinuation { continuation in
-                probe.resumeFirst = continuation
-            }
+            let refresh = NewAgentRefresh()
+            let first = try #require(refresh.start(via: "mac", in: luned))
+            #expect(refresh.host == "mac")
+            #expect(refresh.start(via: "mac", in: luned) == nil)
+            await waitUntil { observers.value.count == 2 }
+            let observer = try #require(observers.value.last)
+            observer.changed(telling: FakeTelling(id: 1))
+            await refresh.refreshFromPull(via: "mac", in: luned)
+
+            #expect(refresh.host == nil)
+            #expect(!first.isCancelled)
+            #expect(observers.value.count == 2)
         }
-        #expect(started)
-        #expect(coordinator.isRefreshing)
-        await waitUntil { probe.resumeFirst != nil }
-        #expect(probe.calls == 1)
-
-        #expect(!coordinator.start { probe.calls += 1 })
-        let pull = Task {
-            await coordinator.refresh {
-                probe.calls += 1
-            }
-        }
-        await Task.yield()
-        #expect(probe.calls == 1)
-
-        probe.resumeFirst?.resume()
-        await pull.value
-        #expect(!coordinator.isRefreshing)
-        #expect(probe.calls == 1)
     }
 
-    @Test func newAgentRefreshCancelsActiveTask() async {
-        let coordinator = NewAgentRefresh()
-        let probe = RefreshProbe()
+    @Test func newAgentRouteChangeSupersedesThePreviousRefresh() async throws {
+        try await withObservedLuned(host: "relay") { luned, _ in
+            try luned.add("mac")
+            let refresh = NewAgentRefresh()
+            let relay = try #require(refresh.start(via: "relay", in: luned))
+            let direct = try #require(refresh.start(via: "mac", in: luned))
+            await relay.value
+            #expect(relay.isCancelled)
+            #expect(refresh.host == "mac")
+            #expect(!direct.isCancelled)
 
-        let started = coordinator.start {
-            probe.started = true
-            try? await Task.sleep(for: .seconds(10))
-            probe.cancelled = Task.isCancelled
+            refresh.cancel()
+            #expect(refresh.host == nil)
+            #expect(direct.isCancelled)
+            await direct.value
         }
-        #expect(started)
-        await waitUntil { probe.started }
+    }
 
-        coordinator.cancel()
-        #expect(!coordinator.isRefreshing)
-        await waitUntil { probe.cancelled }
+    @Test func newAgentCancelledPullCannotClearAReplacementRefresh() async throws {
+        try await withObservedLuned(host: "mac") { luned, observers in
+            observers.value[0].changed(telling: FakeTelling(id: 1))
+            await waitUntil { luned.directReach(via: "mac") == .reached }
+            let refresh = NewAgentRefresh()
+            let pull = Task { await refresh.refreshFromPull(via: "mac", in: luned) }
+            await waitUntil { observers.value.count == 2 }
+            #expect(refresh.host == "mac")
+
+            pull.cancel()
+            let replacement = try #require(refresh.start(via: "mac", in: luned))
+            await pull.value
+            #expect(refresh.host == "mac")
+            #expect(!replacement.isCancelled)
+            refresh.cancel()
+            await replacement.value
+            #expect(refresh.host == nil)
+        }
     }
 
     private func refreshing(

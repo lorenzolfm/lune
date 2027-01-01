@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import Observation
 import SwiftUI
@@ -53,37 +54,56 @@ enum NewAgentReach: Equatable {
         case .unreached, nil: self = .offline
         }
     }
+}
 
-    static func routeHost(for machine: String, reach: MachineReach?) -> String {
+struct NewAgentTarget {
+    let reach: MachineReach?
+    let host: String
+
+    init(machine: String, in machines: [MachineReach]) {
         precondition(!machine.isEmpty, "machine name must not be empty")
-        if let reach {
-            precondition(reach.name == machine, "machine reach must match target machine")
-            return reach.via
-        }
-        return machine
+        reach = machines.first { $0.name == machine }
+        host = reach?.via ?? machine
+        assert(!host.isEmpty)
     }
 }
 
 @Observable
 final class NewAgentRefresh {
-    private(set) var isRefreshing = false
-    @ObservationIgnored private var activeTask: Task<Void, Never>?
-    @ObservationIgnored private var activeToken: UInt64 = 0
-
-    @discardableResult
-    func start(_ action: @escaping @MainActor () async -> Void) -> Bool {
-        guard activeTask == nil else { return false }
-        _ = begin(action)
-        return true
+    private struct Active {
+        let id: UUID
+        let host: String
+        let task: Task<Void, Never>
     }
 
-    func refresh(_ action: @escaping @MainActor () async -> Void) async {
+    private var active: Active?
+
+    var host: String? { active?.host }
+
+    func start(via host: String, in luned: Luned) -> Task<Void, Never>? {
+        precondition(!host.isEmpty)
+        if let active {
+            if active.host == host, !active.task.isCancelled { return nil }
+            active.task.cancel()
+        }
+        let id = UUID()
+        let task = Task { [weak self] in
+            await luned.refreshHost(via: host)
+            if self?.active?.id == id {
+                self?.active = nil
+            }
+        }
+        active = Active(id: id, host: host, task: task)
+        return task
+    }
+
+    func refreshFromPull(via host: String, in luned: Luned) async {
         guard !Task.isCancelled else { return }
-        if let active = activeTask {
-            await active.value
+        guard let task = start(via: host, in: luned) else {
+            assert(active?.host == host)
+            await active?.task.value
             return
         }
-        let task = begin(action)
         await withTaskCancellationHandler {
             await task.value
         } onCancel: {
@@ -92,28 +112,8 @@ final class NewAgentRefresh {
     }
 
     func cancel() {
-        activeToken &+= 1
-        activeTask?.cancel()
-        activeTask = nil
-        isRefreshing = false
-    }
-
-    private func begin(_ action: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
-        precondition(activeTask == nil, "refresh must not start while another refresh is active")
-        activeToken &+= 1
-        let token = activeToken
-        isRefreshing = true
-        let task = Task { [weak self] in
-            defer {
-                if let self, self.activeToken == token {
-                    self.activeTask = nil
-                    self.isRefreshing = false
-                }
-            }
-            await action()
-        }
-        activeTask = task
-        return task
+        active?.task.cancel()
+        active = nil
     }
 }
 

@@ -40,10 +40,13 @@ struct NewAgentStateTests {
             reached: .unreached(why: Explained("offline"), since: nil)
         )
 
-        #expect(NewAgentReach.routeHost(for: "vps", reach: direct) == "vps")
-        #expect(NewAgentReach.routeHost(for: "gpu", reach: relayedOnline) == "relay")
-        #expect(NewAgentReach.routeHost(for: "gpu", reach: relayedOffline) == "relay")
-        #expect(NewAgentReach.routeHost(for: "vps", reach: nil) == "vps")
+        let machines = [direct, relayedOnline]
+        #expect(NewAgentTarget(machine: "vps", in: machines).host == "vps")
+        #expect(NewAgentTarget(machine: "gpu", in: machines).host == "relay")
+        #expect(NewAgentTarget(machine: "gpu", in: [relayedOffline]).host == "relay")
+        let missing = NewAgentTarget(machine: "vps", in: [relayedOnline])
+        #expect(missing.reach == nil)
+        #expect(missing.host == "vps")
     }
 
     @Test func launchStateBlocksStartAndRetryButAllowsDictationWhileReachingOrOffline() {
