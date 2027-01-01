@@ -4,6 +4,7 @@ import UIKit
 
 @testable import Lune
 
+@Suite(.serialized)
 @MainActor
 struct ComposerDynamicTypeTests {
     private static let waitsMax = 200
@@ -26,15 +27,17 @@ struct ComposerDynamicTypeTests {
     }
 
     @Test func askComposerStacksControlsAtAccessibilityDynamicType() async throws {
-        let stops: [(() -> Void)?] = [nil, {}]
+        let modes: [(ComposerAccess, (() -> Void)?)] = [
+            (.full, nil), (.locked, {}), (.draftOnly, {}),
+        ]
 
-        for stop in stops {
+        for (access, stop) in modes {
             let standardUnfocused = try await measureAskComposer(
-                typeSize: .large, focused: false, stop: stop)
+                typeSize: .large, focused: false, access: access, stop: stop)
             let xxxLargeUnfocused = try await measureAskComposer(
-                typeSize: .xxxLarge, focused: false, stop: stop)
+                typeSize: .xxxLarge, focused: false, access: access, stop: stop)
             let standardFocused = try await measureAskComposer(
-                typeSize: .large, focused: true, stop: stop)
+                typeSize: .large, focused: true, access: access, stop: stop)
 
             assertAskComposerHorizontal(
                 unfocused: standardUnfocused, focused: standardFocused)
@@ -43,9 +46,9 @@ struct ComposerDynamicTypeTests {
 
             for size in [DynamicTypeSize.accessibility1, .accessibility5] {
                 let stackedUnfocused = try await measureAskComposer(
-                    typeSize: size, focused: false, stop: stop)
+                    typeSize: size, focused: false, access: access, stop: stop)
                 let stackedFocused = try await measureAskComposer(
-                    typeSize: size, focused: true, stop: stop)
+                    typeSize: size, focused: true, access: access, stop: stop)
                 assertAskComposerStacked(
                     unfocused: stackedUnfocused,
                     focused: stackedFocused,
@@ -53,6 +56,63 @@ struct ComposerDynamicTypeTests {
                 )
             }
         }
+    }
+
+    @Test func askComposerStacksControlsInQueueMode() async throws {
+        let standardUnfocused = try await measureAskComposer(
+            typeSize: .large, focused: false, access: .draftOnly, stop: {})
+
+        for size in [DynamicTypeSize.large, .xxxLarge, .accessibility5] {
+            let stackedUnfocused = try await measureAskComposer(
+                typeSize: size, focused: false, access: .queueOnly, stop: {})
+            let stackedFocused = try await measureAskComposer(
+                typeSize: size, focused: true, access: .queueOnly, stop: {})
+            assertAskComposerStacked(
+                unfocused: stackedUnfocused,
+                focused: stackedFocused,
+                comparedTo: standardUnfocused
+            )
+        }
+    }
+
+    @Test func askComposerKeepsEditingWhenTurnFinishes() async throws {
+        let draft = "Draft reply"
+        let outbox = Outbox()
+        outbox.typed = draft
+        let probe = FocusProbe()
+
+        func composer(access: ComposerAccess, stop: (() -> Void)?) -> some View {
+            StagedAskComposer(
+                outbox: outbox, access: access, stop: stop,
+                onTypingChange: { probe.isTyping = $0 }
+            )
+            .frame(width: Self.narrowWidth)
+            .dynamicTypeSize(.large)
+        }
+
+        let host = UIHostingController(rootView: composer(access: .queueOnly, stop: {}))
+        let window = try makeWindow(for: host)
+        defer {
+            window.endEditing(true)
+            window.isHidden = true
+        }
+
+        let field = try await awaitTextView(in: window)
+        try await focus(field, probe: probe)
+        let stackedWidth = field.bounds.width
+        let selection = NSRange(location: 2, length: 3)
+        field.selectedRange = selection
+        try #require(field.selectedRange == selection)
+
+        host.rootView = composer(access: .full, stop: nil)
+        host.view.layoutIfNeeded()
+        let updated = try await awaitTextView(in: window)
+        #expect(updated.bounds.width < stackedWidth)
+        #expect(probe.isTyping)
+        #expect(updated.isFirstResponder)
+        #expect(updated.selectedRange == selection)
+        #expect(updated.text == draft)
+        #expect(outbox.typed == draft)
     }
 
     @Test func newAgentPromptRowStacksAtAccessibilityDynamicType() async throws {
@@ -105,6 +165,7 @@ struct ComposerDynamicTypeTests {
     private func measureAskComposer(
         typeSize: DynamicTypeSize,
         focused: Bool,
+        access: ComposerAccess,
         stop: (() -> Void)?
     ) async throws -> ComposerMeasurement {
         let outbox = Outbox()
@@ -112,12 +173,13 @@ struct ComposerDynamicTypeTests {
         let probe = FocusProbe()
         let view = StagedAskComposer(
             outbox: outbox,
+            access: access,
             stop: stop,
             onTypingChange: { probe.isTyping = $0 }
         )
         .frame(width: Self.narrowWidth)
         .dynamicTypeSize(typeSize)
-        return try await measureHosted(view, focusField: focused, focusProbe: probe)
+        return try await measureHosted(view, focusProbe: focused ? probe : nil)
     }
 
     private func measureNewAgentPromptRow(
@@ -128,17 +190,22 @@ struct ComposerDynamicTypeTests {
         let view = StagedNewAgentPromptRow(outbox: outbox)
             .frame(width: Self.narrowWidth)
             .dynamicTypeSize(typeSize)
-        return try await measureHosted(view, focusField: false, focusProbe: nil)
+        return try await measureHosted(view, focusProbe: nil)
     }
 
-    private func measureHosted<Content: View>(
-        _ view: Content,
-        focusField: Bool,
-        focusProbe: FocusProbe?
-    ) async throws -> ComposerMeasurement {
+    private func focus(_ field: UITextView, probe: FocusProbe) async throws {
+        try #require(field.becomeFirstResponder())
+        for _ in 0..<Self.waitsMax where !probe.isTyping {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(probe.isTyping)
+    }
+
+    private func makeWindow<Content: View>(for host: UIHostingController<Content>) throws
+        -> UIWindow
+    {
         let scene = try #require(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let host = UIHostingController(rootView: view)
         host.safeAreaRegions = []
         let fitted = host.sizeThatFits(
             in: CGSize(width: Self.narrowWidth, height: CGFloat.greatestFiniteMagnitude))
@@ -146,20 +213,23 @@ struct ComposerDynamicTypeTests {
         window.frame = CGRect(x: 0, y: 0, width: Self.narrowWidth, height: fitted.height)
         window.rootViewController = host
         window.makeKeyAndVisible()
+        return window
+    }
+
+    private func measureHosted<Content: View>(
+        _ view: Content,
+        focusProbe: FocusProbe?
+    ) async throws -> ComposerMeasurement {
+        let host = UIHostingController(rootView: view)
+        let window = try makeWindow(for: host)
         defer {
             window.endEditing(true)
             window.isHidden = true
         }
 
         let field = try await awaitTextView(in: window)
-        if focusField {
-            try #require(field.becomeFirstResponder())
-            if let focusProbe {
-                for _ in 0..<Self.waitsMax where !focusProbe.isTyping {
-                    try await Task.sleep(for: .milliseconds(10))
-                }
-                try #require(focusProbe.isTyping)
-            }
+        if let focusProbe {
+            try await focus(field, probe: focusProbe)
             for _ in 0..<5 {
                 let updatedFitted = host.sizeThatFits(
                     in: CGSize(width: Self.narrowWidth, height: CGFloat.greatestFiniteMagnitude))
@@ -205,6 +275,7 @@ struct ComposerDynamicTypeTests {
 
 private struct StagedAskComposer: View {
     let outbox: Outbox
+    let access: ComposerAccess
     let stop: (() -> Void)?
     let onTypingChange: (Bool) -> Void
     @State private var dictation = VoiceDictation()
@@ -215,7 +286,7 @@ private struct StagedAskComposer: View {
             outbox: outbox,
             dictation: dictation,
             prompt: "Ask",
-            access: .full,
+            access: access,
             typing: $typing,
             send: {},
             toggleDictation: {},
