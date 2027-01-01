@@ -8,6 +8,13 @@ private final class ObserverStore {
     var value: [Observer] = []
 }
 
+private final class RefreshProbe {
+    var calls = 0
+    var resumeFirst: CheckedContinuation<Void, Never>?
+    var started = false
+    var cancelled = false
+}
+
 nonisolated private final class FakeTelling: Telling, @unchecked Sendable {
     private let machineID: UInt64?
 
@@ -98,6 +105,78 @@ struct HostRefreshTests {
             #expect(result.elapsed < Self.stalled)
             #expect(result.outcome == .aborted)
         }
+    }
+
+    @Test func refreshHostSettlesForOnlineHostWhileAnotherHostRemainsUnreached() async throws {
+        try await withObservedLuned(host: "mac") { luned, observers in
+            try luned.add("linux")
+            await waitUntil { observers.value.count == 2 }
+
+            observers.value[0].changed(telling: FakeTelling(id: 1))
+            observers.value[1].lost(why: Explained("offline"))
+            await waitUntil {
+                luned.isMachineReached("mac") && luned.directReach(via: "linux")?.isReached == false
+            }
+
+            let refresh = refreshing(luned, via: "mac")
+            await waitUntil { observers.value.count == 3 }
+            observers.value[2].changed(telling: FakeTelling(id: 1))
+            let result = await refresh.value
+
+            #expect(result.elapsed < Self.stalled)
+            #expect(result.outcome == .settled)
+            #expect(luned.isMachineReached("mac"))
+            #expect(!luned.isMachineReached("linux"))
+            #expect(observers.value.count == 3)
+            #expect(await luned.refreshHost(via: "missing", timeout: Self.stalled) == .aborted)
+        }
+    }
+
+    @Test func newAgentRefreshDeduplicatesConcurrentTriggers() async {
+        let coordinator = NewAgentRefresh()
+        let probe = RefreshProbe()
+
+        let started = coordinator.start {
+            probe.calls += 1
+            await withCheckedContinuation { continuation in
+                probe.resumeFirst = continuation
+            }
+        }
+        #expect(started)
+        #expect(coordinator.isRefreshing)
+        await waitUntil { probe.resumeFirst != nil }
+        #expect(probe.calls == 1)
+
+        #expect(!coordinator.start { probe.calls += 1 })
+        let pull = Task {
+            await coordinator.refresh {
+                probe.calls += 1
+            }
+        }
+        await Task.yield()
+        #expect(probe.calls == 1)
+
+        probe.resumeFirst?.resume()
+        await pull.value
+        #expect(!coordinator.isRefreshing)
+        #expect(probe.calls == 1)
+    }
+
+    @Test func newAgentRefreshCancelsActiveTask() async {
+        let coordinator = NewAgentRefresh()
+        let probe = RefreshProbe()
+
+        let started = coordinator.start {
+            probe.started = true
+            try? await Task.sleep(for: .seconds(10))
+            probe.cancelled = Task.isCancelled
+        }
+        #expect(started)
+        await waitUntil { probe.started }
+
+        coordinator.cancel()
+        #expect(!coordinator.isRefreshing)
+        await waitUntil { probe.cancelled }
     }
 
     private func refreshing(

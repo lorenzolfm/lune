@@ -21,7 +21,8 @@ struct NewAgentView: View {
     @State private var dictation = VoiceDictation()
     @State private var landed: Landed?
     @State private var confirmation: DestructiveConfirmation?
-    @State private var refreshTask: Task<Void, Never>?
+    @State private var refresh = NewAgentRefresh()
+    @State private var sensory = SensoryCue()
     @State private var surface = UUID()
     @FocusState private var focusedField: Field?
 
@@ -41,16 +42,17 @@ struct NewAgentView: View {
                     harnessTitle: launchChoices.harness.title,
                     sentPrompt: sentPrompt,
                     handoff: handoff,
-                    isRefreshing: refreshTask != nil,
+                    isRefreshing: refresh.isRefreshing,
                     onRefresh: refreshHandoff
                 )
             } else {
                 formSections(launchState: launchState)
             }
         }
-        .refreshable { await luned.refresh() }
+        .refreshable { await refreshFromPull() }
+        .sensoryCue(sensory)
         .announce(landed.map { Spoken($0.words) }, surface: surface)
-        .announce(handoff?.settledSpoken(isRefreshing: refreshTask != nil), surface: surface)
+        .announce(handoff?.settledSpoken(isRefreshing: refresh.isRefreshing), surface: surface)
         .announceReachability(of: targetReach, surface: surface)
         .scrollDismissesKeyboard(.immediately)
         .navigationTitle("New agent in \(project.tag.name)")
@@ -68,8 +70,7 @@ struct NewAgentView: View {
         .onDisappear {
             focusedField = nil
             dictation.stop()
-            refreshTask?.cancel()
-            refreshTask = nil
+            refresh.cancel()
         }
         .onChange(of: focusedField) { _, focused in
             if focused != nil {
@@ -213,6 +214,10 @@ extension NewAgentView {
         luned.machineReaches.first { $0.name == machine }
     }
 
+    private var targetRouteHost: String {
+        NewAgentReach.routeHost(for: machine, reach: targetReach)
+    }
+
     private func launchState(for reach: NewAgentReach) -> NewAgentLaunchState {
         NewAgentLaunchState(
             machine: machine,
@@ -251,12 +256,20 @@ extension NewAgentView {
         )
     }
 
+    private func refreshFromPull() async {
+        let host = targetRouteHost
+        await refresh.refresh {
+            _ = await luned.refreshHost(via: host)
+        }
+    }
+
     private func refreshHandoff() {
-        guard refreshTask == nil else { return }
-        refreshTask = Task {
-            await luned.refresh()
-            guard !Task.isCancelled else { return }
-            refreshTask = nil
+        let host = targetRouteHost
+        let started = refresh.start {
+            _ = await luned.refreshHost(via: host)
+        }
+        if started {
+            sensory.fire(.impact(weight: .light))
         }
     }
 

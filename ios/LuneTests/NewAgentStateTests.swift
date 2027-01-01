@@ -31,6 +31,21 @@ struct NewAgentStateTests {
         #expect(NewAgentReach(nil) == .offline)
     }
 
+    @Test func targetRouteHostUsesMachineReachViaAndFallsBackWhenMissing() {
+        let direct = MachineReach(name: "vps", via: "vps", reached: .reached)
+        let relayedOnline = MachineReach(name: "gpu", via: "relay", reached: .reached)
+        let relayedOffline = MachineReach(
+            name: "gpu",
+            via: "relay",
+            reached: .unreached(why: Explained("offline"), since: nil)
+        )
+
+        #expect(NewAgentReach.routeHost(for: "vps", reach: direct) == "vps")
+        #expect(NewAgentReach.routeHost(for: "gpu", reach: relayedOnline) == "relay")
+        #expect(NewAgentReach.routeHost(for: "gpu", reach: relayedOffline) == "relay")
+        #expect(NewAgentReach.routeHost(for: "vps", reach: nil) == "vps")
+    }
+
     @Test func launchStateBlocksStartAndRetryButAllowsDictationWhileReachingOrOffline() {
         let hints: [(NewAgentReach, String)] = [
             (.reaching, "Reaching vps…"),

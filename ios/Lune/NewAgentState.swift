@@ -1,4 +1,5 @@
 import LunePhone
+import Observation
 import SwiftUI
 
 enum NewAgentDestination: Hashable {
@@ -51,6 +52,68 @@ enum NewAgentReach: Equatable {
         case .reaching: self = .reaching
         case .unreached, nil: self = .offline
         }
+    }
+
+    static func routeHost(for machine: String, reach: MachineReach?) -> String {
+        precondition(!machine.isEmpty, "machine name must not be empty")
+        if let reach {
+            precondition(reach.name == machine, "machine reach must match target machine")
+            return reach.via
+        }
+        return machine
+    }
+}
+
+@Observable
+final class NewAgentRefresh {
+    private(set) var isRefreshing = false
+    @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var activeToken: UInt64 = 0
+
+    @discardableResult
+    func start(_ action: @escaping @MainActor () async -> Void) -> Bool {
+        guard activeTask == nil else { return false }
+        _ = begin(action)
+        return true
+    }
+
+    func refresh(_ action: @escaping @MainActor () async -> Void) async {
+        guard !Task.isCancelled else { return }
+        if let active = activeTask {
+            await active.value
+            return
+        }
+        let task = begin(action)
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func cancel() {
+        activeToken &+= 1
+        activeTask?.cancel()
+        activeTask = nil
+        isRefreshing = false
+    }
+
+    private func begin(_ action: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        precondition(activeTask == nil, "refresh must not start while another refresh is active")
+        activeToken &+= 1
+        let token = activeToken
+        isRefreshing = true
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.activeToken == token {
+                    self.activeTask = nil
+                    self.isRefreshing = false
+                }
+            }
+            await action()
+        }
+        activeTask = task
+        return task
     }
 }
 
