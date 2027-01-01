@@ -46,7 +46,7 @@ struct FlowControlButtons: View {
         }
         if flow.landHoldEditable, let onEditHold {
             Button(
-                flow.hasLandHold ? "Edit land hold…" : "Hold before land…",
+                "\(flow.holdEditTitle)…",
                 systemImage: "hand.raised",
                 action: onEditHold
             )
@@ -177,16 +177,12 @@ private struct FlowHoldEditModifier: ViewModifier {
                     set: { if $0 == nil { coordinator.dismissHoldEdit() } }
                 )
             ) { target in
-                let draft = target.flow.landHoldDraft(
-                    for: target.seat, flows: luned.model?.flows ?? [])
                 LandHoldSheet(
                     title: target.flow.holdEditTitle,
                     message: target.flow.holdEditMessage(worktree: target.worktreeName),
                     submitLabel: "Save hold",
                     seat: target.seat,
-                    initialKind: draft.kind,
-                    initialReason: draft.reason,
-                    initialAfter: draft.after,
+                    existingHold: target.flow.landHoldDraft,
                     options: { EmptyView() },
                     onSubmit: { landHold in
                         coordinator.submitHoldEdit(

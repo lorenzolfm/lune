@@ -1,10 +1,21 @@
 import Foundation
 import LunePhone
 
-struct LandHoldDraft: Equatable {
-    let kind: LandHoldKind
-    let reason: String
-    let after: LandAfterChoice
+extension LandAfter {
+    var label: String {
+        switch self {
+        case .pullRequest(let label, _), .worktree(let label, _), .labelOnly(let label):
+            label
+        }
+    }
+
+    var choice: LandAfterChoice {
+        switch self {
+        case .pullRequest(_, let url): .typed(url)
+        case .worktree(_, let id): .flow(worktree: id)
+        case .labelOnly(let label): .typed(label)
+        }
+    }
 }
 
 extension WorktreeFlow {
@@ -62,7 +73,7 @@ extension Flow {
     }
 
     var hasLandHold: Bool {
-        isHeld || pendingLandHold != nil
+        landHoldDraft != nil
     }
 
     var startAfterLine: String? {
@@ -70,33 +81,25 @@ extension Flow {
     }
 
     var pendingLandHoldLine: String? {
-        guard !isHeld, let hold = pendingLandHold else { return nil }
+        guard !isHeld else { return nil }
         if let landAfter {
-            return "Lands after \(landAfter)"
+            return "Lands after \(landAfter.label)"
         }
-        return "Hold before land: \(hold)"
+        return pendingLandHold.map { "Hold before land: \($0)" }
     }
 
     var holdEditTitle: String {
         hasLandHold ? "Edit land hold" : "Hold before land"
     }
 
-    func landHoldDraft(for seat: WorktreeSeat, flows: [FlowEntry]) -> LandHoldDraft {
+    var landHoldDraft: LandHoldDraft? {
         if let landAfter {
-            let activeFlows = flows.landingBefore(seat)
-            let after: LandAfterChoice
-            if let match = activeFlows.first(where: { $0.worktreeName == landAfter }) {
-                after = .flow(worktree: match.worktree)
-            } else {
-                after = .typed(landAfter)
-            }
-            return LandHoldDraft(kind: .landAfter, reason: "", after: after)
+            return .landAfter(landAfter.choice)
         }
-        if hasLandHold {
-            let reason = isHeld ? (detail ?? "") : (pendingLandHold ?? "")
-            return LandHoldDraft(kind: .manual, reason: reason, after: .typed(""))
+        if isHeld {
+            return .manual(reason: detail ?? "")
         }
-        return LandHoldDraft(kind: .manual, reason: "", after: .typed(""))
+        return pendingLandHold.map { .manual(reason: $0) }
     }
 
     func holdEditMessage(worktree: String) -> String {
