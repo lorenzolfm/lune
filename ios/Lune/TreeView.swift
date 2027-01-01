@@ -109,6 +109,7 @@ private struct MachineSection: View {
                     BadgeMark(badge: badge)
                 }
             }
+            .textCase(nil)
         } footer: {
             if let staleFooter, machine.at.on != nil {
                 VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
