@@ -128,24 +128,36 @@ final class OvernightQueueCoordinator {
         }
     }
 
+    @discardableResult
     func remove(
         _ order: OvernightOrder, on machine: String, in luned: Luned, feedback: FlowControlFeedback
-    ) {
-        guard order.canRemove else { return }
-        guard feedback.confirmReached(machine, in: luned) else { return }
+    ) -> Task<Void, Never>? {
+        guard order.canRemove else { return nil }
+        guard feedback.confirmReached(machine, in: luned) else { return nil }
         let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
-        guard busyOrders.insert(key).inserted else { return }
-        Task {
-            defer { busyOrders.remove(key) }
+        guard busyOrders.insert(key).inserted else { return nil }
+        feedback.onSensory(.warning)
+        return Task {
+            defer {
+                let removed = busyOrders.remove(key)
+                assert(removed != nil, "the order must stay busy until removal finishes")
+            }
             await apply(.remove(order), on: machine, in: luned, feedback: feedback)
         }
     }
 
-    func prune(on machine: String, in luned: Luned, feedback: FlowControlFeedback) {
-        guard feedback.confirmReached(machine, in: luned) else { return }
-        guard pruningMachines.insert(machine).inserted else { return }
-        Task {
-            defer { pruningMachines.remove(machine) }
+    @discardableResult
+    func prune(
+        on machine: String, in luned: Luned, feedback: FlowControlFeedback
+    ) -> Task<Void, Never>? {
+        guard feedback.confirmReached(machine, in: luned) else { return nil }
+        guard pruningMachines.insert(machine).inserted else { return nil }
+        feedback.onSensory(.warning)
+        return Task {
+            defer {
+                let removed = pruningMachines.remove(machine)
+                assert(removed != nil, "the machine must stay busy until pruning finishes")
+            }
             await apply(.clearNeedingYou, on: machine, in: luned, feedback: feedback)
         }
     }
@@ -299,7 +311,6 @@ extension OvernightQueueCoordinator {
     private func apply(
         _ mutation: Mutation, on machine: String, in luned: Luned, feedback: FlowControlFeedback
     ) async {
-        feedback.onSensory(.impact(weight: .light))
         let pending = feedback.announcements.post(
             mutation.busy(on: machine), settles: AnnouncementBus.busySettle)
         do {

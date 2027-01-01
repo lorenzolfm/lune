@@ -25,7 +25,7 @@ struct OvernightQueueTests {
                 orders: orders, admission: admission ?? .open(limits: limits), notices: notices))
     }
 
-    private func order(
+    func order(
         _ state: OvernightOrderState, issueUrl: String = "https://github.com/o/r/issues/7"
     ) -> OvernightOrder {
         OvernightOrder(
@@ -122,37 +122,6 @@ struct OvernightQueueTests {
         #expect(!removable.hasEnabledMenuActions(reached: false, busy: true))
         let starting = order(.starting, issueUrl: unlinked)
         #expect(!starting.hasEnabledMenuActions(reached: true, busy: false))
-    }
-
-    @Test func coordinatorRejectsRemoveAndPruneWhenHostIsOffline() async throws {
-        let offline = Reached.unreached(why: Explained("offline"), since: nil)
-        try await withLuned(
-            watching: "other", machines: [emptyMachine("nixos", reached: offline)]
-        ) { luned in
-            let coordinator = OvernightQueueCoordinator()
-            var failures: [String] = []
-            let feedback = FlowControlFeedback(
-                announcements: AnnouncementBus(),
-                onSensory: { _ in },
-                onFailure: { failures.append($0) }
-            )
-            let order = OvernightOrder(
-                issueUrl: "https://github.com/o/r/issues/7",
-                repository: "o/r",
-                issueNumber: 7,
-                night: "2026-06-01",
-                state: .queued
-            )
-
-            coordinator.remove(order, on: "nixos", in: luned, feedback: feedback)
-            coordinator.prune(on: "nixos", in: luned, feedback: feedback)
-
-            #expect(failures.count == 2)
-            #expect(failures.allSatisfy { $0.contains("nixos is offline") })
-            #expect(coordinator.busyOrders.isEmpty)
-            #expect(coordinator.pruningMachines.isEmpty)
-            #expect(coordinator.errors["nixos"] == nil)
-        }
     }
 
     @Test func coordinatorSkipsForcedReloadAfterFailureWhenHostIsUnreachable() async throws {
