@@ -658,59 +658,46 @@ impl Modal {
         }
     }
 
-    #[cfg(test)]
-    #[must_use]
-    pub fn lines(
-        &self,
-        inner: usize,
-        room: usize,
-        shortcuts: SingleKeyShortcuts,
-    ) -> Vec<Line<'static>> {
-        self.viewport(inner, room, shortcuts).lines
-    }
-
     fn viewport(&self, inner: usize, room: usize, shortcuts: SingleKeyShortcuts) -> Rendered {
+        assert!(room >= 3);
+        assert!(inner >= 10);
+        let body_room = room - 2;
+        let selected = self.items.get(self.cursor);
+        let plan = selected.and_then(|item| item.plan.as_ref());
+        if self.confirming {
+            assert!(plan.is_some_and(Plan::asks_first));
+        }
+
+        let indent = "     ";
+        let detail_width = inner - indent.len();
+        let mut details: Vec<_> = selected
+            .into_iter()
+            .flat_map(said_of)
+            .flat_map(|text| wrap_box_text(&text, detail_width))
+            .take(body_room)
+            .collect();
+        let details_clipped = details.len() == body_room;
+        details.truncate(body_room - 1);
+
+        let count = self.items.len();
+        let visible_items = count.min(body_room - details.len());
+        let start = self
+            .cursor
+            .saturating_sub(visible_items / 2)
+            .min(count - visible_items);
+        let active_row = self.cursor - start;
         let mut lines = Vec::new();
-        let body_room = room.saturating_sub(2);
-        let mut active_row = 0;
-        let mut overflows = false;
+        let muted = Style::new().fg(moonlight::MUTE);
         if self.items.is_empty() {
-            if body_room > 0 {
-                lines.push(Line::styled(
-                    " Every program runs the build that is installed.",
-                    Style::new().fg(moonlight::MUTE),
-                ));
-            }
-        } else if body_room > 0 {
-            let active_index = self.cursor.min(self.items.len() - 1);
-            let detail_room = inner.saturating_sub(5).max(1);
-            let mut active_details = Vec::new();
-            for said in said_of(&self.items[active_index]) {
-                for wrapped in wrap_box_text(&said, detail_room) {
-                    active_details.push(Line::styled(
-                        format!("     {wrapped}"),
-                        Style::new().fg(moonlight::MUTE),
-                    ));
-                }
-            }
-            let total_body_lines = self.items.len() + active_details.len();
-            overflows = total_body_lines > body_room;
-            let active_height = 1 + active_details.len();
-            let (start, end) = if overflows {
-                let other_slots = body_room.saturating_sub(active_height);
-                let window_items = (1 + other_slots).min(self.items.len());
-                let start = active_index
-                    .saturating_sub(window_items / 2)
-                    .min(self.items.len().saturating_sub(window_items));
-                (start, start + window_items)
-            } else {
-                (0, self.items.len())
-            };
-            active_row = active_index - start;
-            let detail_limit = body_room.saturating_sub(1);
-            let title_room = inner.saturating_sub(moonlight::SELECTION_GUTTER);
-            for (at, item) in self.items.iter().enumerate().take(end).skip(start) {
-                let active = at == active_index;
+            lines.push(Line::styled(
+                " Every program runs the build that is installed.",
+                muted,
+            ));
+        } else {
+            assert!(active_row < visible_items);
+            let title_room = inner - moonlight::SELECTION_GUTTER;
+            for (row, item) in self.items[start..start + visible_items].iter().enumerate() {
+                let active = row == active_row;
                 let state = moonlight::SelectionState::focused_if(active);
                 let fg = if item.refused.is_some() {
                     moonlight::RED
@@ -731,17 +718,24 @@ impl Modal {
                     state.box_ground(),
                 ));
                 if active {
-                    lines.extend(active_details.iter().take(detail_limit).cloned());
+                    lines.extend(
+                        details
+                            .iter()
+                            .map(|text| Line::styled(format!("{indent}{text}"), muted)),
+                    );
                 }
             }
         }
-        lines.push(Line::default());
-        let can_update = self
-            .items
-            .get(self.cursor)
-            .is_some_and(|item| item.plan.is_some());
-        let asks = self.confirming && can_update;
-        let tiered: Vec<(Hint, &str, u8)> = if asks {
+        let separator = match (details_clipped, self.confirming) {
+            (false, _) => Line::default(),
+            (true, false) => Line::styled(format!("{indent}…"), muted),
+            (true, true) => {
+                let warning = sidebar::cut(" All terminals restart", inner);
+                Line::styled(warning, Style::new().fg(ACCENT))
+            }
+        };
+        lines.push(separator);
+        let tiered: Vec<(Hint, &str, u8)> = if self.confirming {
             vec![
                 (
                     menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
@@ -755,17 +749,18 @@ impl Modal {
                 ),
                 (Hint::Esc, "Cancel", 2),
             ]
-        } else if can_update {
+        } else if plan.is_some() {
             vec![(Hint::Enter, "Update", 0), (Hint::Esc, "Close", 1)]
         } else {
             vec![(Hint::Esc, "Close", 0)]
         };
         let keys = menu::fit_hints(inner, tiered);
         lines.push(menu::keys_line(inner, &keys));
+        assert!(lines.len() <= room);
         Rendered {
             lines,
             active_row,
-            overflows,
+            visible_items,
         }
     }
 
@@ -780,23 +775,21 @@ impl Modal {
             return None;
         }
         let rendered = self.viewport(box_room.inner(), box_room.room(), shortcuts);
+        let title = "Update";
         let right = match self.items.len() {
             0 => "Up to date".to_owned(),
-            count => {
-                let base = if count == 1 {
-                    "1 behind".to_owned()
+            count if rendered.visible_items < count => {
+                let position = format!("{}/{count}", self.cursor + 1);
+                let full = format!("{count} behind · {position}");
+                if menu::rule_fits(title, &full, box_room.inner()) {
+                    full
                 } else {
-                    format!("{count} behind")
-                };
-                if rendered.overflows {
-                    let position = self.cursor.min(count - 1) + 1;
-                    format!("{base} · {position}/{count}")
-                } else {
-                    base
+                    position
                 }
             }
+            count => format!("{count} behind"),
         };
-        let box_area = box_room.draw(buffer, "Update", &right, &rendered.lines);
+        let box_area = box_room.draw(buffer, title, &right, &rendered.lines);
         let content_area = crate::cursor::box_content(box_area);
         crate::cursor::navigation_at(buffer, content_area, rendered.active_row)
     }
@@ -805,7 +798,7 @@ impl Modal {
 struct Rendered {
     lines: Vec<Line<'static>>,
     active_row: usize,
-    overflows: bool,
+    visible_items: usize,
 }
 
 #[must_use]
@@ -1249,7 +1242,8 @@ mod tests {
             "it asks first"
         );
         let shown: String = modal
-            .lines(80, 22, luned::keys::SingleKeyShortcuts::Enabled)
+            .viewport(80, 22, luned::keys::SingleKeyShortcuts::Enabled)
+            .lines
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -1338,7 +1332,8 @@ mod tests {
         assert_eq!(modal.key(&bare('i'), Alt), Keyed::Nothing);
 
         let alt_shown: String = modal
-            .lines(80, 22, Alt)
+            .viewport(80, 22, Alt)
+            .lines
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -1347,7 +1342,8 @@ mod tests {
         assert!(alt_shown.contains("<Alt i>"), "{alt_shown}");
 
         let disabled_shown: String = modal
-            .lines(80, 22, Disabled)
+            .viewport(80, 22, Disabled)
+            .lines
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -1387,19 +1383,13 @@ mod tests {
         let area = Rect::new(0, 0, 80, 14);
         let mut buffer = Buffer::empty(area);
         let _ = modal.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
-        (0..area.height)
-            .map(|y| {
-                (0..area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        buffer_text(&buffer)
     }
 
     fn footer_of(modal: &Modal) -> String {
         modal
-            .lines(80, 22, SingleKeyShortcuts::Enabled)
+            .viewport(80, 22, SingleKeyShortcuts::Enabled)
+            .lines
             .last()
             .expect("footer line")
             .to_string()
@@ -1592,31 +1582,32 @@ mod tests {
         }
     }
 
-    fn buffer_text(buffer: &Buffer, area: Rect) -> String {
-        (0..area.height)
-            .map(|y| {
-                (0..area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
+    fn buffer_text(buffer: &Buffer) -> String {
+        buffer
+            .area
+            .rows()
+            .map(|row| row_text(buffer, row.y))
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    fn row_text(buffer: &Buffer, area: Rect, y: u16) -> String {
-        (0..area.width)
+    fn row_text(buffer: &Buffer, y: u16) -> String {
+        (buffer.area.left()..buffer.area.right())
             .map(|x| buffer[(x, y)].symbol())
             .collect::<String>()
     }
 
     fn right_pane(terminal_width: u16, terminal_height: u16) -> Rect {
-        Rect::new(0, 0, terminal_width - sidebar::COLUMNS, terminal_height)
+        let sidebar = sidebar::COLUMNS.min(terminal_width / 2);
+        Rect::new(
+            sidebar,
+            0,
+            terminal_width - sidebar,
+            terminal_height - crate::statusbar::ROWS,
+        )
     }
 
-    #[test]
-    fn confirm_hints_stay_readable_across_widths_and_shortcut_modes() {
-        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
-
+    fn confirming_restart() -> Modal {
         let all_old = said(
             ("0.3.0+1", "0.3.0+2"),
             (Some("0.3.0+1"), "0.3.0+2"),
@@ -1626,19 +1617,66 @@ mod tests {
         let now = Instant::now();
         let _ = updates.ask(&[Machine::Local], now);
         let _ = updates.heard(&Machine::Local, Ok(all_old), now);
-
         let mut modal = Modal::open(updates.items());
+        let mode = SingleKeyShortcuts::Enabled;
         assert_eq!(
-            modal.key(&KeyEvent::from(KeyCode::Enter), Enabled),
+            modal.key(&KeyEvent::from(KeyCode::Enter), mode),
             Keyed::Nothing
         );
+        modal
+    }
 
+    #[test]
+    fn short_confirmation_keeps_the_scope_of_the_restart_visible() {
+        let modal = confirming_restart();
+        let mode = SingleKeyShortcuts::Enabled;
+        for height in [6, 8, 10] {
+            let area = right_pane(80, height);
+            let mut buffer = Buffer::empty(area);
+            let cursor = modal.draw(&mut buffer, area, mode).expect("cursor");
+            let rendered = buffer_text(&buffer);
+            assert!(
+                row_text(&buffer, cursor.position.y).contains("lune (this one)"),
+                "{rendered}"
+            );
+            assert!(rendered.contains("All terminals restart"), "{rendered}");
+            assert!(rendered.contains("Restart now"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn clipped_details_are_distinct_from_hidden_items() {
+        let mut updates = Updates::of(Some(build("0.3.0+1")));
+        let now = Instant::now();
+        let behind = said(("0.3.0+2", "0.3.0+2"), (None, "0.3.0+2"), "0.3.0+2");
+        let _ = updates.ask(&[Machine::Local], now);
+        let _ = updates.heard(&Machine::Local, Ok(behind), now);
+        let modal = Modal::open(updates.items());
+        let area = right_pane(80, 7);
+        let mut buffer = Buffer::empty(area);
+        let _ = modal.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        let rendered = buffer_text(&buffer);
+        assert!(rendered.contains("1 behind"), "{rendered}");
+        assert!(!rendered.contains("1/1"), "{rendered}");
+        assert!(rendered.contains('…'), "{rendered}");
+        assert!(rendered.contains("<ENTER>"), "{rendered}");
+    }
+
+    #[test]
+    fn confirm_hints_stay_readable_across_widths_and_shortcut_modes() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        let modal = confirming_restart();
         for width in [80u16, 120, 200] {
             let area = right_pane(width, 24);
-            for mode in [Enabled, Alt, Disabled] {
+            for (mode, restart, idle) in [
+                (Enabled, "<y>", "<i>"),
+                (Alt, "<Alt y>", "<Alt i>"),
+                (Disabled, "<Ctrl y>", "<Ctrl o>"),
+            ] {
                 let mut buffer = Buffer::empty(area);
                 let _ = modal.draw(&mut buffer, area, mode);
-                let rendered = buffer_text(&buffer, area);
+                let rendered = buffer_text(&buffer);
                 assert!(
                     rendered.contains("Restart now"),
                     "width={width} mode={mode:?}\n{rendered}"
@@ -1653,12 +1691,13 @@ mod tests {
                         "width={width} mode={mode:?}\n{rendered}"
                     );
                 }
-                for bare in ["y/i/Esc", "<Alt y>/<Alt i>/Esc", "<Ctrl y>/<Ctrl o>/Esc"] {
-                    assert!(
-                        !rendered.contains(bare),
-                        "stripped {bare} at width={width} mode={mode:?}\n{rendered}"
-                    );
-                }
+                assert!(rendered.contains(restart), "{rendered}");
+                assert!(rendered.contains(idle), "{rendered}");
+                assert_eq!(
+                    rendered.contains("<ESC>"),
+                    rendered.contains("Cancel"),
+                    "{rendered}"
+                );
                 moonlight::assert_buffer_contrast(
                     &buffer,
                     &format!("update modal confirm width={width} mode={mode:?}"),
@@ -1686,10 +1725,24 @@ mod tests {
         let items = updates.items();
         assert_eq!(items.len(), 24);
         let mut modal = Modal::open(items);
-        for _ in 0..23 {
+        let narrow = right_pane(60, 12);
+        for index in 1..=23 {
             let _ = modal.key(
                 &KeyEvent::from(KeyCode::Char('j')),
                 SingleKeyShortcuts::Enabled,
+            );
+            let mut buffer = Buffer::empty(narrow);
+            let cursor = modal
+                .draw(&mut buffer, narrow, SingleKeyShortcuts::Enabled)
+                .expect("cursor");
+            let rendered = buffer_text(&buffer);
+            assert!(
+                rendered.contains(&format!("{}/24", index + 1)),
+                "{rendered}"
+            );
+            assert!(
+                row_text(&buffer, cursor.position.y).contains(&format!("host-{index:02}")),
+                "{rendered}"
             );
         }
 
@@ -1699,7 +1752,7 @@ mod tests {
             let placement = modal
                 .draw(&mut buffer, area, SingleKeyShortcuts::Enabled)
                 .expect("cursor placement");
-            let rendered = buffer_text(&buffer, area);
+            let rendered = buffer_text(&buffer);
             assert!(
                 rendered.contains("24 behind · 24/24"),
                 "width={width}\n{rendered}"
@@ -1710,10 +1763,10 @@ mod tests {
                 "width={width}\n{rendered}"
             );
             assert!(
-                rendered.contains("Update") && rendered.contains("Close"),
+                rendered.contains("<ENTER>") && rendered.contains("Close"),
                 "width={width}\n{rendered}"
             );
-            let cursor_row = row_text(&buffer, area, placement.position.y);
+            let cursor_row = row_text(&buffer, placement.position.y);
             assert!(
                 cursor_row.contains("▸") && cursor_row.contains("host-23"),
                 "width={width} y={} row={cursor_row:?}\n{rendered}",
@@ -1740,7 +1793,9 @@ mod tests {
         let area = right_pane(80, 24);
         let box_room = BoxRoom::of(area).unwrap();
         let inner = box_room.inner();
-        let lines = modal.lines(inner, box_room.room(), SingleKeyShortcuts::Enabled);
+        let lines = modal
+            .viewport(inner, box_room.room(), SingleKeyShortcuts::Enabled)
+            .lines;
         let remote_line = lines
             .iter()
             .map(ToString::to_string)
@@ -1755,7 +1810,7 @@ mod tests {
 
         let mut buffer = Buffer::empty(area);
         let _ = modal.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
-        let rendered = buffer_text(&buffer, area);
+        let rendered = buffer_text(&buffer);
         assert!(rendered.contains('…'), "{rendered}");
         moonlight::assert_buffer_contrast(&buffer, "update modal truncated title");
     }
