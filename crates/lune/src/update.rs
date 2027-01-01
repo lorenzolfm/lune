@@ -29,7 +29,7 @@ use crate::menu::{self, Hint, PaneKey};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::review_findings::wrap_box_text;
-use crate::sidebar::ACCENT;
+use crate::sidebar::{self, ACCENT};
 use crate::worktrees;
 
 pub const EVERY: Duration = Duration::from_secs(20);
@@ -658,73 +658,110 @@ impl Modal {
         }
     }
 
-    #[must_use]
-    pub fn lines(&self, inner: usize, shortcuts: SingleKeyShortcuts) -> Vec<Line<'static>> {
+    fn viewport(&self, inner: usize, room: usize, shortcuts: SingleKeyShortcuts) -> Rendered {
+        assert!(room >= 3);
+        assert!(inner >= 10);
+        let body_room = room - 2;
+        let selected = self.items.get(self.cursor);
+        let plan = selected.and_then(|item| item.plan.as_ref());
+        if self.confirming {
+            assert!(plan.is_some_and(Plan::asks_first));
+        }
+
+        let indent = "     ";
+        let detail_width = inner - indent.len();
+        let mut details: Vec<_> = selected
+            .into_iter()
+            .flat_map(said_of)
+            .flat_map(|text| wrap_box_text(&text, detail_width))
+            .take(body_room)
+            .collect();
+        let details_clipped = details.len() == body_room;
+        details.truncate(body_room - 1);
+
+        let count = self.items.len();
+        let visible_items = count.min(body_room - details.len());
+        let start = self
+            .cursor
+            .saturating_sub(visible_items / 2)
+            .min(count - visible_items);
+        let active_row = self.cursor - start;
         let mut lines = Vec::new();
+        let muted = Style::new().fg(moonlight::MUTE);
         if self.items.is_empty() {
             lines.push(Line::styled(
                 " Every program runs the build that is installed.",
-                Style::new().fg(moonlight::MUTE),
+                muted,
             ));
-        }
-        let room = inner.saturating_sub(5).max(1);
-        for (at, item) in self.items.iter().enumerate() {
-            let active = at == self.cursor;
-            let state = moonlight::SelectionState::focused_if(active);
-            let fg = if item.refused.is_some() {
-                moonlight::RED
-            } else if active {
-                ACCENT
-            } else {
-                moonlight::BLUE
-            };
-            let mut weight = Modifier::empty();
-            if active {
-                weight = Modifier::BOLD;
-            }
-            let title = Span::styled(item.title(), Style::new().fg(fg).add_modifier(weight));
-            lines.push(moonlight::selection_line(
-                Line::from(title),
-                state,
-                state.box_ground(),
-            ));
-            let said = said_of(item);
-            let shown = if active { said.len() } else { 0 };
-            for said in &said[..shown] {
-                for wrapped in wrap_box_text(said, room) {
-                    lines.push(Line::styled(
-                        format!("     {wrapped}"),
-                        Style::new().fg(moonlight::MUTE),
-                    ));
+        } else {
+            assert!(active_row < visible_items);
+            let title_room = inner - moonlight::SELECTION_GUTTER;
+            for (row, item) in self.items[start..start + visible_items].iter().enumerate() {
+                let active = row == active_row;
+                let state = moonlight::SelectionState::focused_if(active);
+                let fg = if item.refused.is_some() {
+                    moonlight::RED
+                } else if active {
+                    ACCENT
+                } else {
+                    moonlight::BLUE
+                };
+                let mut weight = Modifier::empty();
+                if active {
+                    weight = Modifier::BOLD;
+                }
+                let title = sidebar::cut(&item.title(), title_room);
+                let title = Span::styled(title, Style::new().fg(fg).add_modifier(weight));
+                lines.push(moonlight::selection_line(
+                    Line::from(title),
+                    state,
+                    state.box_ground(),
+                ));
+                if active {
+                    lines.extend(
+                        details
+                            .iter()
+                            .map(|text| Line::styled(format!("{indent}{text}"), muted)),
+                    );
                 }
             }
         }
-        lines.push(Line::default());
-        let can_update = self
-            .items
-            .get(self.cursor)
-            .is_some_and(|item| item.plan.is_some());
-        let asks = self.confirming && can_update;
-        let confirm_keys = [
-            (
-                menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
-                "Restart every terminal now",
-            ),
-            (
-                menu::pane_hint('i', shortcuts).unwrap_or(Hint::Ctrl('o')),
-                "Once no agent works",
-            ),
-            (Hint::Esc, "Keep it"),
-        ];
-        let keys: &[(Hint, &str)] = if asks {
-            &confirm_keys
-        } else if can_update {
-            &[(Hint::Enter, "Update"), (Hint::Esc, "Close")]
-        } else {
-            &[(Hint::Esc, "Close")]
+        let separator = match (details_clipped, self.confirming) {
+            (false, _) => Line::default(),
+            (true, false) => Line::styled(format!("{indent}…"), muted),
+            (true, true) => {
+                let warning = sidebar::cut(" All terminals restart", inner);
+                Line::styled(warning, Style::new().fg(ACCENT))
+            }
         };
-        lines.push(menu::keys_line(inner, keys));
-        lines
+        lines.push(separator);
+        let tiered: Vec<(Hint, &str, u8)> = if self.confirming {
+            vec![
+                (
+                    menu::pane_hint('y', shortcuts).unwrap_or(Hint::Ctrl('y')),
+                    "Restart now",
+                    0,
+                ),
+                (
+                    menu::pane_hint('i', shortcuts).unwrap_or(Hint::Ctrl('o')),
+                    "When idle",
+                    1,
+                ),
+                (Hint::Esc, "Cancel", 2),
+            ]
+        } else if plan.is_some() {
+            vec![(Hint::Enter, "Update", 0), (Hint::Esc, "Close", 1)]
+        } else {
+            vec![(Hint::Esc, "Close", 0)]
+        };
+        let keys = menu::fit_hints(inner, tiered);
+        lines.push(menu::keys_line(inner, &keys));
+        assert!(lines.len() <= room);
+        Rendered {
+            lines,
+            active_row,
+            visible_items,
+        }
     }
 
     pub fn draw(
@@ -737,21 +774,31 @@ impl Modal {
         if box_room.inner() < 10 || box_room.room() < 3 {
             return None;
         }
-        let lines = self.lines(box_room.inner(), shortcuts);
+        let rendered = self.viewport(box_room.inner(), box_room.room(), shortcuts);
+        let title = "Update";
         let right = match self.items.len() {
             0 => "Up to date".to_owned(),
-            1 => "1 behind".to_owned(),
+            count if rendered.visible_items < count => {
+                let position = format!("{}/{count}", self.cursor + 1);
+                let full = format!("{count} behind · {position}");
+                if menu::rule_fits(title, &full, box_room.inner()) {
+                    full
+                } else {
+                    position
+                }
+            }
             count => format!("{count} behind"),
         };
-        let box_area = box_room.draw(buffer, "Update", &right, &lines);
+        let box_area = box_room.draw(buffer, title, &right, &rendered.lines);
         let content_area = crate::cursor::box_content(box_area);
-        let active_row = if self.items.is_empty() {
-            0
-        } else {
-            self.cursor.min(self.items.len() - 1)
-        };
-        crate::cursor::navigation_at(buffer, content_area, active_row)
+        crate::cursor::navigation_at(buffer, content_area, rendered.active_row)
     }
+}
+
+struct Rendered {
+    lines: Vec<Line<'static>>,
+    active_row: usize,
+    visible_items: usize,
 }
 
 #[must_use]
@@ -1195,13 +1242,14 @@ mod tests {
             "it asks first"
         );
         let shown: String = modal
-            .lines(80, luned::keys::SingleKeyShortcuts::Enabled)
+            .viewport(80, 22, luned::keys::SingleKeyShortcuts::Enabled)
+            .lines
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(shown.contains("Restart every terminal now"), "{shown}");
-        assert!(shown.contains("Once no agent works"), "{shown}");
+        assert!(shown.contains("Restart now"), "{shown}");
+        assert!(shown.contains("When idle"), "{shown}");
         assert_eq!(
             shown.matches("keeping its layout and focus").count(),
             1,
@@ -1284,7 +1332,8 @@ mod tests {
         assert_eq!(modal.key(&bare('i'), Alt), Keyed::Nothing);
 
         let alt_shown: String = modal
-            .lines(80, Alt)
+            .viewport(80, 22, Alt)
+            .lines
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -1293,7 +1342,8 @@ mod tests {
         assert!(alt_shown.contains("<Alt i>"), "{alt_shown}");
 
         let disabled_shown: String = modal
-            .lines(80, Disabled)
+            .viewport(80, 22, Disabled)
+            .lines
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -1333,19 +1383,13 @@ mod tests {
         let area = Rect::new(0, 0, 80, 14);
         let mut buffer = Buffer::empty(area);
         let _ = modal.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
-        (0..area.height)
-            .map(|y| {
-                (0..area.width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        buffer_text(&buffer)
     }
 
     fn footer_of(modal: &Modal) -> String {
         modal
-            .lines(80, SingleKeyShortcuts::Enabled)
+            .viewport(80, 22, SingleKeyShortcuts::Enabled)
+            .lines
             .last()
             .expect("footer line")
             .to_string()
@@ -1536,5 +1580,238 @@ mod tests {
                 "missing {expected:?}"
             );
         }
+    }
+
+    fn buffer_text(buffer: &Buffer) -> String {
+        buffer
+            .area
+            .rows()
+            .map(|row| row_text(buffer, row.y))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn row_text(buffer: &Buffer, y: u16) -> String {
+        (buffer.area.left()..buffer.area.right())
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+    }
+
+    fn right_pane(terminal_width: u16, terminal_height: u16) -> Rect {
+        let sidebar = sidebar::COLUMNS.min(terminal_width / 2);
+        Rect::new(
+            sidebar,
+            0,
+            terminal_width - sidebar,
+            terminal_height - crate::statusbar::ROWS,
+        )
+    }
+
+    fn confirming_restart() -> Modal {
+        let all_old = said(
+            ("0.3.0+1", "0.3.0+2"),
+            (Some("0.3.0+1"), "0.3.0+2"),
+            "0.3.0+2",
+        );
+        let mut updates = Updates::of(Some(build("0.3.0+1")));
+        let now = Instant::now();
+        let _ = updates.ask(&[Machine::Local], now);
+        let _ = updates.heard(&Machine::Local, Ok(all_old), now);
+        let mut modal = Modal::open(updates.items());
+        let mode = SingleKeyShortcuts::Enabled;
+        assert_eq!(
+            modal.key(&KeyEvent::from(KeyCode::Enter), mode),
+            Keyed::Nothing
+        );
+        modal
+    }
+
+    #[test]
+    fn short_confirmation_keeps_the_scope_of_the_restart_visible() {
+        let modal = confirming_restart();
+        let mode = SingleKeyShortcuts::Enabled;
+        for height in [6, 8, 10] {
+            let area = right_pane(80, height);
+            let mut buffer = Buffer::empty(area);
+            let cursor = modal.draw(&mut buffer, area, mode).expect("cursor");
+            let rendered = buffer_text(&buffer);
+            assert!(
+                row_text(&buffer, cursor.position.y).contains("lune (this one)"),
+                "{rendered}"
+            );
+            assert!(rendered.contains("All terminals restart"), "{rendered}");
+            assert!(rendered.contains("Restart now"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn clipped_details_are_distinct_from_hidden_items() {
+        let mut updates = Updates::of(Some(build("0.3.0+1")));
+        let now = Instant::now();
+        let behind = said(("0.3.0+2", "0.3.0+2"), (None, "0.3.0+2"), "0.3.0+2");
+        let _ = updates.ask(&[Machine::Local], now);
+        let _ = updates.heard(&Machine::Local, Ok(behind), now);
+        let modal = Modal::open(updates.items());
+        let area = right_pane(80, 7);
+        let mut buffer = Buffer::empty(area);
+        let _ = modal.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        let rendered = buffer_text(&buffer);
+        assert!(rendered.contains("1 behind"), "{rendered}");
+        assert!(!rendered.contains("1/1"), "{rendered}");
+        assert!(rendered.contains('…'), "{rendered}");
+        assert!(rendered.contains("<ENTER>"), "{rendered}");
+    }
+
+    #[test]
+    fn confirm_hints_stay_readable_across_widths_and_shortcut_modes() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        let modal = confirming_restart();
+        for width in [80u16, 120, 200] {
+            let area = right_pane(width, 24);
+            for (mode, restart, idle) in [
+                (Enabled, "<y>", "<i>"),
+                (Alt, "<Alt y>", "<Alt i>"),
+                (Disabled, "<Ctrl y>", "<Ctrl o>"),
+            ] {
+                let mut buffer = Buffer::empty(area);
+                let _ = modal.draw(&mut buffer, area, mode);
+                let rendered = buffer_text(&buffer);
+                assert!(
+                    rendered.contains("Restart now"),
+                    "width={width} mode={mode:?}\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("When idle"),
+                    "width={width} mode={mode:?}\n{rendered}"
+                );
+                if width >= 120 || mode == Enabled {
+                    assert!(
+                        rendered.contains("Cancel"),
+                        "width={width} mode={mode:?}\n{rendered}"
+                    );
+                }
+                assert!(rendered.contains(restart), "{rendered}");
+                assert!(rendered.contains(idle), "{rendered}");
+                assert_eq!(
+                    rendered.contains("<ESC>"),
+                    rendered.contains("Cancel"),
+                    "{rendered}"
+                );
+                moonlight::assert_buffer_contrast(
+                    &buffer,
+                    &format!("update modal confirm width={width} mode={mode:?}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tall_list_scrolls_to_keep_active_item_details_footer_and_cursor_visible() {
+        let mut updates = Updates::of(Some(build("0.3.0+1")));
+        let now = Instant::now();
+        let local_behind = said(("0.3.0+2", "0.3.0+2"), (None, "0.3.0+2"), "0.3.0+2");
+        let remote_behind = said(("0.3.0+1", "0.3.0+2"), (None, "0.3.0+2"), "0.3.0+2");
+        let mut machines = vec![Machine::Local];
+        for index in 1..=23 {
+            machines.push(Machine::Remote(format!("host-{index:02}").parse().unwrap()));
+        }
+        let _ = updates.ask(machines.iter(), now);
+        let _ = updates.heard(&Machine::Local, Ok(local_behind), now);
+        for machine in &machines[1..] {
+            let _ = updates.heard(machine, Ok(remote_behind.clone()), now);
+        }
+
+        let items = updates.items();
+        assert_eq!(items.len(), 24);
+        let mut modal = Modal::open(items);
+        let narrow = right_pane(60, 12);
+        for index in 1..=23 {
+            let _ = modal.key(
+                &KeyEvent::from(KeyCode::Char('j')),
+                SingleKeyShortcuts::Enabled,
+            );
+            let mut buffer = Buffer::empty(narrow);
+            let cursor = modal
+                .draw(&mut buffer, narrow, SingleKeyShortcuts::Enabled)
+                .expect("cursor");
+            let rendered = buffer_text(&buffer);
+            assert!(
+                rendered.contains(&format!("{}/24", index + 1)),
+                "{rendered}"
+            );
+            assert!(
+                row_text(&buffer, cursor.position.y).contains(&format!("host-{index:02}")),
+                "{rendered}"
+            );
+        }
+
+        for width in [80u16, 120, 200] {
+            let area = right_pane(width, 24);
+            let mut buffer = Buffer::empty(area);
+            let placement = modal
+                .draw(&mut buffer, area, SingleKeyShortcuts::Enabled)
+                .expect("cursor placement");
+            let rendered = buffer_text(&buffer);
+            assert!(
+                rendered.contains("24 behind · 24/24"),
+                "width={width}\n{rendered}"
+            );
+            assert!(rendered.contains("host-23"), "width={width}\n{rendered}");
+            assert!(
+                rendered.contains("ssh host-23 lune update"),
+                "width={width}\n{rendered}"
+            );
+            assert!(
+                rendered.contains("<ENTER>") && rendered.contains("Close"),
+                "width={width}\n{rendered}"
+            );
+            let cursor_row = row_text(&buffer, placement.position.y);
+            assert!(
+                cursor_row.contains("▸") && cursor_row.contains("host-23"),
+                "width={width} y={} row={cursor_row:?}\n{rendered}",
+                placement.position.y
+            );
+            moonlight::assert_buffer_contrast(
+                &buffer,
+                &format!("update modal tall list width={width}"),
+            );
+        }
+    }
+
+    #[test]
+    fn long_item_title_truncates_with_ellipsis_within_inner_width() {
+        let long_host = Machine::Remote("deploy@long-build-host-01.internal".parse().unwrap());
+        let mut updates = Updates::of(Some(build("0.3.0+1")));
+        let now = Instant::now();
+        let all_old = said(("0.14.0+1", "0.15.0+1"), (None, "0.15.0+1"), "0.15.0+1");
+        let _ = updates.ask([&Machine::Local, &long_host], now);
+        let _ = updates.heard(&Machine::Local, Ok(all_old.clone()), now);
+        let _ = updates.heard(&long_host, Ok(all_old), now);
+
+        let modal = Modal::open(updates.items());
+        let area = right_pane(80, 24);
+        let box_room = BoxRoom::of(area).unwrap();
+        let inner = box_room.inner();
+        let lines = modal
+            .viewport(inner, box_room.room(), SingleKeyShortcuts::Enabled)
+            .lines;
+        let remote_line = lines
+            .iter()
+            .map(ToString::to_string)
+            .find(|line| line.contains("deploy@long-build-host-01.internal"))
+            .expect("remote item line");
+        assert!(remote_line.ends_with('…'), "{remote_line:?}");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(remote_line.as_str()) <= inner,
+            "width={} > inner={inner}: {remote_line:?}",
+            unicode_width::UnicodeWidthStr::width(remote_line.as_str())
+        );
+
+        let mut buffer = Buffer::empty(area);
+        let _ = modal.draw(&mut buffer, area, SingleKeyShortcuts::Enabled);
+        let rendered = buffer_text(&buffer);
+        assert!(rendered.contains('…'), "{rendered}");
+        moonlight::assert_buffer_contrast(&buffer, "update modal truncated title");
     }
 }
