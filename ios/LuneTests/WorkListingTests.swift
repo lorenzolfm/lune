@@ -290,6 +290,58 @@ struct WorkListingTests {
         #expect(unhosted.shown == nil)
     }
 
+    @Test func sectionVisibilityShowsBothWhenUnfilteredAndHidesEmptySectionsWhenFiltering() throws {
+        let listing = sampleListing()
+
+        let unfiltered = try #require(listing.filtered(by: ""))
+        #expect(unfiltered.showsIssuesSection)
+        #expect(unfiltered.showsPullsSection)
+
+        let issueOnly = try #require(listing.filtered(by: "dark mode"))
+        #expect(issueOnly.hasMatches)
+        #expect(issueOnly.showsIssuesSection)
+        #expect(!issueOnly.showsPullsSection)
+
+        let pullOnly = try #require(listing.filtered(by: "searchable"))
+        #expect(pullOnly.hasMatches)
+        #expect(!pullOnly.showsIssuesSection)
+        #expect(pullOnly.showsPullsSection)
+
+        let bothMatching = try #require(listing.filtered(by: "a"))
+        #expect(bothMatching.hasMatches)
+        #expect(bothMatching.showsIssuesSection)
+        #expect(bothMatching.showsPullsSection)
+
+        let noMatches = try #require(listing.filtered(by: "nonexistent"))
+        #expect(!noMatches.hasMatches)
+        #expect(!noMatches.showsIssuesSection)
+        #expect(!noMatches.showsPullsSection)
+    }
+
+    @Test func sectionVisibilityHandlesRepositoriesWithIssuesOff() throws {
+        let issuesOff = Listing(
+            .work(issues: .off, pulls: samplePulls(), morePulls: false),
+            keeping: nil
+        )
+
+        let unfiltered = try #require(issuesOff.filtered(by: ""))
+        #expect(!unfiltered.isFiltering)
+        #expect(unfiltered.showsIssuesSection)
+        #expect(unfiltered.showsPullsSection)
+
+        let matchingPull = try #require(issuesOff.filtered(by: "rebase"))
+        #expect(matchingPull.isFiltering)
+        #expect(matchingPull.hasMatches)
+        #expect(!matchingPull.showsIssuesSection)
+        #expect(matchingPull.showsPullsSection)
+
+        let unmatched = try #require(issuesOff.filtered(by: "nonexistent"))
+        #expect(unmatched.isFiltering)
+        #expect(!unmatched.hasMatches)
+        #expect(!unmatched.showsIssuesSection)
+        #expect(!unmatched.showsPullsSection)
+    }
+
     private func sampleListing() -> Listing {
         Listing(
             .work(

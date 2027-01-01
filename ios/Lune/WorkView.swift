@@ -47,7 +47,10 @@ struct WorkView: View {
                 }
                 if (listing?.selectedCount ?? 0) > 0 {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("Clear") { listing?.clear() }
+                        Button("Clear") {
+                            sensory.fire(.selection)
+                            listing?.clear()
+                        }
                     }
                 }
             }
@@ -74,6 +77,7 @@ struct WorkView: View {
                         guard hostReachability.canTackle(selectedCount: selectedCount),
                             let marked = listing?.marked
                         else { return }
+                        sensory.fire(.impact(weight: .light))
                         tackling = marked
                     }
                 }
@@ -156,11 +160,16 @@ struct WorkView: View {
                             ContentUnavailableView.search(text: query)
                         }
                     } else {
-                        issuesSection(
-                            filtered.issues, isFiltering: filtered.isFiltering, current: current)
-                        pullsSection(
-                            filtered.pulls, morePulls: filtered.morePulls,
-                            isFiltering: filtered.isFiltering, current: current)
+                        if filtered.showsIssuesSection {
+                            issuesSection(
+                                filtered.issues, isFiltering: filtered.isFiltering, current: current
+                            )
+                        }
+                        if filtered.showsPullsSection {
+                            pullsSection(
+                                filtered.pulls, morePulls: filtered.morePulls,
+                                isFiltering: filtered.isFiltering, current: current)
+                        }
                     }
                 }
             } else if request.isLoading, hostReachability.isReached, visibleError == nil {

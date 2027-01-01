@@ -184,6 +184,8 @@ struct TackleBar: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            Palette.rule
+                .frame(height: 1)
             Button(action: action) {
                 Text(selectedCount > 0 ? "Tackle (\(selectedCount))" : "Tackle")
                     .font(.headline)
