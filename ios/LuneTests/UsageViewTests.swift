@@ -1,3 +1,4 @@
+import Foundation
 import LunePhone
 import Testing
 
@@ -167,5 +168,51 @@ struct UsageViewTests {
         #expect(allOffline.title == "Session costs unavailable")
         #expect(allOffline.systemImage == "wifi.exclamationmark")
         #expect(allOffline.description == "Session costs will appear here when machines reconnect.")
+    }
+
+    @Test func costPresentationUsesFlowTitleWhenSetAndFallsBackToAgentName() {
+        let titled = UsageCostPresentation(
+            agent: sampleAgent(
+                sessionCostMicroUsd: 1_250_000,
+                name: "claude",
+                flowTitle: "Ship usage view"
+            )
+        )
+        #expect(titled.title == "Ship usage view")
+        #expect(titled.subtitle == "Claude · lune › main · mac")
+        #expect(titled.dollars == Decimal(1.25))
+
+        let untitled = UsageCostPresentation(
+            agent: sampleAgent(
+                harness: nil,
+                sessionCostMicroUsd: nil,
+                name: "claude",
+                flowTitle: nil,
+                placed: nil
+            )
+        )
+        #expect(untitled.title == "claude")
+        #expect(untitled.subtitle == "mac")
+    }
+
+    @Test func costPresentationDistinguishesZeroFromUnreportedCost() {
+        let free = UsageCostPresentation(agent: sampleAgent(sessionCostMicroUsd: 0))
+        let unreported = UsageCostPresentation(agent: sampleAgent(sessionCostMicroUsd: nil))
+
+        #expect(free.dollars == .zero)
+        #expect(unreported.dollars == nil)
+    }
+
+    @Test func costPresentationDistinguishesParallelFlowAgentsWithSameName() {
+        let first = UsageCostPresentation(
+            agent: sampleAgent(pid: 42, name: "claude", flowTitle: "Fix usage typography")
+        )
+        let second = UsageCostPresentation(
+            agent: sampleAgent(pid: 43, name: "claude", flowTitle: "Add flow title tests")
+        )
+
+        #expect(first.title == "Fix usage typography")
+        #expect(second.title == "Add flow title tests")
+        #expect(first != second)
     }
 }
