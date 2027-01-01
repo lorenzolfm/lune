@@ -299,7 +299,7 @@ extension OvernightQueueCoordinator {
     private func apply(
         _ mutation: Mutation, on machine: String, in luned: Luned, feedback: FlowControlFeedback
     ) async {
-        feedback.onSensory(.impact(weight: .light))
+        feedback.onSensory(.warning)
         let pending = feedback.announcements.post(
             mutation.busy(on: machine), settles: AnnouncementBus.busySettle)
         do {
