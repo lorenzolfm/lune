@@ -27,7 +27,7 @@ struct ProjectView: View {
     var body: some View {
         let project = luned.project(at: seat)
         let machine = luned.model?.machines.first { $0.name == seat.machine }
-        let reached = luned.isMachineReached(seat.machine)
+        let state = ProjectViewState(project: project, machine: machine, seat: seat)
         let hasCachedContent =
             project.map { $0.orchestrator != nil || !$0.holds.worktrees.isEmpty } ?? false
         MoonList {
@@ -38,8 +38,10 @@ struct ProjectView: View {
                         hasCachedContent: hasCachedContent)
                 )
             }
-            if let project {
-                if let machine, let why = project.holds.unlisted {
+            switch state {
+            case .available(let project, let machine):
+                let reached = machine.reached.isReached
+                if let why = project.holds.unlisted {
                     Section {
                         ListingRetryNotice(
                             why: why, machine: machine, kind: .worktrees(project.tag))
@@ -102,8 +104,18 @@ struct ProjectView: View {
                             close: { confirmClose(worktree) })
                     }
                 }
-            } else {
-                unavailableSection(machine: machine)
+            case .listingFailed(let why, let machine):
+                Section {
+                    ListingRetryNotice(why: why, machine: machine, kind: .projects)
+                        .id(machine.at.via)
+                }
+            case .away:
+                EmptyView()
+            case .unavailable(let content):
+                Section {
+                    ProjectUnavailableNotice(content: content)
+                        .id(content.refreshTarget)
+                }
             }
         }
         .refreshable { await luned.refresh() }
@@ -168,35 +180,12 @@ struct ProjectView: View {
         }
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
-        .announce(Self.statusAnnouncement(for: project, machine: machine), surface: surface)
+        .announce(state.statusAnnouncement, surface: surface)
         .announceOfflineMachines(machine.map { [$0] } ?? [], surface: surface)
     }
 }
 
 extension ProjectView {
-    @ViewBuilder
-    private func unavailableSection(machine: Machine?) -> some View {
-        let state = ProjectUnavailableState.resolve(machine: machine)
-        switch state {
-        case .listingFailed(let why):
-            if let machine {
-                Section {
-                    ListingRetryNotice(why: why, machine: machine, kind: .projects)
-                }
-            }
-        case .offline:
-            EmptyView()
-        case .projectListUnavailable, .projectUnavailable, .machineUnavailable:
-            if let content = state.noticeContent(machineName: seat.machine),
-                let target = state.refreshTarget(machine: machine)
-            {
-                Section {
-                    ProjectUnavailableNotice(content: content, target: target)
-                }
-            }
-        }
-    }
-
     private func ask(in worktree: Worktree) {
         assert(!seat.machine.isEmpty, "project seat machine must not be empty")
         assert(!worktree.folder.isEmpty, "worktree folder must not be empty")
@@ -332,13 +321,6 @@ extension ProjectView {
 
     static func allowsStartMenu(for project: Project) -> Bool {
         !project.missing
-    }
-
-    static func statusAnnouncement(for project: Project?, machine: Machine?) -> Spoken? {
-        if let project {
-            return project.holds.unlisted.map(Spoken.error)
-        }
-        return ProjectUnavailableState.resolve(machine: machine).statusAnnouncement
     }
 
     static func emptyState(for project: Project, reached: Bool) -> ProjectEmptyState? {

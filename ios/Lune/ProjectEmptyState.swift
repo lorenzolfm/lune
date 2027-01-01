@@ -1,3 +1,4 @@
+import Accessibility
 import Foundation
 import LunePhone
 import SwiftUI
@@ -140,103 +141,97 @@ struct WorktreeEmptyStateView: View {
     }
 }
 
-struct ProjectUnavailableNoticeContent: Equatable {
-    let title: String
-    let systemImage: String
-    let description: String
-}
+enum ProjectViewState: Equatable {
+    case available(Project, machine: Machine)
+    case listingFailed(why: String, machine: Machine)
+    case away
+    case unavailable(ProjectUnavailableNoticeContent)
 
-enum ProjectUnavailableRefreshTarget: Equatable {
-    case host(via: String)
-    case all
-}
-
-enum ProjectUnavailableState: Equatable {
-    case listingFailed(String)
-    case offline
-    case projectListUnavailable
-    case projectUnavailable
-    case machineUnavailable
-
-    static func resolve(machine: Machine?) -> ProjectUnavailableState {
+    init(project: Project?, machine: Machine?, seat: ProjectSeat) {
+        precondition(!seat.machine.isEmpty, "project seat machine must not be empty")
         guard let machine else {
-            return .machineUnavailable
+            assert(project == nil, "a project requires its machine")
+            self = .unavailable(.machineUnavailable(seat.machine))
+            return
         }
-        switch machine.held {
-        case .unkept(let why):
-            return .listingFailed(why)
-        case .untold:
-            return machine.reached.isReached ? .projectListUnavailable : .offline
-        case .kept:
-            return machine.reached.isReached ? .projectUnavailable : .offline
+        assert(machine.name == seat.machine, "the machine must match the project seat")
+        if let project {
+            assert(project.tag.id == seat.project, "the project must match the seat")
+            self = .available(project, machine: machine)
+            return
         }
-    }
-
-    func noticeContent(machineName: String) -> ProjectUnavailableNoticeContent? {
-        precondition(!machineName.isEmpty, "machine name must not be empty")
-        switch self {
-        case .listingFailed, .offline:
-            return nil
-        case .projectListUnavailable:
-            return ProjectUnavailableNoticeContent(
-                title: "Project list unavailable",
-                systemImage: "folder.badge.questionmark",
-                description: "\(machineName) didn’t send a project list."
-            )
-        case .projectUnavailable:
-            let unavailable = copyText(key: .projectUnavailable)
-            return ProjectUnavailableNoticeContent(
-                title: unavailable.summary,
-                systemImage: "folder.badge.questionmark",
-                description: "Lune can’t find this project on \(machineName). \(unavailable.hint)"
-            )
-        case .machineUnavailable:
-            return ProjectUnavailableNoticeContent(
-                title: "\(machineName) is unavailable",
-                systemImage: "desktopcomputer.trianglebadge.exclamationmark",
-                description:
-                    "The phone no longer shows \(machineName). Refresh to check connected machines."
-            )
-        }
-    }
-
-    func refreshTarget(machine: Machine?) -> ProjectUnavailableRefreshTarget? {
-        switch self {
-        case .listingFailed, .offline:
-            return nil
-        case .projectListUnavailable, .projectUnavailable:
-            guard let machine else { return nil }
-            return .host(via: machine.at.via)
-        case .machineUnavailable:
-            return .all
+        switch (machine.held, machine.reached.isReached) {
+        case (.unkept(let why), _):
+            self = .listingFailed(why: why, machine: machine)
+        case (.untold, false), (.kept, false):
+            self = .away
+        case (.untold, true):
+            self = .unavailable(.projectListUnavailable(machine: machine.name, via: machine.at.via))
+        case (.kept, true):
+            self = .unavailable(.projectUnavailable(machine: machine.name, via: machine.at.via))
         }
     }
 
     var statusAnnouncement: Spoken? {
         switch self {
-        case .listingFailed(let why):
-            Spoken.error(why)
-        case .offline:
-            nil
-        case .projectListUnavailable:
-            Spoken("Project list unavailable", .high)
-        case .projectUnavailable, .machineUnavailable:
-            Spoken(copyText(key: .projectUnavailable).summary, .high)
+        case .available(let project, _): project.holds.unlisted.map(Spoken.error)
+        case .listingFailed(let why, _): Spoken.error(why)
+        case .away: nil
+        case .unavailable(let content): Spoken(content.title, .high)
         }
     }
 }
 
-private struct ProjectUnavailableRefreshAttempt: Equatable {
-    let id: UUID
-    let target: ProjectUnavailableRefreshTarget
+enum ProjectUnavailableNoticeContent: Equatable {
+    case projectListUnavailable(machine: String, via: String)
+    case projectUnavailable(machine: String, via: String)
+    case machineUnavailable(String)
+
+    private static let missingProjectCopy = copyText(key: .projectUnavailable)
+
+    var title: String {
+        switch self {
+        case .projectListUnavailable: "Project list unavailable"
+        case .projectUnavailable: Self.missingProjectCopy.summary
+        case .machineUnavailable(let machine): "\(machine) is unavailable"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .projectListUnavailable, .projectUnavailable: "folder.badge.questionmark"
+        case .machineUnavailable: "desktopcomputer.trianglebadge.exclamationmark"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .projectListUnavailable(let machine, _):
+            "\(machine) didn’t send a project list."
+        case .projectUnavailable(let machine, _):
+            "Lune can’t find this project on \(machine). \(Self.missingProjectCopy.hint)"
+        case .machineUnavailable(let machine):
+            "The phone no longer shows \(machine). Refresh to check connected machines."
+        }
+    }
+
+    enum RefreshTarget: Hashable {
+        case host(via: String)
+        case all
+    }
+
+    var refreshTarget: RefreshTarget {
+        switch self {
+        case .projectListUnavailable(_, let via), .projectUnavailable(_, let via): .host(via: via)
+        case .machineUnavailable: .all
+        }
+    }
 }
 
 struct ProjectUnavailableNotice: View {
     let content: ProjectUnavailableNoticeContent
-    let target: ProjectUnavailableRefreshTarget
     @Environment(Luned.self) private var luned
-    @State private var isRefreshing = false
-    @State private var refreshAttempt: ProjectUnavailableRefreshAttempt?
+    @State private var refreshAttempt: UUID?
     @State private var sensory = SensoryCue()
 
     var body: some View {
@@ -246,7 +241,7 @@ struct ProjectUnavailableNotice: View {
             Text(content.description)
         } actions: {
             TouchTargetButton(action: startRefresh) {
-                if isRefreshing {
+                if refreshAttempt != nil {
                     HStack(spacing: 6) {
                         DecorativeSpinner(controlSize: .small)
                         Text("Refreshing…")
@@ -256,29 +251,29 @@ struct ProjectUnavailableNotice: View {
                     Text("Refresh")
                 }
             }
-            .disabled(isRefreshing)
+            .disabled(refreshAttempt != nil)
         }
         .sensoryCue(sensory)
-        .task(id: refreshAttempt) {
-            guard let attempt = refreshAttempt, isRefreshing else { return }
+        .task(id: refreshAttempt) { [attempt = refreshAttempt] in
+            guard let attempt, attempt == refreshAttempt else { return }
             defer {
                 if refreshAttempt == attempt {
-                    isRefreshing = false
+                    refreshAttempt = nil
                 }
             }
-            switch attempt.target {
+            switch content.refreshTarget {
             case .host(let via):
-                _ = await luned.refreshHost(via: via)
+                await luned.refreshHost(via: via)
             case .all:
                 await luned.refresh()
             }
         }
+        .onDisappear { refreshAttempt = nil }
     }
 
     private func startRefresh() {
-        guard !isRefreshing else { return }
-        isRefreshing = true
-        refreshAttempt = ProjectUnavailableRefreshAttempt(id: UUID(), target: target)
+        guard refreshAttempt == nil else { return }
+        refreshAttempt = UUID()
         sensory.fire(.impact(weight: .light))
     }
 }

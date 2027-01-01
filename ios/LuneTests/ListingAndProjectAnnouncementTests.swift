@@ -1,4 +1,5 @@
 import Accessibility
+import Foundation
 import LunePhone
 import Testing
 
@@ -16,8 +17,8 @@ struct ListingAndProjectAnnouncementTests {
 
         #expect(ListingRetryKind.projects.spoken(on: "mac") == .retryingProjects(on: "mac"))
         #expect(
-            ListingRetryKind.projects.target(on: "mac", previousError: "ignored")
-                == .projects(machine: "mac"))
+            ListingRetryKind.projects.target(on: "mac", previousError: "failed")
+                == .projects(machine: "mac", previousError: "failed"))
         #expect(
             ListingRetryKind.worktrees(project).spoken(on: "mac")
                 == .retryingWorktrees(in: "lune"))
@@ -27,7 +28,8 @@ struct ListingAndProjectAnnouncementTests {
     }
 
     @Test func projectListRetryResolvesRecoveryEvenWhenRefreshAborts() {
-        let target = ListingRetryTarget.projects(machine: "mac")
+        let target = ListingRetryTarget.projects(
+            machine: "mac", previousError: "connection refused")
         let recovered = makeModel([
             makeMachine("mac", held: .kept(projects: []))
         ])
@@ -40,8 +42,9 @@ struct ListingAndProjectAnnouncementTests {
                 == Spoken.loadedProjects(on: "mac"))
     }
 
-    @Test func projectListRetryResolvesReachedFailuresAndSuppressesOfflineOrAborted() {
-        let target = ListingRetryTarget.projects(machine: "mac")
+    @Test func projectListRetryDeduplicatesChangedFailuresAndSuppressesOfflineOrAborted() {
+        let target = ListingRetryTarget.projects(
+            machine: "mac", previousError: "connection refused")
         let sameFailure = makeModel([
             makeMachine("mac", held: .unkept(why: "connection refused"))
         ])
@@ -69,7 +72,11 @@ struct ListingAndProjectAnnouncementTests {
                 == Spoken.error("connection refused"))
         #expect(
             ListingRetryOutcome.resolve(in: changedFailure, target: target, refresh: .settled)
-                == Spoken.error("timed out"))
+                == nil)
+        let changed = ProjectViewState(
+            project: nil, machine: changedFailure.machines.first,
+            seat: ProjectSeat(machine: "mac", project: 7))
+        #expect(changed.statusAnnouncement == Spoken.error("timed out"))
         #expect(
             ListingRetryOutcome.resolve(in: offlineFailure, target: target, refresh: .settled)
                 == nil)
@@ -133,61 +140,49 @@ struct ListingAndProjectAnnouncementTests {
                 == nil)
     }
 
-    @Test func projectViewStatusMapsUnavailableUnlistedAndHealthyProjects() {
-        let unavailable = copyText(key: .projectUnavailable)
-        let reachedKept = makeMachine("mac", held: .kept(projects: []))
-        let reachedUntold = makeMachine("mac", held: .untold)
-        let reachedUnkept = makeMachine("mac", held: .unkept(why: "connection refused"))
-        let offlineUnkept = makeMachine(
-            "mac",
-            reached: .unreached(why: Explained("offline"), since: nil),
-            held: .unkept(why: "connection refused"))
-        let offlineUntold = makeMachine(
-            "mac",
-            reached: .unreached(why: Explained("offline"), since: nil),
-            held: .untold)
-        let offlineKept = makeMachine(
-            "mac",
-            reached: .unreached(why: Explained("offline"), since: nil),
-            held: .kept(projects: []))
-        let reachingUntold = makeMachine("mac", reached: .reaching, held: .untold)
-        let reachingKept = makeMachine("mac", reached: .reaching, held: .kept(projects: []))
-        let unlistedProject = makeProject(
+    @Test func projectStatusDistinguishesRemovedProjectFromRemovedMachine() throws {
+        let seat = ProjectSeat(machine: "mac", project: 7)
+        let machine = makeMachine("mac", held: .kept(projects: []))
+        let removedProject = ProjectViewState(project: nil, machine: machine, seat: seat)
+        let removedMachine = ProjectViewState(project: nil, machine: nil, seat: seat)
+
+        var delivered: [Spoken] = []
+        let bus = AnnouncementBus(deliver: { delivered.append($0) })
+        let surface = UUID()
+        bus.uncover(surface)
+        let tracker = SettledAnnouncementTracker()
+        for state in [removedProject, removedMachine, removedMachine, removedProject] {
+            let status = try #require(state.statusAnnouncement)
+            tracker.sync(SettledSpoken(status), isActive: true, surface: surface, in: bus)
+        }
+        let unavailable = Spoken(copyText(key: .projectUnavailable).summary, .high)
+        #expect(delivered == [unavailable, Spoken("mac is unavailable", .high), unavailable])
+    }
+
+    @Test func projectStatusMapsUnlistedAndHealthyProjectsEvenWhenCached() {
+        let unlisted = makeProject(
             id: 1, name: "lune",
             holds: .clone(worktrees: [], unopened: .unlisted(why: "git worktree list failed")))
-        let untoldProject = makeProject(id: 2, name: "lune", holds: .untold)
-        let listedProject = sampleProject(id: 3, name: "lune", worktrees: [])
-        let folderProject = sampleProject(
+        let untold = makeProject(id: 2, name: "lune", holds: .untold)
+        let listed = sampleProject(id: 3, name: "lune", worktrees: [])
+        let folder = sampleProject(
             id: 4, name: "notes", worktrees: [],
             folderWorktree: sampleWorktree(id: 10, name: "notes", views: []))
-
-        #expect(
-            ProjectView.statusAnnouncement(for: nil, machine: nil)
-                == Spoken(unavailable.summary, .high))
-        #expect(
-            ProjectView.statusAnnouncement(for: nil, machine: reachedKept)
-                == Spoken(unavailable.summary, .high))
-        #expect(
-            ProjectView.statusAnnouncement(for: nil, machine: reachedUntold)
-                == Spoken("Project list unavailable", .high))
-        #expect(
-            ProjectView.statusAnnouncement(for: nil, machine: reachedUnkept)
-                == Spoken.error("connection refused"))
-        #expect(
-            ProjectView.statusAnnouncement(for: nil, machine: offlineUnkept)
-                == Spoken.error("connection refused"))
-        #expect(ProjectView.statusAnnouncement(for: nil, machine: offlineUntold) == nil)
-        #expect(ProjectView.statusAnnouncement(for: nil, machine: offlineKept) == nil)
-        #expect(ProjectView.statusAnnouncement(for: nil, machine: reachingUntold) == nil)
-        #expect(ProjectView.statusAnnouncement(for: nil, machine: reachingKept) == nil)
-        #expect(
-            ProjectView.statusAnnouncement(for: unlistedProject, machine: reachedKept)
-                == Spoken.error("git worktree list failed"))
-        #expect(
-            ProjectView.statusAnnouncement(for: untoldProject, machine: reachedKept)
-                == Spoken.error(copyText(key: .worktreesUnavailable).message))
-        #expect(ProjectView.statusAnnouncement(for: listedProject, machine: reachedKept) == nil)
-        #expect(ProjectView.statusAnnouncement(for: folderProject, machine: reachedKept) == nil)
+        let projects = [unlisted, untold, listed, folder]
+        for reached in [
+            Reached.reached, .reaching, .unreached(why: Explained("offline"), since: nil),
+        ] {
+            let machine = makeMachine("mac", reached: reached, held: .kept(projects: projects))
+            func status(_ project: Project) -> Spoken? {
+                let seat = ProjectSeat(machine: machine.name, project: project.tag.id)
+                return ProjectViewState(project: project, machine: machine, seat: seat)
+                    .statusAnnouncement
+            }
+            #expect(status(unlisted) == Spoken.error("git worktree list failed"))
+            #expect(status(untold) == Spoken.error(copyText(key: .worktreesUnavailable).message))
+            #expect(status(listed) == nil)
+            #expect(status(folder) == nil)
+        }
     }
 
     @Test func repeatedRetryFailureOutcomesDeliverEveryTimeThroughAnnouncementBus() throws {
