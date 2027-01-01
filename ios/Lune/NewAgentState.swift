@@ -1,4 +1,6 @@
+import Foundation
 import LunePhone
+import Observation
 import SwiftUI
 
 enum NewAgentDestination: Hashable {
@@ -51,6 +53,67 @@ enum NewAgentReach: Equatable {
         case .reaching: self = .reaching
         case .unreached, nil: self = .offline
         }
+    }
+}
+
+struct NewAgentTarget {
+    let reach: MachineReach?
+    let host: String
+
+    init(machine: String, in machines: [MachineReach]) {
+        precondition(!machine.isEmpty, "machine name must not be empty")
+        reach = machines.first { $0.name == machine }
+        host = reach?.via ?? machine
+        assert(!host.isEmpty)
+    }
+}
+
+@Observable
+final class NewAgentRefresh {
+    private struct Active {
+        let id: UUID
+        let host: String
+        let task: Task<Void, Never>
+    }
+
+    private var active: Active?
+
+    var host: String? { active?.host }
+
+    func start(via host: String, in luned: Luned) -> Task<Void, Never>? {
+        precondition(!host.isEmpty)
+        if let active {
+            if active.host == host, !active.task.isCancelled { return nil }
+            active.task.cancel()
+        }
+        let id = UUID()
+        let task = Task { [weak self] in
+            await luned.refreshHost(via: host)
+            if self?.active?.id == id {
+                self?.active = nil
+            }
+        }
+        active = Active(id: id, host: host, task: task)
+        return task
+    }
+
+    func refreshFromPull(via host: String, in luned: Luned) async {
+        guard !Task.isCancelled else { return }
+        guard let task = start(via: host, in: luned) else {
+            assert(active?.host == host)
+            await active?.task.value
+            return
+        }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func cancel() {
+        active?.task.cancel()
+        active = nil
     }
 }
 

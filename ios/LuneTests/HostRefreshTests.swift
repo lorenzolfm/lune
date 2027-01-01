@@ -100,6 +100,92 @@ struct HostRefreshTests {
         }
     }
 
+    @Test func refreshHostSettlesForOnlineHostWhileAnotherHostRemainsUnreached() async throws {
+        try await withObservedLuned(host: "mac") { luned, observers in
+            try luned.add("linux")
+            try #require(observers.value.count == 2)
+            observers.value[0].changed(telling: FakeTelling(id: 1))
+            observers.value[1].lost(why: Explained("offline"))
+            await waitUntil {
+                guard case .unreached? = luned.directReach(via: "linux") else { return false }
+                return luned.directReach(via: "mac") == .reached
+            }
+            await luned.waitForGather()
+            #expect(luned.isMachineReached("mac"))
+
+            let refresh = refreshing(luned, via: "mac")
+            await waitUntil { observers.value.count == 3 }
+            let observer = try #require(observers.value.last)
+            observer.changed(telling: FakeTelling(id: 1))
+            let result = await refresh.value
+
+            #expect(result.elapsed < Self.stalled)
+            #expect(result.outcome == .settled)
+            #expect(luned.isMachineReached("mac"))
+            #expect(!luned.isMachineReached("linux"))
+            #expect(observers.value.count == 3)
+            #expect(await luned.refreshHost(via: "missing", timeout: Self.stalled) == .aborted)
+        }
+    }
+
+    @Test func newAgentPullJoinsTheHandoffRefresh() async throws {
+        try await withObservedLuned(host: "mac") { luned, observers in
+            observers.value[0].changed(telling: FakeTelling(id: 1))
+            await waitUntil { luned.directReach(via: "mac") == .reached }
+
+            let refresh = NewAgentRefresh()
+            let first = try #require(refresh.start(via: "mac", in: luned))
+            #expect(refresh.host == "mac")
+            #expect(refresh.start(via: "mac", in: luned) == nil)
+            await waitUntil { observers.value.count == 2 }
+            let observer = try #require(observers.value.last)
+            observer.changed(telling: FakeTelling(id: 1))
+            await refresh.refreshFromPull(via: "mac", in: luned)
+
+            #expect(refresh.host == nil)
+            #expect(!first.isCancelled)
+            #expect(observers.value.count == 2)
+        }
+    }
+
+    @Test func newAgentRouteChangeSupersedesThePreviousRefresh() async throws {
+        try await withObservedLuned(host: "relay") { luned, _ in
+            try luned.add("mac")
+            let refresh = NewAgentRefresh()
+            let relay = try #require(refresh.start(via: "relay", in: luned))
+            let direct = try #require(refresh.start(via: "mac", in: luned))
+            await relay.value
+            #expect(relay.isCancelled)
+            #expect(refresh.host == "mac")
+            #expect(!direct.isCancelled)
+
+            refresh.cancel()
+            #expect(refresh.host == nil)
+            #expect(direct.isCancelled)
+            await direct.value
+        }
+    }
+
+    @Test func newAgentCancelledPullCannotClearAReplacementRefresh() async throws {
+        try await withObservedLuned(host: "mac") { luned, observers in
+            observers.value[0].changed(telling: FakeTelling(id: 1))
+            await waitUntil { luned.directReach(via: "mac") == .reached }
+            let refresh = NewAgentRefresh()
+            let pull = Task { await refresh.refreshFromPull(via: "mac", in: luned) }
+            await waitUntil { observers.value.count == 2 }
+            #expect(refresh.host == "mac")
+
+            pull.cancel()
+            let replacement = try #require(refresh.start(via: "mac", in: luned))
+            await pull.value
+            #expect(refresh.host == "mac")
+            #expect(!replacement.isCancelled)
+            refresh.cancel()
+            await replacement.value
+            #expect(refresh.host == nil)
+        }
+    }
+
     private func refreshing(
         _ luned: Luned, via host: String
     ) -> Task<(elapsed: Duration, outcome: HostRefreshOutcome), Never> {

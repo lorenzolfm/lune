@@ -21,17 +21,19 @@ struct NewAgentView: View {
     @State private var dictation = VoiceDictation()
     @State private var landed: Landed?
     @State private var confirmation: DestructiveConfirmation?
-    @State private var refreshTask: Task<Void, Never>?
+    @State private var refresh = NewAgentRefresh()
+    @State private var sensory = SensoryCue()
     @State private var surface = UUID()
     @FocusState private var focusedField: Field?
 
     var body: some View {
-        let targetReach = self.targetReach
-        let reach = NewAgentReach(targetReach)
+        let target = self.target
+        let isRefreshing = refresh.host == target.host
+        let reach = NewAgentReach(target.reach)
         let launchState = self.launchState(for: reach)
         let handoff = landed.map { handoffStatus(for: $0, reach: reach) }
         MoonList {
-            if let targetReach {
+            if let targetReach = target.reach {
                 OfflineMachinesSection(reaches: [targetReach])
             }
             if let landed, let handoff {
@@ -41,17 +43,21 @@ struct NewAgentView: View {
                     harnessTitle: launchChoices.harness.title,
                     sentPrompt: sentPrompt,
                     handoff: handoff,
-                    isRefreshing: refreshTask != nil,
+                    isRefreshing: isRefreshing,
                     onRefresh: refreshHandoff
                 )
             } else {
                 formSections(launchState: launchState)
             }
         }
-        .refreshable { await luned.refresh() }
+        .refreshable { await refresh.refreshFromPull(via: self.target.host, in: luned) }
+        .onChange(of: target.host) { previous, _ in
+            if refresh.host == previous { refresh.cancel() }
+        }
+        .sensoryCue(sensory)
         .announce(landed.map { Spoken($0.words) }, surface: surface)
-        .announce(handoff?.settledSpoken(isRefreshing: refreshTask != nil), surface: surface)
-        .announceReachability(of: targetReach, surface: surface)
+        .announce(handoff?.settledSpoken(isRefreshing: isRefreshing), surface: surface)
+        .announceReachability(of: target.reach, surface: surface)
         .scrollDismissesKeyboard(.immediately)
         .navigationTitle("New agent in \(project.tag.name)")
         .navigationBarTitleDisplayMode(.inline)
@@ -68,8 +74,7 @@ struct NewAgentView: View {
         .onDisappear {
             focusedField = nil
             dictation.stop()
-            refreshTask?.cancel()
-            refreshTask = nil
+            refresh.cancel()
         }
         .onChange(of: focusedField) { _, focused in
             if focused != nil {
@@ -209,8 +214,8 @@ extension NewAgentView {
         return outbox.locked ? "Close" : "Cancel"
     }
 
-    private var targetReach: MachineReach? {
-        luned.machineReaches.first { $0.name == machine }
+    private var target: NewAgentTarget {
+        NewAgentTarget(machine: machine, in: luned.machineReaches)
     }
 
     private func launchState(for reach: NewAgentReach) -> NewAgentLaunchState {
@@ -230,7 +235,7 @@ extension NewAgentView {
     }
 
     private func requestDismiss() {
-        let launchState = self.launchState(for: NewAgentReach(targetReach))
+        let launchState = self.launchState(for: NewAgentReach(target.reach))
         confirmation = DestructiveConfirmation.closingNewAgent(
             dismissGuard(for: launchState), dismiss: { dismiss() })
     }
@@ -252,11 +257,8 @@ extension NewAgentView {
     }
 
     private func refreshHandoff() {
-        guard refreshTask == nil else { return }
-        refreshTask = Task {
-            await luned.refresh()
-            guard !Task.isCancelled else { return }
-            refreshTask = nil
+        if refresh.start(via: target.host, in: luned) != nil {
+            sensory.fire(.impact(weight: .light))
         }
     }
 
@@ -280,13 +282,13 @@ extension NewAgentView {
     }
 
     private func startDictation() {
-        guard launchState(for: NewAgentReach(targetReach)).canDictate else { return }
+        guard launchState(for: NewAgentReach(target.reach)).canDictate else { return }
         focusedField = nil
         dictation.toggle(into: outbox, announcements: announcements, surface: surface)
     }
 
     private func start() {
-        guard launchState(for: NewAgentReach(targetReach)).canStart else { return }
+        guard launchState(for: NewAgentReach(target.reach)).canStart else { return }
         dictation.stop()
         dictation.clearNotice()
         focusedField = nil
