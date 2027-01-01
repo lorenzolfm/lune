@@ -121,6 +121,20 @@ struct UsageSchedule {
     }
 }
 
+struct UsageCostPresentation: Equatable {
+    let title: String
+    let subtitle: String
+    let dollars: Decimal?
+
+    init(agent: Agent) {
+        title = agent.headline
+        let place = agent.placed.map { "\($0.project.name) › \($0.worktreeName)" }
+        let parts = [agent.harness?.title, place, agent.machine].compactMap { $0 }
+        subtitle = parts.joined(separator: " · ")
+        dollars = agent.sessionCostMicroUsd.map { Decimal($0) / 1_000_000 }
+    }
+}
+
 struct UsageView: View {
     let slice: UsageSlice
     @Environment(Luned.self) private var luned
@@ -193,7 +207,7 @@ private struct WindowRow: View {
         let progress = UsageProgress(permille: window.usedPermille)
         VStack(alignment: .leading, spacing: 8) {
             AdaptiveRowHeader {
-                Text(window.label).font(.headline)
+                Text(window.label).font(Palette.Typography.rowTitle)
             } trailing: {
                 Text(progress.fraction, format: .percent.precision(.fractionLength(0...1)))
                     .monospacedDigit()
@@ -208,7 +222,8 @@ private struct WindowRow: View {
                     Text("Reset time not reported")
                 }
             }
-            .font(.caption).foregroundStyle(Palette.mute)
+            .font(Palette.Typography.metadata)
+            .foregroundStyle(Palette.mute)
         }
         .accessibilityElement(children: .combine)
     }
@@ -225,24 +240,24 @@ private struct CostRow: View {
     }
 
     private var row: some View {
+        let presentation = UsageCostPresentation(agent: agent)
         VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
-                Label(agent.name, systemImage: "bubble.left").font(.headline)
+                Label(presentation.title, systemImage: "bubble.left")
+                    .font(Palette.Typography.rowTitle)
             } trailing: {
-                if let cost = agent.sessionCostMicroUsd {
-                    let dollars = Decimal(cost) / 1_000_000
+                if let dollars = presentation.dollars {
                     Text(dollars, format: .currency(code: "USD").precision(.fractionLength(2...6)))
                         .monospacedDigit()
                 } else {
-                    Text("Not reported").font(.subheadline).foregroundStyle(Palette.mute)
+                    Text("Not reported")
+                        .font(Palette.Typography.rowSubtitle)
+                        .foregroundStyle(Palette.mute)
                 }
             }
-            let place = agent.placed.map { "\($0.project.name) › \($0.worktreeName)" }
-            Text(
-                [agent.harness?.title, place, agent.machine].compactMap { $0 }.joined(
-                    separator: " · ")
-            )
-            .font(.caption).foregroundStyle(Palette.mute)
+            Text(presentation.subtitle)
+                .font(Palette.Typography.metadata)
+                .foregroundStyle(Palette.mute)
         }
     }
 }
