@@ -467,6 +467,15 @@ impl Launcher {
         true
     }
 
+    pub(crate) fn repositories_on<'a>(
+        &'a self,
+        on: &'a Machine,
+    ) -> impl Iterator<Item = &'a Repository> {
+        self.repositories
+            .iter()
+            .filter_map(move |(machine, repo)| (machine == on).then_some(repo))
+    }
+
     pub fn set_repositories(&mut self, on: &Machine, repositories: Vec<Repository>) {
         self.repositories.retain(|(machine, _)| machine != on);
         for repository in repositories {

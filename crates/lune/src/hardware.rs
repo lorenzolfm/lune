@@ -16,9 +16,9 @@ pub const SAMPLES_MAX: usize = 60;
 
 pub const MACHINES_MAX: usize = 64;
 
-pub const LOADED_PERMILLE: u16 = 800;
+const LOADED_PERMILLE: u16 = 800;
 
-pub const OFFLOAD_HEADROOM_PERMILLE: u16 = 100;
+const OFFLOAD_HEADROOM_PERMILLE: u16 = 100;
 
 const _: () = assert!(EVERY.as_secs() >= 1);
 const _: () = assert!(SAMPLES_MAX >= 2);
@@ -40,19 +40,19 @@ pub struct OffloadOffer {
 }
 
 #[must_use]
-pub const fn peak_permille(used: Use) -> u16 {
+const fn peak_permille(used: Use) -> u16 {
     let cpu = used.cpu.get();
     let memory = used.memory.get();
     if cpu >= memory { cpu } else { memory }
 }
 
 #[must_use]
-pub const fn is_loaded(used: Use) -> bool {
+const fn is_loaded(used: Use) -> bool {
     peak_permille(used) >= LOADED_PERMILLE
 }
 
 #[must_use]
-pub fn suggest_offload<'a>(
+fn suggest_offload<'a>(
     target: &Machine,
     target_used: Use,
     peers: impl IntoIterator<Item = (&'a Machine, Use)>,
@@ -63,6 +63,7 @@ pub fn suggest_offload<'a>(
     let target_peak = peak_permille(target_used);
     let suggested = peers
         .into_iter()
+        .take(MACHINES_MAX)
         .filter(|(peer, _)| *peer != target)
         .filter(|(_, used)| {
             let peer_peak = peak_permille(*used);
@@ -78,6 +79,9 @@ pub fn suggest_offload<'a>(
             on: on.clone(),
             used,
         })?;
+    assert_ne!(&suggested.on, target);
+    assert!(!is_loaded(suggested.used));
+    assert!(target_peak - peak_permille(suggested.used) >= OFFLOAD_HEADROOM_PERMILLE);
     Some(OffloadOffer {
         target: target_used,
         suggested,
@@ -249,11 +253,23 @@ impl Poll {
         &self,
         target: &Machine,
         peers: impl IntoIterator<Item = &'a Machine>,
+        now: Instant,
     ) -> Option<OffloadOffer> {
-        let target_used = self.used(target)?;
+        let fresh = |on: &Machine| {
+            let gauge = self.gauges.get(on)?;
+            match gauge.heard {
+                Heard::Read { used, next } if gauge.wanted && now < next => Some(used),
+                _ => None,
+            }
+        };
+        let target_used = fresh(target)?;
+        if !is_loaded(target_used) {
+            return None;
+        }
         let readings = peers
             .into_iter()
-            .filter_map(|peer| self.used(peer).map(|used| (peer, used)));
+            .take(MACHINES_MAX)
+            .filter_map(|peer| fresh(peer).map(|used| (peer, used)));
         suggest_offload(target, target_used, readings)
     }
 }
@@ -496,23 +512,54 @@ mod tests {
         let beta = peer("me@beta");
         let machines = [Machine::Local, alpha.clone(), beta.clone()];
 
-        assert_eq!(poll.suggest_offload(&Machine::Local, &machines), None);
-
-        let _ = poll.ask(&machines, start);
-        let _ = poll.heard(&Machine::Local, Ok(used(850, 400)), start);
-        let _ = poll.heard(&alpha, Err("unreachable".to_owned()), start);
-        assert_eq!(poll.suggest_offload(&Machine::Local, &machines), None);
-
-        let _ = poll.heard(&beta, Ok(used(300, 250)), start);
         assert_eq!(
-            poll.suggest_offload(&Machine::Local, &machines),
+            poll.suggest_offload(&Machine::Local, &machines, start),
+            None
+        );
+
+        assert_eq!(poll.ask(&machines, start).len(), machines.len());
+        assert!(poll.heard(&Machine::Local, Ok(used(850, 400)), start));
+        assert!(!poll.heard(&alpha, Err("unreachable".to_owned()), start));
+        assert_eq!(
+            poll.suggest_offload(&Machine::Local, &machines, start),
+            None
+        );
+
+        assert!(poll.heard(&beta, Ok(used(300, 250)), start));
+        assert_eq!(
+            poll.suggest_offload(&Machine::Local, &machines, start),
             Some(OffloadOffer {
                 target: used(850, 400),
                 suggested: OffloadCandidate {
-                    on: beta,
+                    on: beta.clone(),
                     used: used(300, 250),
                 },
             })
+        );
+
+        let due = start + EVERY;
+        assert!(
+            poll.suggest_offload(&Machine::Local, &machines, due)
+                .is_none()
+        );
+        assert_eq!(poll.ask(&machines, due).len(), machines.len());
+        assert!(poll.heard(&Machine::Local, Ok(used(920, 400)), due));
+        assert_eq!(poll.used(&beta), Some(used(300, 250)));
+        assert!(
+            poll.suggest_offload(&Machine::Local, &machines, due)
+                .is_none()
+        );
+        assert!(poll.heard(&beta, Ok(used(200, 100)), due));
+        assert!(
+            poll.suggest_offload(&Machine::Local, &machines, due)
+                .is_some()
+        );
+        let next = due + EVERY;
+        assert_eq!(poll.ask(&machines, next).len(), 2);
+        assert!(poll.heard(&beta, Ok(used(300, 100)), next));
+        assert!(
+            poll.suggest_offload(&Machine::Local, &machines, next)
+                .is_none()
         );
     }
 }

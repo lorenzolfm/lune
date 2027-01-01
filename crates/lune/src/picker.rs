@@ -3279,7 +3279,7 @@ impl Picker {
             .map_or(&[][..], |shelved| &shelved.projects)
     }
 
-    fn found_on(&self, on: &Machine) -> &[Repository] {
+    pub(crate) fn found_on(&self, on: &Machine) -> &[Repository] {
         match self.lookups.get(on) {
             Some(Lookup::Listed(found)) => &found.repositories,
             Some(Lookup::Asking(_) | Lookup::Failed(_)) | None => &[],

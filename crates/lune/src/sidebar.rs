@@ -6142,6 +6142,50 @@ impl Sidebar {
         });
     }
 
+    #[must_use]
+    pub fn pulls_flow(&self, menu: MenuId) -> bool {
+        self.state()
+            .making
+            .get(&menu)
+            .is_some_and(|active| active.menu.flow_link().is_some())
+    }
+
+    pub fn flow_pull_on(&mut self, menu: MenuId, on: Machine) -> Result<Asking, String> {
+        self.edit(|state| {
+            let worked = state.worked(&on)?;
+            let active = state
+                .making
+                .get_mut(&menu)
+                .ok_or("the flow is no longer pending")?;
+            let (link, wanted) = active
+                .menu
+                .flow_link()
+                .ok_or("the flow link is no longer pending")?;
+            let work = Work::Link(link.clone());
+            if active.making.on() != &on {
+                active.menu.redirect_flow(on.clone());
+                active.making = Making::new(on.clone(), None, active.making.of().to_owned());
+            }
+            assert_eq!(active.menu.context().machine(), &on);
+            assert_eq!(active.making.on(), &on);
+            Ok(Asking {
+                on,
+                work,
+                wanted,
+                worked,
+                others: Vec::new(),
+            })
+        })
+    }
+
+    pub fn cancel_pull(&mut self, menu: MenuId) {
+        self.edit(|state| {
+            state.clear_making_here(menu);
+            state.making.remove(&menu);
+            assert!(!state.making.contains_key(&menu));
+        });
+    }
+
     pub fn finish_making(&mut self, menu: MenuId) -> Option<String> {
         self.edit(|state| state.finish_making(menu))
     }
