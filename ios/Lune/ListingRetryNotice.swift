@@ -43,7 +43,7 @@ enum ListingRetryKind: Equatable {
         precondition(!machine.isEmpty, "machine name must not be empty")
         switch self {
         case .projects:
-            return .projects(machine: machine)
+            return .projects(machine: machine, previousError: previousError)
         case .worktrees(let project):
             return .worktrees(
                 ProjectSeat(machine: machine, project: project.id),
@@ -53,7 +53,7 @@ enum ListingRetryKind: Equatable {
 }
 
 enum ListingRetryTarget: Equatable {
-    case projects(machine: String)
+    case projects(machine: String, previousError: String)
     case worktrees(ProjectSeat, previousError: String)
 }
 
@@ -64,9 +64,10 @@ enum ListingRetryOutcome {
         refresh: HostRefreshOutcome
     ) -> Spoken? {
         switch target {
-        case .projects(let machine):
+        case .projects(let machine, let previousError):
             precondition(!machine.isEmpty, "machine name must not be empty")
-            return resolveProjects(in: model, machine: machine, refresh: refresh)
+            return resolveProjects(
+                in: model, machine: machine, previousError: previousError, refresh: refresh)
         case .worktrees(let seat, let previousError):
             precondition(!seat.machine.isEmpty, "machine name must not be empty")
             return resolveWorktrees(
@@ -77,6 +78,7 @@ enum ListingRetryOutcome {
     private static func resolveProjects(
         in model: Model?,
         machine: String,
+        previousError: String,
         refresh: HostRefreshOutcome
     ) -> Spoken? {
         guard let updated = model?.machines.first(where: { $0.name == machine }) else {
@@ -86,7 +88,9 @@ enum ListingRetryOutcome {
         case .kept:
             return .loadedProjects(on: machine)
         case .unkept(let remaining):
-            guard refresh == .settled, updated.reached.isReached else { return nil }
+            guard refresh == .settled, updated.reached.isReached, remaining == previousError else {
+                return nil
+            }
             return .error(remaining)
         case .untold:
             return nil

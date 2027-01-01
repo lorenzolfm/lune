@@ -27,7 +27,7 @@ struct ProjectView: View {
     var body: some View {
         let project = luned.project(at: seat)
         let machine = luned.model?.machines.first { $0.name == seat.machine }
-        let reached = luned.isMachineReached(seat.machine)
+        let state = ProjectViewState(project: project, machine: machine, seat: seat)
         let hasCachedContent =
             project.map { $0.orchestrator != nil || !$0.holds.worktrees.isEmpty } ?? false
         MoonList {
@@ -38,8 +38,10 @@ struct ProjectView: View {
                         hasCachedContent: hasCachedContent)
                 )
             }
-            if let project {
-                if let machine, let why = project.holds.unlisted {
+            switch state {
+            case .available(let project, let machine):
+                let reached = machine.reached.isReached
+                if let why = project.holds.unlisted {
                     Section {
                         ListingRetryNotice(
                             why: why, machine: machine, kind: .worktrees(project.tag))
@@ -102,15 +104,17 @@ struct ProjectView: View {
                             close: { confirmClose(worktree) })
                     }
                 }
-            } else {
+            case .listingFailed(let why, let machine):
                 Section {
-                    let unavailable = copyText(key: .projectUnavailable)
-                    ContentUnavailableView(
-                        unavailable.summary,
-                        systemImage: "folder.badge.questionmark",
-                        description: Text(
-                            "Lune can’t find this project on \(seat.machine). \(unavailable.hint)")
-                    )
+                    ListingRetryNotice(why: why, machine: machine, kind: .projects)
+                        .id(machine.at.via)
+                }
+            case .away:
+                EmptyView()
+            case .unavailable(let content):
+                Section {
+                    ProjectUnavailableNotice(content: content)
+                        .id(content.refreshTarget)
                 }
             }
         }
@@ -176,7 +180,7 @@ struct ProjectView: View {
         }
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
-        .announce(Self.statusAnnouncement(for: project), surface: surface)
+        .announce(state.statusAnnouncement, surface: surface)
         .announceOfflineMachines(machine.map { [$0] } ?? [], surface: surface)
     }
 }
@@ -317,13 +321,6 @@ extension ProjectView {
 
     static func allowsStartMenu(for project: Project) -> Bool {
         !project.missing
-    }
-
-    static func statusAnnouncement(for project: Project?) -> Spoken? {
-        guard let project else {
-            return Spoken(copyText(key: .projectUnavailable).summary, .high)
-        }
-        return project.holds.unlisted.map(Spoken.error)
     }
 
     static func emptyState(for project: Project, reached: Bool) -> ProjectEmptyState? {

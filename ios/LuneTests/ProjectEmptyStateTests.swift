@@ -1,3 +1,4 @@
+import Accessibility
 import LunePhone
 import Testing
 
@@ -286,6 +287,111 @@ struct WorktreeEmptyStateTests {
             seen: .working,
             views: [],
             flow: flow,
+            tally: Tally(waiting: 0, dots: 0, busy: 0))
+    }
+}
+
+@MainActor
+struct ProjectViewStateTests {
+    private let seat = ProjectSeat(machine: "mac", project: 7)
+
+    @Test func resolvesUnkeptListingFailuresAcrossReachabilityStates() {
+        let reached = makeMachine("mac", reached: .reached, held: .unkept(why: "daemon failed"))
+        let reaching = makeMachine("mac", reached: .reaching, held: .unkept(why: "daemon failed"))
+        let offline = makeMachine(
+            "mac",
+            reached: .unreached(why: Explained("offline"), since: nil),
+            held: .unkept(why: "daemon failed"))
+
+        for machine in [reached, reaching, offline] {
+            let state = ProjectViewState(project: nil, machine: machine, seat: seat)
+            guard case .listingFailed(let why, let failedMachine) = state else {
+                Issue.record("Expected a listing failure")
+                continue
+            }
+            #expect(why == "daemon failed")
+            #expect(sameMachines([failedMachine], [machine]))
+            #expect(state.statusAnnouncement == Spoken.error("daemon failed"))
+        }
+    }
+
+    @Test func resolvesOfflineAndConnectingHostsWithoutFallbackNotice() {
+        let offline = Reached.unreached(why: Explained("offline"), since: nil)
+        let offlineUntold = makeMachine("mac", reached: offline, held: .untold)
+        let offlineKept = makeMachine("mac", reached: offline, held: .kept(projects: []))
+        let reachingUntold = makeMachine("mac", reached: .reaching, held: .untold)
+        let reachingKept = makeMachine("mac", reached: .reaching, held: .kept(projects: []))
+
+        for machine in [offlineUntold, offlineKept, reachingUntold, reachingKept] {
+            let state = ProjectViewState(project: nil, machine: machine, seat: seat)
+            guard case .away = state else {
+                Issue.record("Expected an away state")
+                continue
+            }
+            #expect(state.statusAnnouncement == nil)
+        }
+    }
+
+    @Test func resolvesReachedUntoldHostToProjectListUnavailableWithHostRefresh() {
+        let machine = makeMachine("mac", via: "relay", reached: .reached, held: .untold)
+        let state = ProjectViewState(project: nil, machine: machine, seat: seat)
+
+        guard case .unavailable(let content) = state else {
+            Issue.record("Expected a refreshable notice")
+            return
+        }
+        #expect(content.title == "Project list unavailable")
+        #expect(content.systemImage == "folder.badge.questionmark")
+        #expect(content.description == "mac didn’t send a project list.")
+        #expect(content.refreshTarget == .host(via: "relay"))
+        #expect(state.statusAnnouncement == Spoken("Project list unavailable", .high))
+    }
+
+    @Test func resolvesReachedKeptHostMissingProjectToProjectUnavailableWithHostRefresh() {
+        let unavailable = copyText(key: .projectUnavailable)
+        let machine = makeMachine("mac", via: "relay", reached: .reached, held: .kept(projects: []))
+        let state = ProjectViewState(project: nil, machine: machine, seat: seat)
+
+        guard case .unavailable(let content) = state else {
+            Issue.record("Expected a refreshable notice")
+            return
+        }
+        #expect(content.title == unavailable.summary)
+        #expect(content.systemImage == "folder.badge.questionmark")
+        #expect(content.description == "Lune can’t find this project on mac. \(unavailable.hint)")
+        #expect(content.refreshTarget == .host(via: "relay"))
+        #expect(state.statusAnnouncement == Spoken(unavailable.summary, .high))
+    }
+
+    @Test func resolvesMissingMachineToMachineUnavailableWithGlobalRefresh() {
+        let state = ProjectViewState(project: nil, machine: nil, seat: seat)
+
+        guard case .unavailable(let content) = state else {
+            Issue.record("Expected a refreshable notice")
+            return
+        }
+        #expect(content.title == "mac is unavailable")
+        #expect(content.systemImage == "desktopcomputer.trianglebadge.exclamationmark")
+        #expect(
+            content.description
+                == "The phone no longer shows mac. Refresh to check connected machines.")
+        #expect(content.refreshTarget == .all)
+        #expect(state.statusAnnouncement == Spoken(content.title, .high))
+    }
+
+    private func makeMachine(
+        _ name: String,
+        via: String? = nil,
+        reached: Reached,
+        held: Held
+    ) -> Machine {
+        let routeHost = via ?? name
+        return Machine(
+            name: name,
+            at: At(via: routeHost, on: via == nil ? nil : name),
+            reached: reached,
+            mainOrchestrator: nil,
+            held: held,
             tally: Tally(waiting: 0, dots: 0, busy: 0))
     }
 }
