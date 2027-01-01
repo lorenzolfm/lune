@@ -10,7 +10,7 @@ use luned::mux::own::api;
 use luned::mux::own::frames::{
     self, Cursor, Ending, Frame, Line, Parts, Rows, Scrollback, Shows, Side, Size,
 };
-use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
 use ratatui::layout::{Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
@@ -19,6 +19,7 @@ use unicode_width::UnicodeWidthStr as _;
 
 use crate::copied::Excerpt;
 use crate::moonlight;
+use crate::sweep;
 
 const PLAIN: Style = styled(&frames::Style::PLAIN);
 
@@ -558,7 +559,10 @@ pub(crate) fn tab_spans_capped<'a, T: Copy>(
         let name = printable(name);
         let wanted = tab_columns(&name).min(columns_max);
         let columns = wanted.min(width.saturating_sub(column));
-        if columns == 0 || (!spans.is_empty() && columns < wanted && columns < 2 * TAB_PAD + 1) {
+        if columns == 0 {
+            break;
+        }
+        if !spans.is_empty() && columns < wanted && columns <= 2 * TAB_PAD {
             break;
         }
         let name = fitted(&name, columns.saturating_sub(2 * TAB_PAD));
@@ -608,7 +612,7 @@ pub(crate) fn tab_columns_max<T>(tabs: &[(T, &str)], width: u16) -> u16 {
 
 fn fitted(text: &str, room: u16) -> String {
     let room = usize::from(room);
-    if text.width() <= room {
+    if sweep::cells(text) <= room {
         return text.to_owned();
     }
     let ellipsis = room >= 2;
@@ -617,19 +621,22 @@ fn fitted(text: &str, room: u16) -> String {
     let mut kept: String = text
         .graphemes(true)
         .take_while(|shown| {
-            taken += shown.width();
+            taken += usize::from(shown.cell_width());
             taken <= budget
         })
         .collect();
     if ellipsis {
         kept.push('…');
     }
-    assert!(kept.width() <= room, "a tab's name fits between its pads");
+    assert!(
+        sweep::cells(&kept) <= room,
+        "a tab's name fits between its pads"
+    );
     kept
 }
 
-fn tab_columns(name: &str) -> u16 {
-    u16::try_from(name.width())
+pub(crate) fn tab_columns(name: &str) -> u16 {
+    u16::try_from(sweep::cells(name))
         .unwrap_or(u16::MAX)
         .saturating_add(2 * TAB_PAD)
 }
@@ -657,7 +664,10 @@ fn paint_tab(buffer: &mut Buffer, tab: Rect, name: &str, current: bool, colour: 
     let style = tab_style(current, colour);
     let width = usize::from(tab.width);
     buffer.set_stringn(tab.x, tab.y, " ".repeat(width), width, style);
-    buffer.set_stringn(tab.x + TAB_PAD.min(tab.width), tab.y, name, width, style);
+    let room = tab.width.saturating_sub(2 * TAB_PAD);
+    if room > 0 {
+        buffer.set_stringn(tab.x + TAB_PAD, tab.y, name, usize::from(room), style);
+    }
     if current && tab.width >= 3 {
         let cap = Style::new().fg(colour).bg(Color::Reset);
         buffer.set_string(tab.left(), tab.y, PILL_LEFT, cap);
@@ -2381,6 +2391,25 @@ mod tests {
         assert_eq!(fitted("auth-token-retry", 0), "");
         assert_eq!(fitted("日a", 2), "…");
         assert_eq!(fitted("日本語", 5), "日本…");
+    }
+
+    #[test]
+    fn tab_names_fit_the_cells_the_buffer_paints() {
+        for name in ["لالالالا", "ｶﾞｶﾞｶﾞｶﾞ"] {
+            let spans = tab_spans_capped([(1, name)], 20, u16::MAX);
+            let area = Rect::new(0, 0, 20, 1);
+            let mut buffer = Buffer::empty(area);
+            draw_tab_spans(&mut buffer, area, &spans, 1, moonlight::GREEN);
+            assert_eq!(spans[0].columns, 8 + 2 * TAB_PAD);
+            assert_eq!(buffer[(10, 0)].symbol(), " ");
+            assert_eq!(buffer[(11, 0)].symbol(), PILL_RIGHT);
+            assert_eq!(buffer[(12, 0)].symbol(), " ");
+            let clipped = tab_spans_capped([(1, name)], 9, u16::MAX);
+            draw_tab_spans(&mut buffer, area, &clipped, 1, moonlight::GREEN);
+            assert_eq!(buffer[(6, 0)].symbol(), "…");
+            assert_eq!(buffer[(7, 0)].symbol(), " ");
+            assert_eq!(buffer[(8, 0)].symbol(), PILL_RIGHT);
+        }
     }
 
     #[test]
