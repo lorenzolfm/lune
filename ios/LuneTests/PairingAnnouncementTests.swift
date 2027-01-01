@@ -1,7 +1,9 @@
 import Accessibility
 import Foundation
 import LunePhone
+import SwiftUI
 import Testing
+import UIKit
 
 @testable import Lune
 
@@ -186,6 +188,24 @@ struct PairingAnnouncementTests {
             #expect(
                 posted == [Spoken.pairingMachine, Spoken.pairedMachine("desktop.tail1.ts.net")])
         }
+    }
+
+    @Test func pairingProgressOverlayFitsWithinNarrowWidthAcrossDynamicType() {
+        let bounds = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let standardHost = UIHostingController(
+            rootView: PairingProgressOverlay().dynamicTypeSize(.large))
+        let accessibilityHost = UIHostingController(
+            rootView: PairingProgressOverlay().dynamicTypeSize(.accessibility5))
+
+        let standardSize = standardHost.sizeThatFits(in: bounds)
+        let accessibilitySize = accessibilityHost.sizeThatFits(in: bounds)
+
+        #expect(standardSize.width > 0)
+        #expect(standardSize.height > 0)
+        #expect(standardSize.width <= bounds.width)
+        #expect(accessibilitySize.width > 0)
+        #expect(accessibilitySize.width <= bounds.width)
+        #expect(accessibilitySize.height > standardSize.height)
     }
 
     private func waitUntil(_ condition: @MainActor () -> Bool) async {

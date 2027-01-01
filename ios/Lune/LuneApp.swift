@@ -146,9 +146,14 @@ private struct MainTabs: View {
             machines = false
             chats.full = false
         }
-        .overlay(alignment: .top) {
+        .safeAreaInset(edge: .top, spacing: 0) {
             if pairing.isPairing && !machines {
                 PairingProgressOverlay()
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                    .background(Palette.ink)
             }
         }
         .sheet(isPresented: $asking) {
@@ -264,22 +269,31 @@ private struct UsageTab: View {
     }
 }
 
-private struct PairingProgressOverlay: View {
+struct PairingProgressOverlay: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
+        let shape = PillShape(for: dynamicTypeSize)
         HStack(spacing: 8) {
             DecorativeSpinner(controlSize: .small)
             Text("Pairing…")
                 .font(Palette.Typography.rowSubtitle.weight(.medium))
                 .foregroundStyle(Palette.text)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Palette.surface, in: Capsule())
+        .background(Palette.surface, in: shape.anyShape)
         .overlay {
-            Capsule()
-                .strokeBorder(Palette.border, lineWidth: 1)
+            switch shape {
+            case .capsule:
+                Capsule()
+                    .strokeBorder(Palette.border, lineWidth: 1)
+            case .roundedRectangle:
+                RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius)
+                    .strokeBorder(Palette.border, lineWidth: 1)
+            }
         }
-        .padding(.top, 8)
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
     }
