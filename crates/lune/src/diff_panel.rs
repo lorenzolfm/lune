@@ -18,6 +18,7 @@ use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::said::Said;
 use luned::keys::SingleKeyShortcuts;
 use luned::log;
+use luned::source_control::StageChange;
 use notify::{EventKind, PathsMut, RecursiveMode, Watcher};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -38,7 +39,9 @@ use crate::review_findings::{
     sanitize_display, wrap_box_text,
 };
 use crate::sidebar::ACCENT;
-use crate::source_control_drawer::{DrawerAction, SourceControlAsk, SourceControlDrawer};
+use crate::source_control_drawer::{
+    DrawerAction, DrawerFooterState, SourceControlAsk, SourceControlDrawer,
+};
 
 pub const PANEL_WIDTH_MAX: u16 = 96;
 
@@ -1637,14 +1640,20 @@ impl DiffPanel {
                 if !body.is_empty() {
                     draw_message(buffer, body, "reading changes…", moonlight::MUTE);
                 }
-                FooterMode::Normal { has_comments }
+                FooterMode::Idle {
+                    has_comments,
+                    retry: false,
+                }
             }
             PanelState::Failed { why, .. } => {
                 draw_status_header(buffer, header, &self.label, "failed", moonlight::RED);
                 if !body.is_empty() {
                     draw_message(buffer, body, why, moonlight::RED);
                 }
-                FooterMode::Failed
+                FooterMode::Idle {
+                    has_comments,
+                    retry: true,
+                }
             }
             PanelState::Loaded(loaded) => {
                 draw_loaded_header(
@@ -1659,12 +1668,15 @@ impl DiffPanel {
                 if let Some((banner_area, why)) = banner {
                     draw_stale_banner(buffer, banner_area, why, shortcuts);
                 }
-                let is_selecting = match &mut loaded.content {
+                match &mut loaded.content {
                     LoadedContent::Empty => {
                         if !content_body.is_empty() {
                             draw_empty_diff(buffer, content_body, &loaded.diff);
                         }
-                        false
+                        FooterMode::Idle {
+                            has_comments,
+                            retry: loaded.stale.is_some(),
+                        }
                     }
                     LoadedContent::Populated(rows) => {
                         let comments = comment_cache.expect("comment cache initialized");
@@ -1686,15 +1698,14 @@ impl DiffPanel {
                                 crate::cursor::navigation_on_row(buffer, content_body, y)
                             });
                         }
-                        rows.is_selecting()
+                        if rows.is_selecting() {
+                            FooterMode::Selecting
+                        } else if loaded.stale.is_some() {
+                            FooterMode::Stale { has_comments }
+                        } else {
+                            FooterMode::Normal { has_comments }
+                        }
                     }
-                };
-                if is_selecting {
-                    FooterMode::Selecting
-                } else if loaded.stale.is_some() {
-                    FooterMode::Stale { has_comments }
-                } else {
-                    FooterMode::Normal { has_comments }
                 }
             }
         };
@@ -1706,7 +1717,7 @@ impl DiffPanel {
         }
         if has_footer {
             let effective_footer = if self.source_control.is_open() {
-                FooterMode::SourceControl
+                FooterMode::SourceControl(self.source_control.footer_state())
             } else {
                 footer_mode
             };
@@ -2348,8 +2359,8 @@ fn draw_status_header(buffer: &mut Buffer, area: Rect, label: &Said, status: &st
 #[derive(Clone, Copy)]
 enum FooterMode {
     Selecting,
-    Failed,
-    SourceControl,
+    SourceControl(DrawerFooterState),
+    Idle { has_comments: bool, retry: bool },
     Stale { has_comments: bool },
     Normal { has_comments: bool },
 }
@@ -2697,7 +2708,10 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode, shortcuts: Sin
             ],
             moonlight::MAUVE,
         ),
-        FooterMode::Failed => (
+        FooterMode::Idle {
+            has_comments: false,
+            retry: true,
+        } => (
             &[
                 " s git · r retry · D/Esc close",
                 " s git · r retry · Esc",
@@ -2707,16 +2721,106 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode, shortcuts: Sin
             ],
             moonlight::MUTE,
         ),
-        FooterMode::SourceControl => (
+        FooterMode::SourceControl(DrawerFooterState::ReloadOnly) => (
             &[
-                " Enter stage · a all · U unstage all · c commit · A amend · p push · P PR · r retry · Esc close",
-                " Enter stage · a all · U unstage all · c commit · A amend · p push · P PR · s/Esc close",
-                " Enter stage · c commit · p push · P PR · r retry · s/Esc close",
-                " Enter stage · c commit · p push · P PR · s/Esc close",
-                " c commit · p push · P PR · r retry · Esc",
-                " c commit · p push · P PR · Esc",
+                " r reload · s/Esc close",
+                " r reload · Esc",
+                " Esc close",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::SourceControl(DrawerFooterState::Failed) => (
+            &[
+                " r retry · s/Esc close",
                 " r retry · Esc",
                 " Esc close",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::SourceControl(DrawerFooterState::Clean) => (
+            &[
+                " A amend · p push · P PR · r reload · s/Esc close",
+                " p push · P PR · r reload · s/Esc close",
+                " p push · P PR · r reload · Esc",
+                " r reload · s/Esc close",
+                " r reload · Esc",
+                " Esc close",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::SourceControl(DrawerFooterState::Populated(StageChange::Stage)) => (
+            &[
+                " Enter stage · a all · U unstage · c commit · A amend · p push · P PR · r reload · s/Esc close",
+                " Enter stage · c commit · A amend · p push · P PR · r reload · s/Esc close",
+                " Enter stage · c commit · p push · P PR · r reload · s/Esc close",
+                " Enter stage · c commit · p push · P PR · s/Esc close",
+                " c commit · p push · P PR · r reload · Esc",
+                " c commit · p push · P PR · Esc",
+                " r reload · s/Esc close",
+                " r reload · Esc",
+                " Esc close",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::SourceControl(DrawerFooterState::Populated(StageChange::Unstage)) => (
+            &[
+                " Enter unstage · a all · U unstage all · c commit · A amend · p push · P PR · r reload · s/Esc",
+                " Enter unstage · c commit · A amend · p push · P PR · r reload · s/Esc close",
+                " Enter unstage · c commit · p push · P PR · r reload · s/Esc close",
+                " Enter unstage · c commit · p push · P PR · s/Esc close",
+                " c commit · p push · P PR · r reload · Esc",
+                " c commit · p push · P PR · Esc",
+                " r reload · s/Esc close",
+                " r reload · Esc",
+                " Esc close",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::Idle {
+            has_comments: true,
+            retry: true,
+        } => (
+            &[
+                " C list · S send · s git · r retry · D/Esc close",
+                " C list · S send · s git · r retry · Esc",
+                " C list · S send · r retry · Esc",
+                " C list · S send · Esc",
+                " r retry · Esc",
+                " r · Esc",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::Idle {
+            has_comments: true,
+            retry: false,
+        } => (
+            &[
+                " C list · S send · s git · r reload · D/Esc close",
+                " C list · S send · s git · r reload · Esc",
+                " C list · S send · r reload · Esc",
+                " C list · S send · Esc",
+                " r reload · Esc",
+                " r · Esc",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::Idle {
+            has_comments: false,
+            retry: false,
+        } => (
+            &[
+                " s git · r reload · D/Esc close",
+                " s git · r reload · Esc",
+                " r reload · Esc",
+                " r · Esc",
+                " Esc",
             ],
             moonlight::MUTE,
         ),
@@ -4172,9 +4276,11 @@ mod tests {
     use super::*;
     use crate::folder_watch::simulated::{Answer, Simulated};
     use crate::review_findings::COMMENT_DELETED_NOTICE;
+    use crate::source_control_drawer::SourceControlAnswer;
     use crossterm::event::KeyModifiers;
     use lune_protocol::diff::ReadDiff;
     use lune_protocol::said::Said;
+    use luned::source_control::{FileState, WorktreeFile, WorktreeStatus};
     use notify::event::{CreateKind, ModifyKind, RemoveKind};
 
     fn said(text: &str) -> Said {
@@ -6398,6 +6504,17 @@ new mode 100755\n";
         );
     }
 
+    fn drawer_status(files: Vec<WorktreeFile>) -> SourceControlAnswer {
+        SourceControlAnswer::Status(Ok(WorktreeStatus {
+            branch: Some("feat".to_owned()),
+            base_branch: Some("main".to_owned()),
+            upstream: None,
+            files,
+            in_progress: None,
+            head_message: None,
+        }))
+    }
+
     #[test]
     fn footer_hints_surface_source_control_and_retry_across_widths() {
         let mut panel = DiffPanel::loading(said("feat"));
@@ -6431,23 +6548,56 @@ new mode 100755\n";
             panel.key(&key(KeyCode::Char('s'))),
             DiffPanelAction::SourceControl(SourceControlAsk::Status)
         );
+        let (_, drawer_loading) = render_lines(&mut panel, PANEL_WIDTH_MAX, 16);
+        assert!(
+            drawer_loading[15].contains("r reload · s/Esc close"),
+            "{}",
+            drawer_loading[15]
+        );
+        assert!(
+            !drawer_loading[15].contains("Enter stage"),
+            "{}",
+            drawer_loading[15]
+        );
+
+        let status = drawer_status(vec![WorktreeFile {
+            path: "crates/alpha/src/first.rs".to_owned(),
+            state: FileState::Unstaged,
+        }]);
+        assert!(!panel.source_control_mut().answered(status));
         let (_, drawer_wide) = render_lines(&mut panel, PANEL_WIDTH_MAX, 16);
-        for hint in ["a all", "U unstage all", "A amend", "r retry", "Esc close"] {
+        for hint in [
+            "Enter stage",
+            "a all",
+            "U unstage",
+            "c commit",
+            "A amend",
+            "p push",
+            "P PR",
+            "r reload",
+            "s/Esc close",
+        ] {
             assert!(drawer_wide[15].contains(hint), "{}", drawer_wide[15]);
         }
-        for (width, hint) in [(90, "A amend"), (56, "Enter stage"), (34, "c commit")] {
+        assert!(
+            !drawer_wide[15].contains("U unstage all"),
+            "{}",
+            drawer_wide[15]
+        );
+        assert!(!drawer_wide[15].contains("r retry"), "{}", drawer_wide[15]);
+        for (width, hint) in [
+            (84, "A amend"),
+            (56, "Enter stage"),
+            (44, "r reload"),
+            (34, "c commit"),
+            (24, "r reload · s/Esc close"),
+        ] {
             let (_, drawer) = render_lines(&mut panel, width, 16);
             assert!(drawer[15].contains(hint), "{width}: {}", drawer[15]);
         }
-        let (_, drawer_medium) = render_lines(&mut panel, 50, 16);
-        assert!(
-            drawer_medium[15].contains("r retry"),
-            "{}",
-            drawer_medium[15]
-        );
         let (_, drawer_compact) = render_lines(&mut panel, 18, 16);
         assert!(
-            drawer_compact[15].contains("r retry"),
+            drawer_compact[15].contains("r reload · Esc"),
             "{}",
             drawer_compact[15]
         );
@@ -6456,6 +6606,250 @@ new mode 100755\n";
             drawer_narrow[15].contains("Esc close"),
             "{}",
             drawer_narrow[15]
+        );
+    }
+
+    fn render_footer_with(
+        panel: &mut DiffPanel,
+        width: u16,
+        shortcuts: SingleKeyShortcuts,
+    ) -> String {
+        let area = Rect::new(0, 0, width, 16);
+        let mut buffer = Buffer::empty(area);
+        panel.draw(&mut buffer, area, shortcuts, false);
+        (0..width).map(|x| buffer[(x, 15)].symbol()).collect()
+    }
+
+    #[test]
+    fn drawer_footer_follows_pending_actions_and_the_selected_file() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('s'))),
+            DiffPanelAction::SourceControl(SourceControlAsk::Status)
+        );
+        let file = |state| WorktreeFile {
+            path: "file".to_owned(),
+            state,
+        };
+        let status = drawer_status(vec![file(FileState::PartlyStaged)]);
+        assert!(!panel.source_control_mut().answered(status));
+        let footer = |panel: &mut DiffPanel, shortcuts| {
+            render_footer_with(panel, PANEL_WIDTH_MAX, shortcuts)
+        };
+        let enabled = SingleKeyShortcuts::Enabled;
+        assert!(footer(&mut panel, enabled).contains("Enter stage"));
+        let enter = key(KeyCode::Enter);
+        assert!(matches!(
+            panel.key(&enter),
+            DiffPanelAction::SourceControl(SourceControlAsk::Stage {
+                change: StageChange::Stage,
+                ..
+            })
+        ));
+        assert_eq!(panel.key(&enter), DiffPanelAction::None);
+        assert_eq!(
+            footer(&mut panel, enabled).trim_end(),
+            "│ r reload · s/Esc close"
+        );
+        assert_eq!(
+            footer(&mut panel, SingleKeyShortcuts::Disabled).trim_end(),
+            "│ Esc close"
+        );
+        let staged = SourceControlAnswer::Staged(Ok(vec![file(FileState::Staged)]));
+        assert!(!panel.source_control_mut().answered(staged));
+        let wide = footer(&mut panel, enabled);
+        assert!(wide.contains("U unstage all"), "{wide}");
+        assert!(wide.trim_end().ends_with("s/Esc"), "{wide}");
+        for mode in [
+            enabled,
+            SingleKeyShortcuts::Alt,
+            SingleKeyShortcuts::Disabled,
+        ] {
+            let shown = footer(&mut panel, mode);
+            assert!(shown.contains("Enter unstage"), "{shown}");
+        }
+        assert!(matches!(
+            panel.key(&enter),
+            DiffPanelAction::SourceControl(SourceControlAsk::Stage {
+                change: StageChange::Unstage,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn failed_refresh_of_cached_drawer_status_offers_retry() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        let read = DiffPanelAction::SourceControl(SourceControlAsk::Status);
+        assert_eq!(panel.key(&key(KeyCode::Char('s'))), read);
+        assert!(
+            !panel
+                .source_control_mut()
+                .answered(drawer_status(Vec::new()))
+        );
+        assert_eq!(panel.key(&key(KeyCode::Char('r'))), read);
+        assert!(
+            !panel
+                .source_control_mut()
+                .answered(SourceControlAnswer::Status(Err("offline".to_owned())))
+        );
+        let retry = render_footer_with(&mut panel, 96, SingleKeyShortcuts::Alt);
+        assert_eq!(retry.trim_end(), "│ Alt R retry · Alt s/Esc close");
+        assert_eq!(panel.key(&key(KeyCode::Char('r'))), read);
+        assert!(
+            !panel
+                .source_control_mut()
+                .answered(drawer_status(Vec::new()))
+        );
+        assert!(
+            render_footer_with(&mut panel, 96, SingleKeyShortcuts::Enabled).contains("r reload")
+        );
+    }
+
+    #[test]
+    fn idle_and_drawer_footers_gate_hints_by_state_across_panel_widths() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        for width in [24, 44, 84, 96] {
+            let footer = render_footer_with(&mut panel, width, SingleKeyShortcuts::Enabled);
+            assert!(footer.contains("s git"), "{width}: {footer}");
+            assert!(footer.contains("r reload"), "{width}: {footer}");
+            for dead in ["j/k", "v sel", "c note", "Enter fold", "n/N"] {
+                assert!(!footer.contains(dead), "{width}: {footer}");
+            }
+        }
+        assert_eq!(
+            render_footer_with(&mut panel, 24, SingleKeyShortcuts::Enabled),
+            "│ s git · r reload · Esc"
+        );
+        assert_eq!(
+            render_footer_with(&mut panel, 44, SingleKeyShortcuts::Enabled).trim_end(),
+            "│ s git · r reload · D/Esc close"
+        );
+        let disabled_loading = render_footer_with(&mut panel, 44, SingleKeyShortcuts::Disabled);
+        assert_eq!(disabled_loading.trim_end(), "│ Esc close");
+
+        let rev1 = NonZeroU64::new(1).unwrap();
+        let rev2 = NonZeroU64::new(2).unwrap();
+        let rev3 = NonZeroU64::new(3).unwrap();
+        let rev4 = NonZeroU64::new(4).unwrap();
+
+        assert!(panel.loaded(Ok(loaded_from(b"")), rev1));
+        for width in [24, 44, 84, 96] {
+            let footer = render_footer_with(&mut panel, width, SingleKeyShortcuts::Enabled);
+            assert!(footer.contains("s git"), "{width}: {footer}");
+            assert!(footer.contains("r reload"), "{width}: {footer}");
+            for dead in ["j/k", "v sel", "c note", "Enter fold", "n/N"] {
+                assert!(!footer.contains(dead), "{width}: {footer}");
+            }
+        }
+
+        assert!(panel.loaded(Err("refresh timed out".to_owned()), rev2));
+        for width in [24, 44, 84, 96] {
+            let footer = render_footer_with(&mut panel, width, SingleKeyShortcuts::Enabled);
+            assert!(footer.contains("s git"), "{width}: {footer}");
+            assert!(footer.contains("r retry"), "{width}: {footer}");
+            for dead in ["j/k", "v sel", "c note", "Enter fold", "n/N"] {
+                assert!(!footer.contains(dead), "{width}: {footer}");
+            }
+        }
+
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), rev3));
+        let _ = render_footer_with(&mut panel, 84, SingleKeyShortcuts::Enabled);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('c'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('x'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            DiffPanelAction::None
+        );
+        assert_eq!(panel.comments().len(), 1);
+
+        let mut reopened = DiffPanel::loading(said("feat"));
+        reopened.set_comments(panel.comments().clone());
+        assert!(
+            render_footer_with(&mut reopened, 84, SingleKeyShortcuts::Enabled)
+                .contains("C list · S send")
+        );
+        assert!(reopened.loaded(Err("offline".to_owned()), rev1));
+        let failed = render_footer_with(&mut reopened, 84, SingleKeyShortcuts::Enabled);
+        assert!(
+            failed.contains("C list · S send · s git · r retry"),
+            "{failed}"
+        );
+
+        assert!(panel.loaded(Ok(loaded_from(b"")), rev4));
+        let empty_with_notes = render_footer_with(&mut panel, 84, SingleKeyShortcuts::Enabled);
+        for hint in ["C list", "S send", "s git", "r reload", "D/Esc close"] {
+            assert!(empty_with_notes.contains(hint), "{empty_with_notes}");
+        }
+        assert!(!empty_with_notes.contains("j/k"), "{empty_with_notes}");
+
+        let rev5 = NonZeroU64::new(5).unwrap();
+        assert!(panel.loaded(Err("stale empty".to_owned()), rev5));
+        let stale_empty_with_notes =
+            render_footer_with(&mut panel, 84, SingleKeyShortcuts::Enabled);
+        for hint in ["C list", "S send", "s git", "r retry", "D/Esc close"] {
+            assert!(
+                stale_empty_with_notes.contains(hint),
+                "{stale_empty_with_notes}"
+            );
+        }
+        assert!(
+            !stale_empty_with_notes.contains("j/k"),
+            "{stale_empty_with_notes}"
+        );
+
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('s'))),
+            DiffPanelAction::SourceControl(SourceControlAsk::Status)
+        );
+        assert!(
+            !panel
+                .source_control_mut()
+                .answered(SourceControlAnswer::Status(Err(
+                    "not a git repository".to_owned()
+                )))
+        );
+        for width in [24, 44, 84, 96] {
+            let footer = render_footer_with(&mut panel, width, SingleKeyShortcuts::Enabled);
+            assert_eq!(footer.trim_end(), "│ r retry · s/Esc close", "{width}");
+        }
+        assert_eq!(
+            render_footer_with(&mut panel, 44, SingleKeyShortcuts::Disabled).trim_end(),
+            "│ Esc close"
+        );
+
+        assert!(
+            !panel
+                .source_control_mut()
+                .answered(drawer_status(Vec::new()))
+        );
+        assert_eq!(
+            render_footer_with(&mut panel, 24, SingleKeyShortcuts::Enabled),
+            "│ r reload · s/Esc close"
+        );
+        assert_eq!(
+            render_footer_with(&mut panel, 44, SingleKeyShortcuts::Enabled).trim_end(),
+            "│ p push · P PR · r reload · s/Esc close"
+        );
+        assert_eq!(
+            render_footer_with(&mut panel, 84, SingleKeyShortcuts::Enabled).trim_end(),
+            "│ A amend · p push · P PR · r reload · s/Esc close"
+        );
+        assert_eq!(
+            render_footer_with(&mut panel, 96, SingleKeyShortcuts::Enabled).trim_end(),
+            "│ A amend · p push · P PR · r reload · s/Esc close"
+        );
+        for width in [24, 44, 84, 96] {
+            let footer = render_footer_with(&mut panel, width, SingleKeyShortcuts::Enabled);
+            for dead in ["Enter stage", "a all", "U unstage", "c commit"] {
+                assert!(!footer.contains(dead), "{width}: {footer}");
+            }
+        }
+        assert_eq!(
+            render_footer_with(&mut panel, 44, SingleKeyShortcuts::Disabled).trim_end(),
+            "│ Esc close"
         );
     }
 
