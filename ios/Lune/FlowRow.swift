@@ -1,9 +1,9 @@
+import Foundation
 import LunePhone
 import SwiftUI
 
 struct FlowRow: View {
     let entry: FlowEntry
-    let now: Date
     let busy: Bool
     let perform: (FlowControl, Harness?) -> Void
     let onEditHold: () -> Void
@@ -97,16 +97,7 @@ struct FlowRow: View {
                 if busy {
                     InlineBusyLabel("Updating…")
                 } else if let since = flow.since {
-                    let age = Duration.seconds(max(0, now.timeIntervalSince(since)))
-                    Text(
-                        age,
-                        format: .units(
-                            allowed: [.days, .hours, .minutes], width: .abbreviated,
-                            maximumUnitCount: 2, fractionalPart: .hide(rounded: .down))
-                    )
-                    .font(Palette.Typography.metadata)
-                    .foregroundStyle(Palette.mute)
-                    .monospacedDigit()
+                    FlowAgeLabel(since: since)
                 }
             }
             HStack(spacing: 7) {
@@ -145,6 +136,25 @@ struct FlowRow: View {
             Text(entry.placeLine)
                 .font(Palette.Typography.metadata)
                 .foregroundStyle(Palette.mute)
+        }
+    }
+}
+
+private struct FlowAgeLabel: View {
+    let since: Date
+
+    var body: some View {
+        TimelineView(.everyMinute) { clock in
+            let age = Duration.seconds(max(0, clock.date.timeIntervalSince(since)))
+            Text(
+                age,
+                format: .units(
+                    allowed: [.days, .hours, .minutes], width: .abbreviated,
+                    maximumUnitCount: 2, fractionalPart: .hide(rounded: .down))
+            )
+            .font(Palette.Typography.metadata)
+            .foregroundStyle(Palette.mute)
+            .monospacedDigit()
         }
     }
 }
