@@ -1,7 +1,6 @@
 import Accessibility
 import Foundation
 import LunePhone
-import SwiftUI
 import Testing
 
 @testable import Lune
@@ -26,7 +25,7 @@ struct OvernightQueueTests {
                 orders: orders, admission: admission ?? .open(limits: limits), notices: notices))
     }
 
-    private func order(
+    func order(
         _ state: OvernightOrderState, issueUrl: String = "https://github.com/o/r/issues/7"
     ) -> OvernightOrder {
         OvernightOrder(
@@ -123,83 +122,6 @@ struct OvernightQueueTests {
         #expect(!removable.hasEnabledMenuActions(reached: false, busy: true))
         let starting = order(.starting, issueUrl: unlinked)
         #expect(!starting.hasEnabledMenuActions(reached: true, busy: false))
-    }
-
-    @Test func coordinatorRejectsRemoveAndPruneWhenHostIsOffline() async throws {
-        let offline = Reached.unreached(why: Explained("offline"), since: nil)
-        try await withLuned(
-            watching: "other", machines: [emptyMachine("nixos", reached: offline)]
-        ) { luned in
-            let coordinator = OvernightQueueCoordinator()
-            var failures: [String] = []
-            var sensory: [SensoryFeedback] = []
-            let feedback = FlowControlFeedback(
-                announcements: AnnouncementBus(),
-                onSensory: { sensory.append($0) },
-                onFailure: { failures.append($0) }
-            )
-            let order = OvernightOrder(
-                issueUrl: "https://github.com/o/r/issues/7",
-                repository: "o/r",
-                issueNumber: 7,
-                night: "2026-06-01",
-                state: .queued
-            )
-
-            coordinator.remove(order, on: "nixos", in: luned, feedback: feedback)
-            coordinator.prune(on: "nixos", in: luned, feedback: feedback)
-
-            #expect(failures.count == 2)
-            #expect(failures.allSatisfy { $0.contains("nixos is offline") })
-            #expect(sensory == [.error, .error])
-            #expect(coordinator.busyOrders.isEmpty)
-            #expect(coordinator.pruningMachines.isEmpty)
-            #expect(coordinator.errors["nixos"] == nil)
-        }
-    }
-
-    @Test func coordinatorFiresWarningHapticWhenStartingRemoveAndPrune() async throws {
-        try await withLuned(
-            watching: "other", machines: [emptyMachine("nixos", reached: .reached)]
-        ) { luned in
-            let coordinator = OvernightQueueCoordinator()
-            let bus = AnnouncementBus(deliver: { _ in })
-            var removeSensory: [SensoryFeedback] = []
-            var pruneSensory: [SensoryFeedback] = []
-
-            coordinator.remove(
-                order(.queued),
-                on: "nixos",
-                in: luned,
-                feedback: FlowControlFeedback(
-                    announcements: bus,
-                    onSensory: { removeSensory.append($0) },
-                    onFailure: { _ in }
-                )
-            )
-            for _ in 0..<500 where !coordinator.busyOrders.isEmpty {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            #expect(coordinator.busyOrders.isEmpty)
-            #expect(removeSensory.first == .warning)
-            #expect(removeSensory == [.warning, .error])
-
-            coordinator.prune(
-                on: "nixos",
-                in: luned,
-                feedback: FlowControlFeedback(
-                    announcements: bus,
-                    onSensory: { pruneSensory.append($0) },
-                    onFailure: { _ in }
-                )
-            )
-            for _ in 0..<500 where !coordinator.pruningMachines.isEmpty {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            #expect(coordinator.pruningMachines.isEmpty)
-            #expect(pruneSensory.first == .warning)
-            #expect(pruneSensory == [.warning, .error])
-        }
     }
 
     @Test func coordinatorSkipsForcedReloadAfterFailureWhenHostIsUnreachable() async throws {
