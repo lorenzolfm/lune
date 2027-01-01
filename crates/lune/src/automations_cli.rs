@@ -93,7 +93,7 @@ pub struct ScheduleAndSessionArgs {
     #[arg(
         long,
         value_name = "HH:MM",
-        help = "Time of day for preset schedules (default 09:00)"
+        help = "Time for --preset (default 09:00). Hourly uses only the minute (default 00)"
     )]
     at: Option<String>,
     #[arg(
@@ -1426,7 +1426,14 @@ pub fn run_status_label(raw: i32) -> &'static str {
 mod tests {
     use super::*;
     use clap::Parser;
+    use clap::error::ErrorKind;
     use luned::api;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        action: Action,
+    }
 
     #[test]
     fn builds_preset_cron_and_once_schedules() {
@@ -1571,12 +1578,6 @@ mod tests {
 
     #[test]
     fn edit_clear_flags_conflict_with_set_flags_and_remove_accepts_yes() {
-        #[derive(Parser)]
-        struct TestCli {
-            #[command(subcommand)]
-            action: Action,
-        }
-
         let parsed = TestCli::try_parse_from([
             "automations",
             "edit",
@@ -1705,47 +1706,30 @@ mod tests {
             })) if target == "daily"
         ));
 
-        assert!(
-            crate::Cli::try_parse_from([
-                "lune",
-                "automations",
-                "show",
-                "daily",
-                "--full",
-                "--json"
-            ])
-            .is_err()
-        );
-        assert!(
-            crate::Cli::try_parse_from([
-                "lune",
-                "automations",
-                "runs",
-                "daily",
-                "--full",
-                "--json"
-            ])
-            .is_err()
-        );
+        for action in ["show", "runs"] {
+            let args = ["lune", "automations", action, "daily", "--full", "--json"];
+            let error = crate::Cli::try_parse_from(args)
+                .err()
+                .expect("--full conflicts with --json");
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
     }
 
-    #[test]
-    fn flattened_schedule_session_and_remote_flags_parse_and_conflict() {
-        #[derive(Parser)]
-        struct TestCli {
-            #[command(subcommand)]
-            action: Action,
-        }
+    const CREATE: &[&str] = &[
+        "automations",
+        "create",
+        "--name",
+        "daily",
+        "--project",
+        "/repo",
+        "--prompt",
+        "check",
+    ];
+    const EDIT: &[&str] = &["automations", "edit", "daily"];
 
-        let created = TestCli::try_parse_from([
-            "automations",
-            "create",
-            "--name",
-            "daily",
-            "--project",
-            "/repo",
-            "--prompt",
-            "check",
+    #[test]
+    fn create_and_edit_parse_schedule_and_session_flags() {
+        let created = TestCli::try_parse_from(CREATE.iter().copied().chain([
             "--preset",
             "daily",
             "--at",
@@ -1755,9 +1739,7 @@ mod tests {
             "--reuse-session",
             "--missed-run-grace-minutes",
             "20",
-            "--on",
-            "build-box",
-        ])
+        ]))
         .unwrap();
         assert!(matches!(
             created.action,
@@ -1772,21 +1754,15 @@ mod tests {
                     fresh_session: false,
                     missed_run_grace_minutes: Some(20),
                 },
-                remote: RemoteArg { on: Some(ref on) },
                 ..
-            } if at == "09:00" && on.to_string() == "build-box"
+            } if at == "09:00"
         ));
 
-        let edited = TestCli::try_parse_from([
-            "automations",
-            "edit",
-            "daily",
+        let edited = TestCli::try_parse_from(EDIT.iter().copied().chain([
             "--cron",
             "*/15 * * * *",
             "--fresh-session",
-            "--on",
-            "build-box",
-        ])
+        ]))
         .unwrap();
         assert!(matches!(
             edited.action,
@@ -1801,62 +1777,80 @@ mod tests {
                     fresh_session: true,
                     missed_run_grace_minutes: None,
                 },
-                remote: RemoteArg { on: Some(ref on) },
                 ..
-            } if cron == "*/15 * * * *" && on.to_string() == "build-box"
+            } if cron == "*/15 * * * *"
         ));
+    }
 
-        for base in [
-            vec![
-                "automations",
-                "create",
-                "--name",
-                "daily",
-                "--project",
-                "/repo",
-                "--prompt",
-                "check",
-            ],
-            vec!["automations", "edit", "daily"],
-        ] {
+    #[test]
+    fn create_and_edit_accept_once_and_reject_conflicting_flags() {
+        const ONCE: &str = "2026-07-01T10:00:00Z";
+        for base in [CREATE, EDIT] {
+            let parsed =
+                TestCli::try_parse_from(base.iter().copied().chain(["--once", ONCE])).unwrap();
+            let (Action::Create { schedule, .. } | Action::Edit { schedule, .. }) = parsed.action
+            else {
+                panic!("expected create or edit for {base:?}");
+            };
+            assert_eq!(schedule.once.as_deref(), Some(ONCE));
+            assert!(schedule.preset.is_none());
+            assert!(schedule.cron.is_none());
+            assert!(!schedule.reuse_session);
+            assert!(!schedule.fresh_session);
+
             for conflict in [
                 &["--preset", "daily", "--cron", "0 9 * * *"][..],
-                &["--preset", "daily", "--once", "2026-07-01T10:00:00Z"][..],
-                &["--cron", "0 9 * * *", "--once", "2026-07-01T10:00:00Z"][..],
-                &["--reuse-session", "--fresh-session"][..],
+                &["--preset", "daily", "--once", ONCE],
+                &["--cron", "0 9 * * *", "--once", ONCE],
+                &["--reuse-session", "--fresh-session"],
             ] {
-                let mut argv = base.clone();
-                argv.extend_from_slice(conflict);
-                assert!(TestCli::try_parse_from(argv).is_err());
+                let error = TestCli::try_parse_from(base.iter().chain(conflict))
+                    .err()
+                    .expect("mutually exclusive flags");
+                assert_eq!(
+                    error.kind(),
+                    ErrorKind::ArgumentConflict,
+                    "{base:?} {conflict:?}"
+                );
             }
         }
+    }
 
-        for argv in [
-            &["automations", "list", "--on", "build-box"][..],
-            &["automations", "show", "daily", "--on", "build-box"][..],
-            &["automations", "pause", "daily", "--on", "build-box"][..],
-            &["automations", "resume", "daily", "--on", "build-box"][..],
-            &["automations", "run", "daily", "--on", "build-box"][..],
-            &["automations", "runs", "--on", "build-box"][..],
-            &["automations", "run-show", "run-1", "--on", "build-box"][..],
-            &["automations", "remove", "daily", "--on", "build-box"][..],
+    #[test]
+    fn every_action_defaults_to_local_and_accepts_a_remote_host() {
+        let destination = |action| match action {
+            Action::List { remote }
+            | Action::Show { remote, .. }
+            | Action::Pause { remote, .. }
+            | Action::Resume { remote, .. }
+            | Action::Run { remote, .. }
+            | Action::Runs { remote, .. }
+            | Action::RunShow { remote, .. }
+            | Action::Remove { remote, .. }
+            | Action::Create { remote, .. }
+            | Action::Edit { remote, .. } => remote.on,
+        };
+        let create = [CREATE, &["--preset", "daily"]].concat();
+        for args in [
+            create.as_slice(),
+            &["automations", "edit", "daily", "--fresh-session"],
+            &["automations", "list"],
+            &["automations", "show", "daily"],
+            &["automations", "pause", "daily"],
+            &["automations", "resume", "daily"],
+            &["automations", "run", "daily"],
+            &["automations", "runs"],
+            &["automations", "run-show", "run-1"],
+            &["automations", "remove", "daily"],
         ] {
-            let parsed = TestCli::try_parse_from(argv).unwrap();
-            let on = match parsed.action {
-                Action::List { remote }
-                | Action::Show { remote, .. }
-                | Action::Pause { remote, .. }
-                | Action::Resume { remote, .. }
-                | Action::Run { remote, .. }
-                | Action::Runs { remote, .. }
-                | Action::RunShow { remote, .. }
-                | Action::Remove { remote, .. }
-                | Action::Create { remote, .. }
-                | Action::Edit { remote, .. } => remote.on,
-            };
+            let local = TestCli::try_parse_from(args).unwrap();
+            assert!(destination(local.action).is_none(), "{args:?}");
+            let remote =
+                TestCli::try_parse_from(args.iter().copied().chain(["--on", "build-box"])).unwrap();
             assert_eq!(
-                on.as_ref().map(ToString::to_string).as_deref(),
-                Some("build-box")
+                destination(remote.action).as_ref().map(Destination::as_str),
+                Some("build-box"),
+                "{args:?}"
             );
         }
     }
