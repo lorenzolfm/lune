@@ -102,14 +102,7 @@ private struct MachineSection: View {
                 }
             }
         } header: {
-            AdaptiveRowHeader(alignment: .center) {
-                Label(machine.name, systemImage: "desktopcomputer")
-            } trailing: {
-                if let badge = badgeOf(tally: machine.tally, folded: false) {
-                    BadgeMark(badge: badge)
-                }
-            }
-            .textCase(nil)
+            MachineSectionHeader(machine: machine)
         } footer: {
             if let staleFooter, machine.at.on != nil {
                 VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
@@ -122,5 +115,20 @@ private struct MachineSection: View {
                 Text("Through \(machine.at.via)")
             }
         }
+    }
+}
+
+struct MachineSectionHeader: View {
+    let machine: Machine
+
+    var body: some View {
+        AdaptiveRowHeader(alignment: .center) {
+            Label(machine.name, systemImage: "desktopcomputer")
+        } trailing: {
+            if let badge = badgeOf(tally: machine.tally, folded: false) {
+                BadgeMark(badge: badge)
+            }
+        }
+        .textCase(nil)
     }
 }
