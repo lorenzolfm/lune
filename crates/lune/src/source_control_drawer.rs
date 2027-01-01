@@ -15,12 +15,10 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr as _;
 
 use crate::agents::Harness;
 use crate::brief::{self, BoxRoom};
 use crate::cursor::{self, CursorPlacement, Field};
-use crate::diff_panel::truncate_with_ellipsis;
 use crate::menu::{self, DiscardGuard, DiscardOutcome, Hint, PaneKey, SourceControlIntent};
 use crate::moonlight;
 use crate::notices::Level;
@@ -28,7 +26,8 @@ use crate::reach::Luned;
 use crate::review_findings::{
     sanitize_display, sanitize_draft_input, short_sha, wrap_editable_lines,
 };
-use crate::sidebar::ACCENT;
+use crate::sidebar::{ACCENT, cut};
+use crate::sweep::cells;
 
 const TEXT_BYTES_MAX: usize = 64 * 1024;
 const PASTE_SCAN_BYTES_MAX: usize = TEXT_BYTES_MAX * 2;
@@ -498,10 +497,10 @@ struct PullDraft {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawerFooterState {
-    Loading,
+    ReloadOnly,
     Failed,
     Clean,
-    Populated,
+    Populated(StageChange),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1002,16 +1001,20 @@ impl SourceControlDrawer {
         DrawerAction::None
     }
 
-    fn toggle_selected(&mut self) -> DrawerAction {
-        let status = self.status.as_ref();
-        let Some(file) = status.and_then(|s| s.files.get(self.selected)) else {
-            return DrawerAction::None;
-        };
+    fn selected_change(&self) -> Option<(&WorktreeFile, StageChange)> {
+        let file = self.status.as_ref()?.files.get(self.selected)?;
         let change = match file.state {
             FileState::Staged => StageChange::Unstage,
             FileState::Untracked | FileState::Unstaged | FileState::PartlyStaged => {
                 StageChange::Stage
             }
+        };
+        Some((file, change))
+    }
+
+    fn toggle_selected(&mut self) -> DrawerAction {
+        let Some((file, change)) = self.selected_change() else {
+            return DrawerAction::None;
         };
         match StagePaths::parse(vec![file.path.clone()]) {
             Ok(paths) => self.begin(SourceControlAsk::Stage {
@@ -1202,109 +1205,72 @@ impl SourceControlDrawer {
     }
 
     pub(crate) fn footer_state(&self) -> DrawerFooterState {
-        match (&self.reading, &self.status) {
-            (Reading::Failed(_), None) => DrawerFooterState::Failed,
-            (Reading::Idle | Reading::InFlight, None) => DrawerFooterState::Loading,
-            (_, Some(status)) if status.files.is_empty() => DrawerFooterState::Clean,
-            (_, Some(_)) => DrawerFooterState::Populated,
+        match (&self.reading, &self.in_flight, &self.status) {
+            (Reading::Failed(_), _, _) => DrawerFooterState::Failed,
+            (Reading::InFlight, _, _) | (_, Some(_), _) | (_, _, None) => {
+                DrawerFooterState::ReloadOnly
+            }
+            (Reading::Idle, None, Some(status)) => {
+                if let Some((_, change)) = self.selected_change() {
+                    DrawerFooterState::Populated(change)
+                } else {
+                    assert!(
+                        status.files.is_empty(),
+                        "a populated drawer has a selected file"
+                    );
+                    DrawerFooterState::Clean
+                }
+            }
         }
     }
 
     fn header(&self, width: usize) -> String {
+        const TITLE: &str = " Source Control";
+        const SHORT: &str = " Git";
+        const SEPARATOR: &str = " · ";
+
         if width == 0 {
             return String::new();
         }
-        let branch = self
-            .status
-            .as_ref()
-            .map(|status| sanitize_display(status.branch.as_deref().unwrap_or("detached")));
-        let detail = if let Some(ask) = &self.in_flight {
-            Some(ask.label().to_owned())
-        } else if matches!(self.reading, Reading::InFlight) {
-            Some(SourceControlAsk::Status.label().to_owned())
+        let detail = match (&self.in_flight, &self.reading, &self.status) {
+            (Some(ask), _, _) => Cow::Borrowed(ask.label()),
+            (_, Reading::InFlight, _) => Cow::Borrowed(SourceControlAsk::Status.label()),
+            (_, _, Some(status)) => Cow::Owned(counts(status)),
+            (_, _, None) => {
+                return if cells(TITLE) <= width {
+                    TITLE.to_owned()
+                } else {
+                    format!(" {}", cut("Git", width - 1))
+                };
+            }
+        };
+        let separator_width = cells(SEPARATOR);
+        let suffix_width = separator_width + cells(&detail);
+        if let Some(status) = &self.status {
+            let branch = sanitize_display(status.branch.as_deref().unwrap_or("detached"));
+            for title in [TITLE, SHORT] {
+                let overhead = cells(title) + separator_width + suffix_width;
+                if overhead < width {
+                    let name = cut(&branch, width - overhead);
+                    if name != "…" || branch == "…" {
+                        let fitted = format!("{title}{SEPARATOR}{name}{SEPARATOR}{detail}");
+                        assert!(cells(&fitted) <= width, "branch leaves room for status");
+                        return fitted;
+                    }
+                }
+            }
+        }
+        let title = if self.status.is_none() && cells(TITLE) + suffix_width <= width {
+            TITLE
         } else {
-            self.status.as_ref().map(counts)
+            SHORT
         };
-        let full_title = " Source Control";
-        let short_title = " Git";
-        let sep = " · ";
-        let fitted = match (branch.as_deref(), detail.as_deref()) {
-            (Some(branch), Some(detail)) => {
-                let full_overhead = full_title.width() + sep.width() * 2 + detail.width();
-                let short_branch_overhead = short_title.width() + sep.width() * 2 + detail.width();
-                let short_detail_overhead = short_title.width() + sep.width() + detail.width();
-                if full_overhead + branch.width() <= width {
-                    format!("{full_title}{sep}{branch}{sep}{detail}")
-                } else if full_overhead + 2 <= width {
-                    let branch_budget = width - full_overhead;
-                    let trimmed = truncate_with_ellipsis(branch, branch_budget);
-                    format!("{full_title}{sep}{trimmed}{sep}{detail}")
-                } else if short_branch_overhead + branch.width() <= width {
-                    format!("{short_title}{sep}{branch}{sep}{detail}")
-                } else if short_branch_overhead + 2 <= width {
-                    let branch_budget = width - short_branch_overhead;
-                    let trimmed = truncate_with_ellipsis(branch, branch_budget);
-                    format!("{short_title}{sep}{trimmed}{sep}{detail}")
-                } else if short_detail_overhead <= width {
-                    format!("{short_title}{sep}{detail}")
-                } else {
-                    format!(
-                        " {}",
-                        truncate_with_ellipsis(detail, width.saturating_sub(1))
-                    )
-                }
-            }
-            (None, Some(detail)) => {
-                if full_title.width() + sep.width() + detail.width() <= width {
-                    format!("{full_title}{sep}{detail}")
-                } else if short_title.width() + sep.width() + detail.width() <= width {
-                    format!("{short_title}{sep}{detail}")
-                } else {
-                    format!(
-                        " {}",
-                        truncate_with_ellipsis(detail, width.saturating_sub(1))
-                    )
-                }
-            }
-            (Some(branch), None) => {
-                let full_overhead = full_title.width() + sep.width();
-                let short_overhead = short_title.width() + sep.width();
-                if full_overhead + branch.width() <= width {
-                    format!("{full_title}{sep}{branch}")
-                } else if full_overhead + 2 <= width {
-                    let trimmed = truncate_with_ellipsis(branch, width - full_overhead);
-                    format!("{full_title}{sep}{trimmed}")
-                } else if short_overhead + branch.width() <= width {
-                    format!("{short_title}{sep}{branch}")
-                } else if short_overhead + 2 <= width {
-                    let trimmed = truncate_with_ellipsis(branch, width - short_overhead);
-                    format!("{short_title}{sep}{trimmed}")
-                } else if short_title.width() <= width {
-                    short_title.to_owned()
-                } else {
-                    format!(
-                        " {}",
-                        truncate_with_ellipsis(branch, width.saturating_sub(1))
-                    )
-                }
-            }
-            (None, None) => {
-                if full_title.width() <= width {
-                    full_title.to_owned()
-                } else if short_title.width() <= width {
-                    short_title.to_owned()
-                } else {
-                    format!(
-                        " {}",
-                        truncate_with_ellipsis("Git", width.saturating_sub(1))
-                    )
-                }
-            }
+        let fitted = if cells(title) + suffix_width <= width {
+            format!("{title}{SEPARATOR}{detail}")
+        } else {
+            format!(" {}", cut(&detail, width - 1))
         };
-        assert!(
-            fitted.width() <= width,
-            "drawer header fits within available width"
-        );
+        assert!(cells(&fitted) <= width, "drawer status fits its header");
         fitted
     }
 
@@ -3009,6 +2975,27 @@ mod tests {
     }
 
     #[test]
+    fn unicode_branch_leaves_the_last_status_cell_visible() {
+        let mut drawer = opened();
+        let branches = ["ｶﾞｷﾞｸﾞｹﾞｺﾞ", "لالالالالا", "日本語", "👩‍💻/e\u{301}"];
+        for branch in branches {
+            let mut worktree = status(FileState::Staged);
+            worktree.branch = Some(branch.to_owned());
+            assert!(!drawer.answered(SourceControlAnswer::Status(Ok(worktree))));
+            for width in 14..=crate::diff_panel::PANEL_WIDTH_MAX {
+                let area = Rect::new(0, 0, width, 1);
+                let mut buffer = Buffer::empty(area);
+                let _ = drawer.draw_drawer(&mut buffer, area, ON);
+                let shown = text_of(&buffer);
+                assert!(
+                    shown.trim_end().ends_with("1/1 staged ↑1"),
+                    "{branch} at {width}: {shown}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn drawer_footer_state_and_header_fit_across_widths() {
         let render_header = |drawer: &SourceControlDrawer, width: u16| {
             let area = Rect::new(0, 0, width, 4);
@@ -3020,9 +3007,9 @@ mod tests {
         };
 
         let mut drawer = SourceControlDrawer::new();
-        assert_eq!(drawer.footer_state(), DrawerFooterState::Loading);
+        assert_eq!(drawer.footer_state(), DrawerFooterState::ReloadOnly);
         assert_eq!(drawer.open(), DrawerAction::Ask(SourceControlAsk::Status));
-        assert_eq!(drawer.footer_state(), DrawerFooterState::Loading);
+        assert_eq!(drawer.footer_state(), DrawerFooterState::ReloadOnly);
         assert_eq!(render_header(&drawer, 23), " Git · reading status… ");
 
         assert!(!drawer.answered(SourceControlAnswer::Status(Err(
@@ -3081,7 +3068,10 @@ mod tests {
                 head_message: None,
             })))
         );
-        assert_eq!(drawer.footer_state(), DrawerFooterState::Populated);
+        assert_eq!(
+            drawer.footer_state(),
+            DrawerFooterState::Populated(StageChange::Unstage)
+        );
 
         assert_eq!(render_header(&drawer, 23), " Git · 2/5 staged ↑1 ↓2");
         assert_eq!(
