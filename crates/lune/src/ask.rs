@@ -2230,7 +2230,12 @@ impl Ask {
         if reads && offers_read_aloud && !discard_armed {
             keys.insert(keys.len() - 1, (Hint::Alt(READ_KEY), "Read aloud"));
         }
-        let (keys_line, spots) = menu::keyed(inner, &keys);
+        let tiered = keys
+            .into_iter()
+            .map(|(hint, label)| (hint, label, HintDropOrder::of(hint)))
+            .collect();
+        let fitted = menu::fit_hints(inner, tiered);
+        let (keys_line, spots) = menu::keyed(inner, &fitted);
         footer.push(keys_line);
         assert_eq!(footer.len(), footer_len, "keys line adds one footer row");
         if room >= footer.len() {
@@ -2305,14 +2310,15 @@ impl Ask {
             wall,
         );
         let kept_spinner = body.kept_spinner;
-        let (keys_line, spots) = if body.scrollable() && cursor && !hints.is_empty() {
-            let mut docked_hints = Vec::with_capacity(hints.len() + 1);
-            docked_hints.extend_from_slice(hints);
-            docked_hints.push((Hint::Pages, "Scroll"));
-            menu::keyed(inner, &docked_hints)
-        } else {
-            menu::keyed(inner, hints)
-        };
+        let mut tiered: Vec<(Hint, &str, HintDropOrder)> = hints
+            .iter()
+            .map(|&(hint, label)| (hint, label, HintDropOrder::of(hint)))
+            .collect();
+        if body.scrollable() && cursor && !hints.is_empty() {
+            tiered.push((Hint::Pages, "Scroll", HintDropOrder::of(Hint::Pages)));
+        }
+        let fitted = menu::fit_hints(inner, tiered);
+        let (keys_line, spots) = menu::keyed(inner, &fitted);
         let footer = [keys_line];
         let total_lines = body.rows.len() + footer.len();
         let rows = u16::try_from(total_lines + 2).map_or(most, |rows| rows.min(most));
@@ -2780,6 +2786,37 @@ fn highlighted(context: &Context) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HintDropOrder {
+    Dismiss,
+    Primary,
+    Switch,
+    Copy,
+    Dictate,
+    ClearQueue,
+    ReadAloud,
+    Shortcut,
+    Navigation,
+}
+
+impl HintDropOrder {
+    const fn of(hint: Hint) -> Self {
+        match hint {
+            Hint::Esc => Self::Dismiss,
+            Hint::Enter | Hint::Space | Hint::Backspace | Hint::AnyKey | Hint::AnyOtherKey => {
+                Self::Primary
+            }
+            Hint::Tab => Self::Switch,
+            Hint::Alt('y') => Self::Copy,
+            Hint::Alt('r') => Self::Dictate,
+            Hint::Alt('x') => Self::ClearQueue,
+            Hint::Alt(READ_KEY) => Self::ReadAloud,
+            Hint::Char(_) | Hint::Ctrl(_) | Hint::Alt(_) | Hint::Delete => Self::Shortcut,
+            Hint::Moves | Hint::Pages => Self::Navigation,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -3137,7 +3174,7 @@ mod tests {
                 "│ ›                                    │",
                 "│                                      │",
                 "│ \u{ec82} claude  <TAB> another agent        │",
-                "│ <ENTER>/<Alt r>/<↓↑>/<Alt y>/<ESC>   │",
+                "│ <ENTER> Send <Alt y> Copy <ESC> Close│",
                 "╰──────────────────────────────────────╯",
             ]
         );
@@ -4850,7 +4887,7 @@ mod tests {
         ask.talk.push(Said::Agent(long_reply));
         typed(&mut ask, "draft");
 
-        let area = Rect::new(0, 0, 64, 12);
+        let area = Rect::new(0, 0, 100, 12);
         let t0 = SystemTime::UNIX_EPOCH;
         let render = |ask: &mut Ask| {
             let mut buffer = Buffer::empty(area);
@@ -5475,5 +5512,176 @@ mod tests {
         assert_eq!(pending.number(), AskId::of(2));
         assert_eq!(ask.queued_len(), 0);
         assert!(ask.turning());
+    }
+
+    #[test]
+    fn ask_overlay_footer_fits_priority_tiers_across_terminal_widths() {
+        let make_scrollable_ask = |with_queue: bool| {
+            let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+            ask.talk.push(Said::You("summarize the diff".to_owned()));
+            let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
+            let long_reply = (1..=12)
+                .map(|i| format!("Line {i}: detailed explanation of the change."))
+                .collect::<Vec<_>>()
+                .join("\n");
+            ask.heard(turn, Heard::Step(Step::Said(long_reply)));
+            if with_queue {
+                typed(&mut ask, "follow up later");
+                assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
+                ask.heard(turn, Heard::Ended(Err("paused".to_owned())));
+            } else {
+                ask.heard(turn, Heard::Ended(Ok(())));
+            }
+            assert!(!ask.turning());
+            assert!(ask.has_reply());
+            assert!(ask.offers_read_aloud());
+            assert_eq!(!ask.queue.is_empty(), with_queue);
+            ask
+        };
+
+        let footer_row = |ask: &mut Ask, over_width: u16| -> (String, Buffer, Rect) {
+            let area = Rect::new(0, 0, over_width, 12);
+            let mut buffer = Buffer::empty(area);
+            ask.draw(
+                &mut buffer,
+                area,
+                Harness::ClaudeCode,
+                SystemTime::UNIX_EPOCH,
+                true,
+            );
+            let rows: Vec<String> = (0..area.height)
+                .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect();
+            let bottom = rows
+                .iter()
+                .rposition(|row| row.contains('╰'))
+                .expect("drawn ask box has a bottom border");
+            (rows[bottom - 1].clone(), buffer, area)
+        };
+
+        for with_queue in [false, true] {
+            let mut ask80 = make_scrollable_ask(with_queue);
+            let (row80, buffer80, area80) = footer_row(&mut ask80, 48);
+            assert_eq!(row80, "│ <ENTER> - Send, <Alt y> - Copy, <ESC> - Close│");
+            assert!(!row80.contains('/'));
+
+            let (copy_x, copy_y) = (area80.top()..area80.bottom())
+                .find_map(|y| {
+                    let cells: Vec<&str> = (area80.left()..area80.right())
+                        .map(|x| buffer80[(x, y)].symbol())
+                        .collect();
+                    cells
+                        .windows(4)
+                        .position(|w| w == ["C", "o", "p", "y"])
+                        .map(|col| (area80.left() + u16::try_from(col).unwrap(), y))
+                })
+                .expect("80-column footer renders clickable Copy hint");
+            assert!(matches!(
+                ask80.mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: copy_x,
+                    row: copy_y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                Mouse::Copied(_)
+            ));
+
+            let mut ask120 = make_scrollable_ask(with_queue);
+            let (row120, _, _) = footer_row(&mut ask120, 88);
+            assert_eq!(
+                row120.trim(),
+                "│ <ENTER> Send  <Alt r> Dictate  <Alt y> Copy  <ESC> Close  │"
+            );
+            assert!(!row120.contains('/'));
+
+            let mut ask200 = make_scrollable_ask(with_queue);
+            let (row200, _, _) = footer_row(&mut ask200, 168);
+            let expected200 = if with_queue {
+                "│ <ENTER> Send  <Alt r> Dictate  <Alt x> Clear queue  <↓↑> Scroll  <Alt y> Copy  <Alt u> Read aloud  <ESC> Close    │"
+            } else {
+                "│ <ENTER> - Send, <Alt r> - Dictate, <↓↑> - Scroll, <Alt y> - Copy, <Alt u> - Read aloud, <ESC> - Close             │"
+            };
+            assert_eq!(row200.trim(), expected200);
+            assert!(!row200.contains('/'));
+        }
+    }
+
+    #[test]
+    fn ask_docked_footer_fits_priority_tiers_without_unlabeled_fallbacks() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        ask.talk.push(Said::You("check status".to_owned()));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
+        let long_reply = (1..=12)
+            .map(|i| format!("Reply line {i}: status details for the workspace."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ask.heard(turn, Heard::Step(Step::Said(long_reply)));
+
+        let five_hints = [
+            (Hint::Moves, "Move"),
+            (Hint::Tab, "Mark"),
+            (Hint::Enter, "Send"),
+            (Hint::Alt('y'), "Copy"),
+            (Hint::Alt(READ_KEY), "Read aloud"),
+        ];
+        let six_hints = [
+            (Hint::Moves, "Move"),
+            (Hint::Tab, "Mark"),
+            (Hint::Enter, "Queue"),
+            (Hint::Esc, "Stop"),
+            (Hint::Alt('y'), "Copy"),
+            (Hint::Alt(READ_KEY), "Read aloud"),
+        ];
+
+        let docked_footer = |ask: &mut Ask, width: u16, hints: &[(Hint, &str)]| -> String {
+            let area = Rect::new(0, 0, width, 10);
+            let mut buffer = Buffer::empty(area);
+            ask.draw_docked(
+                &mut buffer,
+                area,
+                8,
+                "lune/main",
+                hints,
+                true,
+                SystemTime::UNIX_EPOCH,
+            );
+            let rows: Vec<String> = (0..area.height)
+                .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect();
+            let bottom = rows
+                .iter()
+                .rposition(|row| row.contains('╰'))
+                .expect("drawn docked ask box has a bottom border");
+            rows[bottom - 1].clone()
+        };
+
+        for width in [48u16, 88u16] {
+            for hints in [five_hints.as_slice(), six_hints.as_slice()] {
+                let row = docked_footer(&mut ask, width, hints);
+                assert!(
+                    !row.contains('/'),
+                    "docked footer at width {width} must not fall back to slash-joined keys: {row:?}"
+                );
+                assert!(
+                    row.contains("Send") || row.contains("Queue"),
+                    "docked footer at width {width} keeps primary action label: {row:?}"
+                );
+                if hints.iter().any(|(h, _)| *h == Hint::Esc) {
+                    assert!(
+                        row.contains("Stop"),
+                        "docked footer at width {width} keeps dismiss label: {row:?}"
+                    );
+                }
+            }
+        }
+
+        let wide_row = docked_footer(&mut ask, 168, &six_hints);
+        assert!(wide_row.contains("Move"));
+        assert!(wide_row.contains("Mark"));
+        assert!(wide_row.contains("Queue"));
+        assert!(wide_row.contains("Stop"));
+        assert!(wide_row.contains("Copy"));
+        assert!(wide_row.contains("Read aloud"));
+        assert!(wide_row.contains("Scroll"));
     }
 }
