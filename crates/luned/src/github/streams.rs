@@ -1228,90 +1228,109 @@ fn delete_subscription(
     }
 }
 
-fn delete_matching_subscriptions(
-    matched: Vec<MatchedSubscription>,
+struct DeletionBatch<'a> {
+    wanted: &'a ProgramWanted,
     deadline: Instant,
-    wanted: &ProgramWanted,
-    worker_limit: usize,
-    still_target: impl Fn(&GitHubPullPage) -> bool + Sync,
-    delete: impl Fn(&MatchedSubscription, Duration) -> DeleteResult + Sync,
-) -> usize {
-    let count = matched.len();
-    assert!(count <= SUBSCRIPTIONS_LIMIT);
-    assert!((1..=CLEANUP_WORKERS_MAX).contains(&worker_limit));
-    let workers = count.min(worker_limit);
-    if workers == 0 {
-        return 0;
-    }
-    let queue = Mutex::new(matched.into_iter());
-    let stop = AtomicBool::new(false);
-    let deleted = AtomicUsize::new(0);
-    let drain = || {
-        for _ in 0..count {
-            if stop.load(Ordering::Acquire) || !wanted.still() {
-                break;
-            }
-            if deadline.saturating_duration_since(Instant::now()).is_zero() {
-                break;
-            }
-            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-            let Some(subscription) = next else {
-                break;
-            };
-            if !still_target(&subscription.page) {
-                continue;
-            }
-            if stop.load(Ordering::Acquire) || !wanted.still() {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let limit = CLEANUP_LIMIT.min(remaining);
-            match delete(&subscription, limit) {
-                DeleteResult::Deleted => {
-                    deleted.fetch_add(1, Ordering::Relaxed);
-                }
-                DeleteResult::Failed => {}
-                DeleteResult::Stop => {
-                    stop.store(true, Ordering::Release);
-                    break;
-                }
-            }
+    stopped: AtomicBool,
+}
+
+impl<'a> DeletionBatch<'a> {
+    fn new(wanted: &'a ProgramWanted, deadline: Instant) -> Self {
+        Self {
+            wanted,
+            deadline,
+            stopped: AtomicBool::new(false),
         }
-    };
-    if workers == 1 {
-        drain();
-    } else {
-        thread::scope(|scope| {
-            for _ in 1..workers {
-                let spawned = thread::Builder::new()
-                    .name("gh event clean".to_owned())
-                    .spawn_scoped(scope, drain);
-                if let Err(error) = spawned {
-                    log::say(&format!("could not spawn gh event clean worker: {error}"));
+    }
+
+    fn limit(&self) -> Option<Duration> {
+        if self.stopped.load(Ordering::Acquire) || !self.wanted.still() {
+            return None;
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        (!remaining.is_zero()).then_some(CLEANUP_LIMIT.min(remaining))
+    }
+
+    fn delete_matching<const WORKERS: usize>(
+        &self,
+        matched: Vec<MatchedSubscription>,
+        still_target: impl Fn(&GitHubPullPage) -> bool + Sync,
+        delete: impl Fn(&MatchedSubscription, Duration) -> DeleteResult + Sync,
+    ) -> usize {
+        const {
+            assert!(WORKERS > 0);
+            assert!(WORKERS <= CLEANUP_WORKERS_MAX);
+        }
+        let count = matched.len();
+        assert!(count <= SUBSCRIPTIONS_LIMIT);
+        let workers = count.min(WORKERS);
+        let queue = Mutex::new(matched.into_iter());
+        let deleted = AtomicUsize::new(0);
+        let drain = || {
+            for _ in 0..count {
+                if self.limit().is_none() {
                     break;
                 }
+                let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                let Some(subscription) = next else {
+                    break;
+                };
+                if !still_target(&subscription.page) {
+                    continue;
+                }
+                let Some(limit) = self.limit() else {
+                    break;
+                };
+                match delete(&subscription, limit) {
+                    DeleteResult::Deleted => {
+                        deleted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    DeleteResult::Failed => {}
+                    DeleteResult::Stop => {
+                        self.stopped.store(true, Ordering::Release);
+                        break;
+                    }
+                }
             }
-            drain();
-        });
+        };
+        let worker = || {
+            if let Err(Panicked) = panics::contained(drain) {
+                self.stopped.store(true, Ordering::Release);
+                log::say("gh event subscription cleanup panicked");
+            }
+        };
+        if workers <= 1 {
+            worker();
+        } else {
+            thread::scope(|scope| {
+                for _ in 1..workers {
+                    let spawned = thread::Builder::new()
+                        .name("gh event clean".to_owned())
+                        .spawn_scoped(scope, worker);
+                    if let Err(error) = spawned {
+                        log::say(&format!("could not spawn gh event clean worker: {error}"));
+                        break;
+                    }
+                }
+                worker();
+            });
+        }
+        let deleted = deleted.load(Ordering::Relaxed);
+        assert!(deleted <= count);
+        deleted
     }
-    let deleted = deleted.load(Ordering::Relaxed);
-    assert!(deleted <= count);
-    assert!(deleted <= SUBSCRIPTIONS_LIMIT);
-    deleted
 }
 
 fn delete_subscriptions(targets: &HashSet<GitHubPullPage>, wanted: &ProgramWanted) -> usize {
     assert!(!targets.is_empty());
     assert!(targets.len() <= CLEANUP_PAGES_MAX);
     let client = super::client::shared();
+    let still_target = |page: &GitHubPullPage| {
+        client.is_pull_finished(page) && !client.is_stream_listening(page.as_pull_page())
+    };
     let active_targets: HashSet<GitHubPullPage> = targets
         .iter()
-        .filter(|page| {
-            client.is_pull_finished(page) && !client.is_stream_listening(page.as_pull_page())
-        })
+        .filter(|page| still_target(page))
         .cloned()
         .collect();
     if active_targets.is_empty() {
@@ -1320,14 +1339,10 @@ fn delete_subscriptions(targets: &HashSet<GitHubPullPage>, wanted: &ProgramWante
     let Some(listed) = list_subscriptions(wanted) else {
         return 0;
     };
-    let matched = matching_subscriptions(listed, &active_targets);
-    let deadline = Instant::now() + CLEANUP_BATCH_LIMIT;
-    delete_matching_subscriptions(
-        matched,
-        deadline,
-        wanted,
-        CLEANUP_WORKERS_MAX,
-        |page| client.is_pull_finished(page) && !client.is_stream_listening(page.as_pull_page()),
+    let batch = DeletionBatch::new(wanted, Instant::now() + CLEANUP_BATCH_LIMIT);
+    batch.delete_matching::<CLEANUP_WORKERS_MAX>(
+        matching_subscriptions(listed, &active_targets),
+        still_target,
         |subscription, limit| delete_subscription(subscription, limit, wanted),
     )
 }
@@ -1541,10 +1556,10 @@ mod tests {
     use lune_protocol::github::{GitHubPullPage, PullPage, PullRequest, State};
 
     use super::{
-        CLEANUP_BATCH_LIMIT, CLEANUP_LIMIT, CLEANUP_WORKERS_MAX, CleanKind, DeleteResult, EVENTS,
-        Failure, FollowedState, Heard, LINE_BYTES_MAX, Line, ListedSubscription, Live,
-        MatchedSubscription, OFF, Off, Priority, RETRY_FIRST, SAID_LINE_CHARS_MAX, STREAMS_MAX,
-        Stderr, Streams, SubscriptionId, Told, Wanted, delete_matching_subscriptions, each_line,
+        CLEANUP_BATCH_LIMIT, CLEANUP_LIMIT, CLEANUP_WORKERS_MAX, CleanKind, DeleteResult,
+        DeletionBatch, EVENTS, Failure, FollowedState, Heard, LINE_BYTES_MAX, Line,
+        ListedSubscription, Live, MatchedSubscription, OFF, Off, Priority, RETRY_FIRST,
+        SAID_LINE_CHARS_MAX, STREAMS_MAX, Stderr, Streams, SubscriptionId, Told, Wanted, each_line,
         event_said, failure, locked_cleanup, matching_subscriptions,
     };
     use crate::github::{Closes, Pulled, RepositoryName, client};
@@ -2265,6 +2280,7 @@ mod tests {
     }
 
     fn matched_subscriptions(count: usize) -> Vec<MatchedSubscription> {
+        assert!(count <= super::SUBSCRIPTIONS_LIMIT);
         (1..=count)
             .map(|n| MatchedSubscription {
                 id: SubscriptionId::parse(&format!("sub_{n}")).unwrap(),
@@ -2280,27 +2296,25 @@ mod tests {
         let total = matched.len();
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
-        let attempted = AtomicUsize::new(0);
-        let wanted = ProgramWanted::always();
+        let attempted = Mutex::new(HashSet::with_capacity(total));
+        let (_cancel, wanted) = program::cancel();
         let deadline = Instant::now() + CLEANUP_BATCH_LIMIT;
 
-        let deleted = delete_matching_subscriptions(
+        let deleted = DeletionBatch::new(&wanted, deadline).delete_matching::<CLEANUP_WORKERS_MAX>(
             matched,
-            deadline,
-            &wanted,
-            CLEANUP_WORKERS_MAX,
             |_| true,
             |subscription, limit| {
                 assert!(!limit.is_zero());
                 assert!(limit <= CLEANUP_LIMIT);
+                let _watching = wanted.on_give_up(|| {});
                 let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(current, Ordering::SeqCst);
                 lune_waits::eventually("all cleanup workers started", || {
                     (peak.load(Ordering::SeqCst) >= CLEANUP_WORKERS_MAX).then_some(())
                 });
-                let seen = attempted.fetch_add(1, Ordering::SeqCst);
+                assert!(attempted.lock().unwrap().insert(subscription.id.clone()));
                 active.fetch_sub(1, Ordering::SeqCst);
-                if subscription.id.as_str() == "sub_2" || seen == 0 {
+                if subscription.id.as_str() == "sub_2" {
                     DeleteResult::Failed
                 } else {
                     DeleteResult::Deleted
@@ -2310,25 +2324,19 @@ mod tests {
 
         assert_eq!(peak.load(Ordering::SeqCst), CLEANUP_WORKERS_MAX);
         assert_eq!(active.load(Ordering::SeqCst), 0);
-        assert_eq!(attempted.load(Ordering::SeqCst), total);
-        assert!(deleted == total - 1 || deleted == total - 2);
+        assert_eq!(attempted.into_inner().unwrap().len(), total);
+        assert_eq!(deleted, total - 1);
         assert_eq!(
-            delete_matching_subscriptions(
+            DeletionBatch::new(&wanted, deadline).delete_matching::<CLEANUP_WORKERS_MAX>(
                 Vec::new(),
-                deadline,
-                &wanted,
-                CLEANUP_WORKERS_MAX,
                 |_| true,
                 |_, _| DeleteResult::Deleted,
             ),
             0
         );
         assert_eq!(
-            delete_matching_subscriptions(
+            DeletionBatch::new(&wanted, deadline).delete_matching::<CLEANUP_WORKERS_MAX>(
                 matched_subscriptions(1),
-                deadline,
-                &wanted,
-                CLEANUP_WORKERS_MAX,
                 |_| true,
                 |_, _| DeleteResult::Deleted,
             ),
@@ -2342,11 +2350,8 @@ mod tests {
         let deadline = Instant::now() + CLEANUP_BATCH_LIMIT;
 
         let single_started = AtomicUsize::new(0);
-        let single_deleted = delete_matching_subscriptions(
+        let single_deleted = DeletionBatch::new(&wanted, deadline).delete_matching::<1>(
             matched_subscriptions(8),
-            deadline,
-            &wanted,
-            1,
             |_| true,
             |_, _| {
                 let index = single_started.fetch_add(1, Ordering::SeqCst);
@@ -2360,57 +2365,48 @@ mod tests {
         assert_eq!(single_started.load(Ordering::SeqCst), 2);
         assert_eq!(single_deleted, 1);
 
-        let worker_limit = 4;
-        let matched = matched_subscriptions(32);
-        let started = AtomicUsize::new(0);
-        let waiting = AtomicUsize::new(0);
-        let barrier = std::sync::Barrier::new(worker_limit);
+        assert_worker_stops_batch(|| DeleteResult::Stop);
+    }
 
-        let deleted = delete_matching_subscriptions(
-            matched,
-            deadline,
-            &wanted,
-            worker_limit,
+    #[test]
+    fn a_panicking_cleanup_worker_stops_the_batch_and_preserves_in_flight_successes() {
+        assert_worker_stops_batch(|| panic!("cleanup worker panicked"));
+    }
+
+    fn assert_worker_stops_batch(stop: impl Fn() -> DeleteResult + Sync) {
+        let wanted = ProgramWanted::always();
+        let batch = DeletionBatch::new(&wanted, Instant::now() + CLEANUP_BATCH_LIMIT);
+        let caller = std::thread::current().id();
+        let started = AtomicUsize::new(0);
+        let deleted = batch.delete_matching::<2>(
+            matched_subscriptions(32),
             |_| true,
             |_, _| {
-                let index = started.fetch_add(1, Ordering::SeqCst);
-                if index == 0 {
-                    lune_waits::eventually("other cleanup workers reached barrier", || {
-                        (waiting.load(Ordering::SeqCst) == worker_limit - 1).then_some(())
+                started.fetch_add(1, Ordering::SeqCst);
+                if std::thread::current().id() == caller {
+                    lune_waits::eventually("the worker stopped the batch", || {
+                        batch.stopped.load(Ordering::Acquire).then_some(())
                     });
-                    barrier.wait();
-                    DeleteResult::Stop
-                } else if index < worker_limit {
-                    waiting.fetch_add(1, Ordering::SeqCst);
-                    barrier.wait();
-                    std::thread::yield_now();
                     DeleteResult::Deleted
                 } else {
-                    DeleteResult::Deleted
+                    lune_waits::eventually("the caller started a deletion", || {
+                        (started.load(Ordering::SeqCst) == 2).then_some(())
+                    });
+                    stop()
                 }
             },
         );
-
-        let total_started = started.load(Ordering::SeqCst);
-        assert!(
-            total_started < 32,
-            "DeleteResult::Stop must prevent draining the remaining queue"
-        );
-        assert!(deleted < total_started);
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(deleted, 1);
     }
 
     #[test]
     fn delete_matching_subscriptions_respects_deadline_and_clamps_per_call_limit() {
         let wanted = ProgramWanted::always();
-        let expired = Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
+        let expired = Instant::now();
         let expired_calls = AtomicUsize::new(0);
-        let deleted = delete_matching_subscriptions(
+        let deleted = DeletionBatch::new(&wanted, expired).delete_matching::<CLEANUP_WORKERS_MAX>(
             matched_subscriptions(4),
-            expired,
-            &wanted,
-            CLEANUP_WORKERS_MAX,
             |_| true,
             |_, _| {
                 expired_calls.fetch_add(1, Ordering::SeqCst);
@@ -2422,17 +2418,15 @@ mod tests {
 
         let short_budget = Duration::from_secs(5);
         let short_limits = Mutex::new(Vec::new());
-        let deleted = delete_matching_subscriptions(
-            matched_subscriptions(3),
-            Instant::now() + short_budget,
-            &wanted,
-            CLEANUP_WORKERS_MAX,
-            |_| true,
-            |_, limit| {
-                short_limits.lock().unwrap().push(limit);
-                DeleteResult::Deleted
-            },
-        );
+        let deleted = DeletionBatch::new(&wanted, Instant::now() + short_budget)
+            .delete_matching::<CLEANUP_WORKERS_MAX>(
+                matched_subscriptions(3),
+                |_| true,
+                |_, limit| {
+                    short_limits.lock().unwrap().push(limit);
+                    DeleteResult::Deleted
+                },
+            );
         assert_eq!(deleted, 3);
         let recorded = short_limits.into_inner().unwrap();
         assert_eq!(recorded.len(), 3);
@@ -2443,11 +2437,9 @@ mod tests {
         }
 
         let long_limits = Mutex::new(Vec::new());
-        let deleted = delete_matching_subscriptions(
+        let deadline = Instant::now() + CLEANUP_BATCH_LIMIT;
+        let deleted = DeletionBatch::new(&wanted, deadline).delete_matching::<CLEANUP_WORKERS_MAX>(
             matched_subscriptions(2),
-            Instant::now() + CLEANUP_BATCH_LIMIT,
-            &wanted,
-            CLEANUP_WORKERS_MAX,
             |_| true,
             |_, limit| {
                 long_limits.lock().unwrap().push(limit);
@@ -2466,11 +2458,8 @@ mod tests {
         let started = AtomicUsize::new(0);
         let deadline = Instant::now() + CLEANUP_BATCH_LIMIT;
 
-        let deleted = delete_matching_subscriptions(
+        let deleted = DeletionBatch::new(&wanted, deadline).delete_matching::<1>(
             matched_subscriptions(16),
-            deadline,
-            &wanted,
-            1,
             |_| true,
             |_, _| {
                 let index = started.fetch_add(1, Ordering::SeqCst);
@@ -2494,11 +2483,8 @@ mod tests {
         let reopened_page = matched[5].page.clone();
         let deleted_pages = Mutex::new(HashSet::new());
 
-        let deleted = delete_matching_subscriptions(
+        let deleted = DeletionBatch::new(&wanted, deadline).delete_matching::<CLEANUP_WORKERS_MAX>(
             matched,
-            deadline,
-            &wanted,
-            CLEANUP_WORKERS_MAX,
             |page| page != &skipped_page && page != &reopened_page,
             |subscription, _| {
                 deleted_pages
