@@ -291,7 +291,7 @@ const _: () = assert!(WORKING_MAX > 0, "sidebar accepts at least one waiting tas
 const MAKINGS_MAX: usize = 8;
 const NOTES_SPINNERS_MAX: usize = FILING_MAX + WORKING_MAX + 1;
 const NOTES_LINES_MAX: usize = ROWS_MAX;
-const TALLIES_MAX: usize = 3;
+const TALLIES_MAX: usize = 4;
 
 const _: () = assert!(
     NOTES_SPINNERS_MAX <= NOTES_LINES_MAX,
@@ -4310,7 +4310,7 @@ pub enum SidebarView {
     Collapsed {
         away: bool,
         tinted: bool,
-        tallies: (usize, usize, usize),
+        tallies: (usize, usize, usize, usize),
         paused: bool,
         title: Option<String>,
     },
@@ -7964,7 +7964,12 @@ impl SidebarState {
             return SidebarView::Collapsed {
                 away: self.away.is_some(),
                 tinted: self.image_going.is_some(),
-                tallies: (self.counts.new, self.counts.busy, self.counts.shell),
+                tallies: (
+                    self.counts.waiting,
+                    self.counts.new,
+                    self.counts.busy,
+                    self.counts.shell,
+                ),
                 paused: self.aloud.as_ref().is_some_and(aloud::Shown::paused),
                 title: self.seat_name.clone(),
             };
@@ -15308,6 +15313,8 @@ impl SidebarState {
     }
 
     fn draw_collapsed_rows(&self, buffer: &mut Buffer, area: Rect) {
+        const SPACER_ROW: usize = 1;
+
         assert!(
             matches!(self.viewport, Viewport::Collapsed { area: collapsed, .. } if collapsed == area),
             "a collapsed sidebar is collapsed for the area it draws into"
@@ -15338,6 +15345,9 @@ impl SidebarState {
             lines.len() <= HEADER + TALLIES_MAX + 1,
             "collapsed sidebar lines fit header, tallies, and play mark"
         );
+        if lines.len() > usize::from(area.height) {
+            lines.remove(SPACER_ROW);
+        }
         put(buffer, area, &lines, self.framing());
     }
 
@@ -15385,14 +15395,9 @@ impl SidebarState {
         } else {
             dim
         };
-        let Counts {
-            projects, waiting, ..
-        } = self.counts;
+        let projects = self.counts.projects;
         let mut counts: Vec<Span<'static>> = Vec::new();
-        let waits = (waiting, Mark::Waiting.glyph(SpinnerFrame::REST));
-        for (count, (glyph, style)) in
-            std::iter::once(waits).chain(tallies(self.counts, spinner_frame))
-        {
+        for (count, (glyph, style)) in tallies(self.counts, spinner_frame) {
             if count == 0 {
                 continue;
             }
@@ -15780,6 +15785,7 @@ fn draw_rows_painted_cadence(input: &CadenceInput<'_>) -> Cadence {
 fn tallies(counts: Counts, spinner_frame: SpinnerFrame) -> [(usize, (String, Style)); TALLIES_MAX] {
     let dot = dot();
     [
+        (counts.waiting, Mark::Waiting.glyph(SpinnerFrame::REST)),
         (counts.new, (dot.content.into_owned(), dot.style)),
         (counts.busy, Mark::Busy.glyph(spinner_frame)),
         (counts.shell, Mark::Shell.glyph(SpinnerFrame::REST)),
@@ -19703,26 +19709,113 @@ mod tests {
         ];
         agents.extend((3..=103).map(|id| agent("s", id, Status::Shell, None)));
         sidebar.hear(host(vec![session("s", 10, views)], agents));
-        let strip = |sidebar: &mut Sidebar, now| {
+        let strip = |sidebar: &mut Sidebar, height, now| {
             let _ = sidebar.ticked(now, false);
-            let buffer = collapsed(sidebar, 6, now);
+            let buffer = collapsed(sidebar, height, now);
             let line = |y| {
                 (0..COLLAPSED_ROWS - 1)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
             };
-            (0..6)
+            (0..height)
                 .map(|y| line(y).trim_end().to_owned())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            strip(&mut sidebar, moment(160_500)),
-            ["───", "", "•1", "$1…", "", ""]
+            strip(&mut sidebar, 6, moment(160_500)),
+            ["───", "", "◈1", "•1", "$1…", ""]
         );
         assert_eq!(
-            strip(&mut sidebar, moment(161_000)),
-            ["───", "", "•1", "⠋1", "$1…", ""]
+            strip(&mut sidebar, 6, moment(161_000)),
+            ["───", "", "◈1", "•1", "⠋1", "$1…"]
         );
+        assert_eq!(
+            strip(&mut sidebar, 5, moment(161_000)),
+            ["───", "◈1", "•1", "⠋1", "$1…"]
+        );
+        assert!(sidebar.aloud(Some(aloud::Shown::Fetching {
+            got: 0,
+            paused: true,
+        })));
+        assert_eq!(
+            strip(&mut sidebar, 6, moment(161_000)),
+            ["───", "◈1", "•1", "⠋1", "$1…", aloud::PLAY]
+        );
+        assert_eq!(
+            strip(&mut sidebar, 7, moment(161_000)),
+            ["───", "", "◈1", "•1", "⠋1", "$1…", aloud::PLAY]
+        );
+    }
+
+    #[test]
+    fn collapsed_the_sidebar_shows_a_seen_waiting_agent_in_bold_yellow() {
+        let mut sidebar = fresh();
+        sidebar.hear(host(
+            vec![session("s", 10, vec![view(1, 0, "/w/a", "claude")])],
+            vec![agent("s", 1, Status::Waiting, None)],
+        ));
+        assert_eq!(sidebar.counts.waiting, 1);
+        assert_eq!(sidebar.counts.new, 0);
+        let buffer = collapsed(&mut sidebar, 4, moment(160_000));
+        let row: String = (0..COLLAPSED_ROWS - 1)
+            .map(|x| buffer[(x, 2)].symbol())
+            .collect();
+        assert_eq!(row.trim_end(), "◈1");
+        assert_eq!(buffer[(0, 2)].fg, moonlight::YELLOW);
+        assert!(buffer[(0, 2)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(1, 2)].fg, moonlight::YELLOW);
+        assert!(buffer[(1, 2)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn collapsed_view_changes_when_only_waiting_count_changes() {
+        let mut sidebar = fresh();
+        sidebar.hear(host(
+            vec![session("s", 10, vec![view(1, 0, "/w/a", "claude")])],
+            vec![],
+        ));
+        let narrow = Rect::new(0, 0, COLLAPSED, 8);
+        sidebar.collapse(narrow);
+        let before = sidebar.view();
+        assert!(matches!(
+            before,
+            SidebarView::Collapsed {
+                tallies: (0, 0, 0, 0),
+                ..
+            }
+        ));
+        sidebar.hear(host(
+            vec![session("s", 10, vec![view(1, 0, "/w/a", "claude")])],
+            vec![agent("s", 1, Status::Waiting, None)],
+        ));
+        let after = sidebar.view();
+        assert_ne!(before, after);
+        assert!(matches!(
+            after,
+            SidebarView::Collapsed {
+                tallies: (1, 0, 0, 0),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn collapsed_the_sidebar_truncates_three_digit_waiting_counts() {
+        let mut sidebar = fresh();
+        let per_tab = u32::try_from(projects::LAYOUT_VIEWS_MAX).unwrap();
+        let views: Vec<View> = (1..=100)
+            .map(|id| view(id, (id - 1) / per_tab, "/w/a", "claude"))
+            .collect();
+        let agents: Vec<Agent> = (1..=100)
+            .map(|id| agent("s", id, Status::Waiting, None))
+            .collect();
+        sidebar.hear(host(vec![session("s", 10, views)], agents));
+        assert_eq!(sidebar.counts.waiting, 100);
+        let buffer = collapsed(&mut sidebar, 4, moment(160_000));
+        let row: String = (0..COLLAPSED_ROWS - 1)
+            .map(|x| buffer[(x, 2)].symbol())
+            .collect();
+        assert_eq!(row.trim_end(), "◈1…");
     }
 
     #[test]
