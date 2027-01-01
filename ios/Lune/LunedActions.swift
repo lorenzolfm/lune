@@ -210,9 +210,20 @@ extension Luned {
 
     func watchedHost(for terminal: TerminalKey) -> String? {
         let name = terminal.machine()
-        guard let via = model?.machines.first(where: { $0.name == name })?.at.via, !via.isEmpty
+        guard let via = machineReaches.first(where: { $0.name == name })?.via,
+            directReach(via: via) != nil
         else { return nil }
         return via
+    }
+
+    func refreshForRetry(of terminal: TerminalKey) async {
+        if let host = watchedHost(for: terminal) {
+            if await refreshHost(via: host) == .settled { return }
+        } else {
+            await refresh()
+        }
+        guard !Task.isCancelled else { return }
+        await waitForGather()
     }
 
     func reachedRoute(to terminal: TerminalKey) -> At? {

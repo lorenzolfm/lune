@@ -28,6 +28,59 @@ nonisolated private final class FakeTelling: Telling, @unchecked Sendable {
 struct HostRefreshTests {
     private static let stalled: Duration = .seconds(10)
 
+    @Test func watchedHostResolvesDirectRelayedAndMissingMachines() async throws {
+        let refused = Reached.unreached(why: Explained("refused"), since: nil)
+        let direct = emptyMachine("mac", reached: refused)
+        let relayed = Machine(
+            name: "vps", at: At(via: "hub", on: "vps"), reached: refused,
+            mainOrchestrator: nil, held: .untold, tally: Tally(waiting: 0, dots: 0, busy: 0))
+        try await withLuned(watching: "hub", machines: [direct, relayed]) { luned in
+            let mac = FakeTerminalKey(machine: "mac", visitKey: "1")
+            let vps = FakeTerminalKey(machine: "vps", visitKey: "2")
+            try luned.add("mac")
+            #expect(luned.watchedHost(for: mac) == "mac")
+            #expect(luned.watchedHost(for: vps) == "hub")
+            #expect(luned.watchedHost(for: FakeTerminalKey(machine: "box", visitKey: "3")) == nil)
+            luned.remove("hub")
+            #expect(luned.watchedHost(for: vps) == nil)
+            #expect(luned.watchedHost(for: mac) == "mac")
+        }
+    }
+
+    @Test func terminalRetryRefreshesOnlyItsHostUnlessTheRouteIsMissing() async throws {
+        try await withObservedLuned(host: "mac") { luned, observers in
+            try luned.add("linux")
+            try #require(observers.value.count == 2)
+            for observer in observers.value {
+                observer.lost(why: Explained("offline"))
+            }
+            await waitUntil {
+                luned.reaches.allSatisfy {
+                    if case .unreached = $0.reached { true } else { false }
+                }
+            }
+            await luned.waitForGather()
+
+            let mac = FakeTerminalKey(machine: "mac", visitKey: "1")
+            let targeted = Task { await luned.refreshForRetry(of: mac) }
+            await waitUntil { observers.value.count == 3 }
+            try #require(observers.value.count == 3)
+            observers.value[2].changed(telling: FakeTelling(id: 1))
+            await targeted.value
+            #expect(luned.reachedRoute(to: mac) == At(via: "mac", on: nil))
+            #expect(!luned.isMachineReached("linux"))
+
+            let missing = FakeTerminalKey(machine: "box", visitKey: "2")
+            let fallback = Task { await luned.refreshForRetry(of: missing) }
+            await waitUntil { observers.value.count == 4 }
+            try #require(observers.value.count == 4)
+            observers.value[3].changed(telling: FakeTelling(id: 2))
+            await fallback.value
+            #expect(luned.isMachineReached("linux"))
+            #expect(luned.reachedRoute(to: missing) == nil)
+        }
+    }
+
     @Test func refreshHostSettlesOnUpdateAndLoss() async throws {
         try await withObservedLuned(host: "mac") { luned, observers in
             observers.value[0].changed(telling: FakeTelling(id: 1))

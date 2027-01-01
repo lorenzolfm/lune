@@ -136,8 +136,6 @@ struct TerminalTopBanner: View {
     let fitPhone: () -> Void
     let dismissSizeNotice: () -> Void
 
-    private var isShown: Bool { if case .shown = seeing { true } else { false } }
-
     var body: some View {
         VStack(spacing: 0) {
             switch seeing {
@@ -148,7 +146,7 @@ struct TerminalTopBanner: View {
             case .opening, .shown, .paused, .closed, .ended(_, nil):
                 if let failed {
                     ErrorBanner(failed, dismiss: dismissFailed)
-                } else if pendingInput > 0, isShown {
+                } else if pendingInput > 0, seeing.isShown {
                     PendingInputNotice(count: pendingInput)
                 }
             }

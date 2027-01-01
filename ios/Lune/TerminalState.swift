@@ -83,63 +83,38 @@ struct TerminalAutoRetry: Equatable {
     }
 }
 
-struct TerminalManualRetry: Equatable {
-    private var activeAttempt: UInt64?
-    private var nextAttempt: UInt64 = 0
-    private var reopenedDuringAttempt = false
-    private var lastReopenedRoute: At?
+enum TerminalManualRetry: Equatable {
+    case idle
+    case refreshing
+    case reopened(At)
 
-    var isRefreshing: Bool { activeAttempt != nil }
+    mutating func begin(viewing: TerminalRun, seeing: Seeing) -> Bool {
+        guard case .running = viewing, seeing.isEnded, self != .refreshing else { return false }
+        self = .refreshing
+        return true
+    }
 
-    mutating func begin(seeing: Seeing) -> UInt64? {
-        if case .closed = seeing { return nil }
-        guard activeAttempt == nil else { return nil }
-        nextAttempt += 1
-        activeAttempt = nextAttempt
-        reopenedDuringAttempt = false
-        lastReopenedRoute = nil
-        return nextAttempt
+    mutating func finish(seeing: Seeing, reachedRoute: At?) -> Bool {
+        guard self == .refreshing else { return false }
+        guard seeing.awaitsFrames else {
+            self = .idle
+            return false
+        }
+        self = reachedRoute.map(Self.reopened) ?? .idle
+        return true
     }
 
     mutating func shouldReopenForRoute(
-        _ route: At, seeing: Seeing, isSceneActive: Bool
+        _ route: At?, viewing: TerminalRun, seeing: Seeing
     ) -> Bool {
-        if lastReopenedRoute == route {
-            lastReopenedRoute = nil
+        guard let route else {
+            if case .reopened = self { self = .idle }
             return false
         }
-        lastReopenedRoute = nil
-        guard isSceneActive, seeing.awaitsFrames else { return false }
-        if activeAttempt != nil {
-            reopenedDuringAttempt = true
-        }
-        return true
-    }
-
-    mutating func noteRouteLost() {
-        lastReopenedRoute = nil
-    }
-
-    mutating func finish(
-        attempt: UInt64,
-        isViewing: Bool,
-        seeing: Seeing,
-        reachedRoute: At?
-    ) -> Bool {
-        guard activeAttempt == attempt else { return false }
-        let alreadyReopened = reopenedDuringAttempt
-        activeAttempt = nil
-        reopenedDuringAttempt = false
-        if case .closed = seeing { return false }
-        guard isViewing, !alreadyReopened else { return false }
-        lastReopenedRoute = reachedRoute
-        return true
-    }
-
-    mutating func cancel() {
-        activeAttempt = nil
-        reopenedDuringAttempt = false
-        lastReopenedRoute = nil
+        let alreadyOpened = self == .reopened(route)
+        self = .idle
+        guard case .running = viewing else { return false }
+        return seeing.awaitsFrames && !alreadyOpened
     }
 }
 
@@ -158,6 +133,8 @@ enum Seeing {
         case .opening, .closed: nil
         }
     }
+
+    var isShown: Bool { if case .shown = self { true } else { false } }
 
     var isEnded: Bool {
         if case .ended = self { true } else { false }
@@ -179,8 +156,8 @@ enum Seeing {
 
     var retrying: Seeing {
         switch self {
-        case .closed: .closed
-        case .shown(let store, _), .paused(let store), .reopening(let store), .ended(_, let store?):
+        case .shown, .closed: self
+        case .paused(let store), .reopening(let store), .ended(_, let store?):
             .reopening(store)
         case .opening, .ended(_, nil):
             .opening
@@ -262,16 +239,6 @@ enum SizeMode {
         switch self {
         case .takenBack: .desktop
         case .wantPhone, .opening, .holding, .desktop, .dropped, .unsupported: self
-        }
-    }
-
-    func ended(_ end: HoldEnd) -> (mode: SizeMode, failure: String?) {
-        switch end {
-        case .takenBack: (.takenBack, nil)
-        case .unsupported: (.unsupported, nil)
-        case .closed: (.dropped, nil)
-        case .released: (self, nil)
-        case .lost(let why), .refused(let why): (.dropped, why)
         }
     }
 }

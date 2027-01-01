@@ -173,6 +173,25 @@ struct TerminalGridStoreTests {
         #expect(store.isScrolledBack && store.atOldest)
     }
 
+    @Test func manualRetryCannotReplaceALiveStream() {
+        let store = TerminalGridStore(makeGrid(["prompt"]))
+        let view = FakeStoreTerminalView()
+        let live = Seeing.shown(store, through: view)
+        var retry = TerminalManualRetry.idle
+        let started = retry.begin(viewing: .running(opens: 1), seeing: live)
+        #expect(!started)
+        retry = .refreshing
+        let reopened = retry.finish(seeing: live, reachedRoute: At(via: "mac", on: nil))
+        #expect(!reopened)
+        #expect(retry == .idle)
+        guard case .shown(let retained, let stream) = live.retrying else {
+            Issue.record("expected the live stream to stay attached")
+            return
+        }
+        #expect(retained === store)
+        #expect(stream === view)
+    }
+
     @Test func seeingShownReusesExistingStoreAndSkipsStateTransitionForSameView() {
         let firstView = FakeStoreTerminalView()
         let secondView = FakeStoreTerminalView()
