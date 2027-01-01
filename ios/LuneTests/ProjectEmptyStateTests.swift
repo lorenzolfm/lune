@@ -305,26 +305,29 @@ struct ProjectViewStateTests {
 
         for machine in [reached, reaching, offline] {
             let state = ProjectViewState(project: nil, machine: machine, seat: seat)
-            #expect(state == .listingFailed(why: "daemon failed", machine: machine))
+            guard case .listingFailed(let why, let failedMachine) = state else {
+                Issue.record("Expected a listing failure")
+                continue
+            }
+            #expect(why == "daemon failed")
+            #expect(sameMachines([failedMachine], [machine]))
             #expect(state.statusAnnouncement == Spoken.error("daemon failed"))
         }
     }
 
     @Test func resolvesOfflineAndConnectingHostsWithoutFallbackNotice() {
-        let offlineUntold = makeMachine(
-            "mac",
-            reached: .unreached(why: Explained("offline"), since: nil),
-            held: .untold)
-        let offlineKept = makeMachine(
-            "mac",
-            reached: .unreached(why: Explained("offline"), since: nil),
-            held: .kept(projects: []))
+        let offline = Reached.unreached(why: Explained("offline"), since: nil)
+        let offlineUntold = makeMachine("mac", reached: offline, held: .untold)
+        let offlineKept = makeMachine("mac", reached: offline, held: .kept(projects: []))
         let reachingUntold = makeMachine("mac", reached: .reaching, held: .untold)
         let reachingKept = makeMachine("mac", reached: .reaching, held: .kept(projects: []))
 
         for machine in [offlineUntold, offlineKept, reachingUntold, reachingKept] {
             let state = ProjectViewState(project: nil, machine: machine, seat: seat)
-            #expect(state == .away)
+            guard case .away = state else {
+                Issue.record("Expected an away state")
+                continue
+            }
             #expect(state.statusAnnouncement == nil)
         }
     }

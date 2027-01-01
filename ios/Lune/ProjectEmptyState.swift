@@ -141,7 +141,7 @@ struct WorktreeEmptyStateView: View {
     }
 }
 
-enum ProjectViewState: Equatable {
+enum ProjectViewState {
     case available(Project, machine: Machine)
     case listingFailed(why: String, machine: Machine)
     case away
