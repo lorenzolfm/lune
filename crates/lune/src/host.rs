@@ -20463,8 +20463,11 @@ impl App {
                     .sidebar
                     .free_agent(&open.source.machine(), open.worktree)
                     .is_some();
-            open.panel
-                .draw(buffer, diff_area, shortcuts, has_free_agent)
+            let (diff_cadence, cursor) =
+                open.panel
+                    .draw(buffer, diff_area, now.system, shortcuts, has_free_agent);
+            cadence.merge(diff_cadence);
+            cursor
         });
         let (beside, log_cursor) = match &mut self.log {
             Some(open) => {
