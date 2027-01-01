@@ -15,10 +15,12 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr as _;
 
 use crate::agents::Harness;
 use crate::brief::{self, BoxRoom};
 use crate::cursor::{self, CursorPlacement, Field};
+use crate::diff_panel::truncate_with_ellipsis;
 use crate::menu::{self, DiscardGuard, DiscardOutcome, Hint, PaneKey, SourceControlIntent};
 use crate::moonlight;
 use crate::notices::Level;
@@ -492,6 +494,14 @@ struct PullDraft {
     body: String,
     base: String,
     draft: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrawerFooterState {
+    Loading,
+    Failed,
+    Clean,
+    Populated,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1191,21 +1201,111 @@ impl SourceControlDrawer {
         (diff_area, drawer_area)
     }
 
-    fn header(&self) -> String {
-        let mut parts = vec!["Source Control".to_owned()];
-        if let Some(status) = &self.status {
-            parts.push(sanitize_display(
-                status.branch.as_deref().unwrap_or("detached"),
-            ));
+    pub(crate) fn footer_state(&self) -> DrawerFooterState {
+        match (&self.reading, &self.status) {
+            (Reading::Failed(_), None) => DrawerFooterState::Failed,
+            (Reading::Idle | Reading::InFlight, None) => DrawerFooterState::Loading,
+            (_, Some(status)) if status.files.is_empty() => DrawerFooterState::Clean,
+            (_, Some(_)) => DrawerFooterState::Populated,
         }
-        if let Some(ask) = &self.in_flight {
-            parts.push(ask.label().to_owned());
+    }
+
+    fn header(&self, width: usize) -> String {
+        if width == 0 {
+            return String::new();
+        }
+        let branch = self
+            .status
+            .as_ref()
+            .map(|status| sanitize_display(status.branch.as_deref().unwrap_or("detached")));
+        let detail = if let Some(ask) = &self.in_flight {
+            Some(ask.label().to_owned())
         } else if matches!(self.reading, Reading::InFlight) {
-            parts.push(SourceControlAsk::Status.label().to_owned());
-        } else if let Some(status) = &self.status {
-            parts.push(counts(status));
-        }
-        format!(" {}", parts.join(" · "))
+            Some(SourceControlAsk::Status.label().to_owned())
+        } else {
+            self.status.as_ref().map(counts)
+        };
+        let full_title = " Source Control";
+        let short_title = " Git";
+        let sep = " · ";
+        let fitted = match (branch.as_deref(), detail.as_deref()) {
+            (Some(branch), Some(detail)) => {
+                let full_overhead = full_title.width() + sep.width() * 2 + detail.width();
+                let short_branch_overhead = short_title.width() + sep.width() * 2 + detail.width();
+                let short_detail_overhead = short_title.width() + sep.width() + detail.width();
+                if full_overhead + branch.width() <= width {
+                    format!("{full_title}{sep}{branch}{sep}{detail}")
+                } else if full_overhead + 2 <= width {
+                    let branch_budget = width - full_overhead;
+                    let trimmed = truncate_with_ellipsis(branch, branch_budget);
+                    format!("{full_title}{sep}{trimmed}{sep}{detail}")
+                } else if short_branch_overhead + branch.width() <= width {
+                    format!("{short_title}{sep}{branch}{sep}{detail}")
+                } else if short_branch_overhead + 2 <= width {
+                    let branch_budget = width - short_branch_overhead;
+                    let trimmed = truncate_with_ellipsis(branch, branch_budget);
+                    format!("{short_title}{sep}{trimmed}{sep}{detail}")
+                } else if short_detail_overhead <= width {
+                    format!("{short_title}{sep}{detail}")
+                } else {
+                    format!(
+                        " {}",
+                        truncate_with_ellipsis(detail, width.saturating_sub(1))
+                    )
+                }
+            }
+            (None, Some(detail)) => {
+                if full_title.width() + sep.width() + detail.width() <= width {
+                    format!("{full_title}{sep}{detail}")
+                } else if short_title.width() + sep.width() + detail.width() <= width {
+                    format!("{short_title}{sep}{detail}")
+                } else {
+                    format!(
+                        " {}",
+                        truncate_with_ellipsis(detail, width.saturating_sub(1))
+                    )
+                }
+            }
+            (Some(branch), None) => {
+                let full_overhead = full_title.width() + sep.width();
+                let short_overhead = short_title.width() + sep.width();
+                if full_overhead + branch.width() <= width {
+                    format!("{full_title}{sep}{branch}")
+                } else if full_overhead + 2 <= width {
+                    let trimmed = truncate_with_ellipsis(branch, width - full_overhead);
+                    format!("{full_title}{sep}{trimmed}")
+                } else if short_overhead + branch.width() <= width {
+                    format!("{short_title}{sep}{branch}")
+                } else if short_overhead + 2 <= width {
+                    let trimmed = truncate_with_ellipsis(branch, width - short_overhead);
+                    format!("{short_title}{sep}{trimmed}")
+                } else if short_title.width() <= width {
+                    short_title.to_owned()
+                } else {
+                    format!(
+                        " {}",
+                        truncate_with_ellipsis(branch, width.saturating_sub(1))
+                    )
+                }
+            }
+            (None, None) => {
+                if full_title.width() <= width {
+                    full_title.to_owned()
+                } else if short_title.width() <= width {
+                    short_title.to_owned()
+                } else {
+                    format!(
+                        " {}",
+                        truncate_with_ellipsis("Git", width.saturating_sub(1))
+                    )
+                }
+            }
+        };
+        assert!(
+            fitted.width() <= width,
+            "drawer header fits within available width"
+        );
+        fitted
     }
 
     fn empty_note(&self, shortcuts: SingleKeyShortcuts) -> Option<(String, Style)> {
@@ -1245,7 +1345,7 @@ impl SourceControlDrawer {
         buffer.set_line(
             area.x,
             area.y,
-            &Line::styled(self.header(), header_style),
+            &Line::styled(self.header(usize::from(area.width)), header_style),
             area.width,
         );
         if area.height <= 1 {
@@ -2906,5 +3006,99 @@ mod tests {
         assert!(!render(&mut pull).contains("Press again to discard"));
         pull.key(&press(KeyCode::Esc), ON);
         assert!(!pull.has_modal());
+    }
+
+    #[test]
+    fn drawer_footer_state_and_header_fit_across_widths() {
+        let render_header = |drawer: &SourceControlDrawer, width: u16| {
+            let area = Rect::new(0, 0, width, 4);
+            let mut buffer = Buffer::empty(area);
+            let _ = drawer.draw_drawer(&mut buffer, area, ON);
+            (0..width)
+                .map(|x| buffer[(x, 0)].symbol())
+                .collect::<String>()
+        };
+
+        let mut drawer = SourceControlDrawer::new();
+        assert_eq!(drawer.footer_state(), DrawerFooterState::Loading);
+        assert_eq!(drawer.open(), DrawerAction::Ask(SourceControlAsk::Status));
+        assert_eq!(drawer.footer_state(), DrawerFooterState::Loading);
+        assert_eq!(render_header(&drawer, 23), " Git · reading status… ");
+
+        assert!(!drawer.answered(SourceControlAnswer::Status(Err(
+            "not a git repository".to_owned()
+        ))));
+        assert_eq!(drawer.footer_state(), DrawerFooterState::Failed);
+        assert_eq!(render_header(&drawer, 23).trim_end(), " Source Control");
+        assert_eq!(render_header(&drawer, 10).trim_end(), " Git");
+
+        assert!(
+            !drawer.answered(SourceControlAnswer::Status(Ok(WorktreeStatus {
+                branch: Some("feat/checkout-retry-handling".to_owned()),
+                base_branch: Some("main".to_owned()),
+                upstream: Some(Divergence {
+                    ahead: 1,
+                    behind: 2,
+                }),
+                files: Vec::new(),
+                in_progress: None,
+                head_message: None,
+            })))
+        );
+        assert_eq!(drawer.footer_state(), DrawerFooterState::Clean);
+
+        assert!(
+            !drawer.answered(SourceControlAnswer::Status(Ok(WorktreeStatus {
+                branch: Some("feat/checkout-retry-handling".to_owned()),
+                base_branch: Some("main".to_owned()),
+                upstream: Some(Divergence {
+                    ahead: 1,
+                    behind: 2,
+                }),
+                files: vec![
+                    WorktreeFile {
+                        path: "src/a.rs".to_owned(),
+                        state: FileState::Staged,
+                    },
+                    WorktreeFile {
+                        path: "src/b.rs".to_owned(),
+                        state: FileState::PartlyStaged,
+                    },
+                    WorktreeFile {
+                        path: "src/c.rs".to_owned(),
+                        state: FileState::Unstaged,
+                    },
+                    WorktreeFile {
+                        path: "src/d.rs".to_owned(),
+                        state: FileState::Unstaged,
+                    },
+                    WorktreeFile {
+                        path: "src/e.rs".to_owned(),
+                        state: FileState::Untracked,
+                    },
+                ],
+                in_progress: None,
+                head_message: None,
+            })))
+        );
+        assert_eq!(drawer.footer_state(), DrawerFooterState::Populated);
+
+        assert_eq!(render_header(&drawer, 23), " Git · 2/5 staged ↑1 ↓2");
+        assert_eq!(
+            render_header(&drawer, 43),
+            " Source Control · feat/… · 2/5 staged ↑1 ↓2"
+        );
+        assert_eq!(
+            render_header(&drawer, 83).trim_end(),
+            " Source Control · feat/checkout-retry-handling · 2/5 staged ↑1 ↓2"
+        );
+        assert_eq!(
+            render_header(&drawer, 95).trim_end(),
+            " Source Control · feat/checkout-retry-handling · 2/5 staged ↑1 ↓2"
+        );
+        let ultra_narrow = render_header(&drawer, 14);
+        assert_eq!(ultra_narrow, " 2/5 staged ↑…");
+        let tiny = render_header(&drawer, 1);
+        assert_eq!(tiny, " ");
     }
 }
