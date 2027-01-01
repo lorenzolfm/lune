@@ -12,7 +12,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr as _;
 
 use crate::actions::PressedKey;
 use crate::ask::{self, Ask};
@@ -22,6 +21,7 @@ use crate::machines::Machine;
 use crate::menu::Hint;
 use crate::moonlight;
 use crate::sidebar::{self, ACCENT};
+use crate::sweep::cells;
 
 pub const AGAIN: Duration = Duration::from_secs(60);
 
@@ -41,19 +41,21 @@ const ISSUES_OFF: &str = "   the repository has its issues turned off on GitHub"
 
 const CONFLICTS: &str = "conflicts";
 
-const CONFLICTS_CUT: &str = "conflicts ";
-
 const SIDE_SEPARATOR: &str = " · ";
 
+const LABEL_SEPARATOR: &str = ", ";
+
 const _: () = assert!(CONFLICTS.is_ascii());
-const _: () = assert!(CONFLICTS_CUT.len() == CONFLICTS.len() + 1);
-const _: () = assert!(CONFLICTS_CUT.as_bytes()[CONFLICTS.len()] == b' ');
 
 const ASK_ROWS_MIN: u16 = 4;
 
 const CONTENT_WIDTH_MAX: usize = 120;
 
-const NARROW_WIDTH_MIN: usize = 64;
+const PANE_WIDTH_WITH_METADATA_MIN: usize = 64;
+
+const SIDE_GAP: usize = 2;
+
+const _: () = assert!(PANE_WIDTH_WITH_METADATA_MIN <= CONTENT_WIDTH_MAX);
 
 mod list_state {
     use std::num::NonZeroUsize;
@@ -66,8 +68,8 @@ mod list_state {
     use ratatui::text::{Line, Span};
 
     use super::{
-        AGAIN, ASKING, ISSUES_OFF, SIDE_SEPARATOR, Side, UNHOSTED, row, side_width_issue,
-        side_width_pull,
+        AGAIN, ASKING, ISSUES_OFF, LABEL_SEPARATOR, SIDE_SEPARATOR, Side, UNHOSTED, row,
+        side_width_issue, side_width_pull,
     };
     use crate::home::Focus;
     use crate::menu;
@@ -744,7 +746,7 @@ mod list_state {
                         let here = self.cursor == Some(Item::Issue(issue.number));
                         let state = selection_state(here, list_focused);
                         let marked = self.marked.contains(&Item::Issue(issue.number));
-                        let side = issue.labels.join(", ");
+                        let side = issue.labels.join(LABEL_SEPARATOR);
                         let issue_label = issue.number.to_string();
                         lines.push(row(
                             width,
@@ -1321,7 +1323,9 @@ fn project_head(named: &Named, width: usize) -> Line<'static> {
     };
     let budget = width.saturating_sub(2);
     let shown_name = sidebar::cut(name, budget);
-    let remaining = budget.saturating_sub(shown_name.width());
+    let name_width = cells(&shown_name);
+    assert!(name_width <= budget);
+    let remaining = budget - name_width;
     let mut spans = vec![
         Span::raw(" "),
         Span::styled(
@@ -1334,36 +1338,26 @@ fn project_head(named: &Named, width: usize) -> Line<'static> {
     if remaining > 2 {
         let short_cwd = sidebar::short_cwd(dir.as_str());
         let shown_cwd = sidebar::cut(&short_cwd, remaining - 2);
+        assert!(cells(&shown_cwd) <= remaining - 2);
         spans.push(Span::styled(format!("  {shown_cwd}"), dim));
     }
     Line::from(spans)
 }
 
 fn side_width_pull(pull: &work::Pull) -> usize {
+    let mut width = cells(pull.branch.as_str());
     if pull.mergeability == Some(lune_protocol::github::Mergeability::Conflicting) {
-        let draft = if pull.draft {
-            SIDE_SEPARATOR.width() + "draft".len()
-        } else {
-            0
-        };
-        CONFLICTS.len() + SIDE_SEPARATOR.width() + pull.branch.as_str().width() + draft
-    } else if pull.draft {
-        pull.branch.as_str().width() + SIDE_SEPARATOR.width() + "draft".len()
-    } else {
-        pull.branch.as_str().width()
+        width += CONFLICTS.len() + cells(SIDE_SEPARATOR);
     }
+    if pull.draft {
+        width += cells(SIDE_SEPARATOR) + "draft".len();
+    }
+    width
 }
 
 fn side_width_issue(issue: &work::Issue) -> usize {
-    if issue.labels.is_empty() {
-        return 0;
-    }
-    let labels: usize = issue
-        .labels
-        .iter()
-        .map(|label| label.as_str().width())
-        .sum();
-    labels + (issue.labels.len() - 1) * 2
+    let labels: usize = issue.labels.iter().map(|label| cells(label)).sum();
+    labels + issue.labels.len().saturating_sub(1) * cells(LABEL_SEPARATOR)
 }
 
 fn row(
@@ -1386,25 +1380,24 @@ fn row(
     );
     let lead = moonlight::SELECTION_GUTTER + mark.width() + number.width();
     let room = effective_width.saturating_sub(lead + 1);
-    let narrow = width < NARROW_WIDTH_MIN;
-    let side_room = if narrow {
+    let shown_room = if width < PANE_WIDTH_WITH_METADATA_MIN {
         match side {
             Side::Plain(_) => 0,
-            Side::Conflicting { .. } => (CONFLICTS.len() + 2).min(room / 2),
+            Side::Conflicting { .. } => CONFLICTS.len().min((room / 2).saturating_sub(SIDE_GAP)),
         }
     } else {
-        let rail_width = max_side_width.min(room / 3);
-        if rail_width == 0 {
-            0
-        } else {
-            (rail_width + 2).min(room)
-        }
+        max_side_width.min(room / 3)
+    };
+    let side_room = if shown_room == 0 {
+        0
+    } else {
+        SIDE_GAP + shown_room
     };
     assert!(side_room <= room);
-    let title_room = room.saturating_sub(side_room);
-    assert_eq!(title_room + side_room, room);
+    let title_room = room - side_room;
     let title = sidebar::cut(title, title_room);
-    let gap = title_room.saturating_sub(title.width());
+    let title_width = cells(&title);
+    assert!(title_width <= title_room);
     let title_style = if state == moonlight::SelectionState::Focused {
         Style::new()
             .fg(moonlight::TEXT)
@@ -1413,36 +1406,26 @@ fn row(
         Style::new().fg(moonlight::TEXT)
     };
     let mut spans = vec![mark, number, Span::styled(title, title_style)];
-    if side_room > 2 {
-        let shown_room = side_room - 2;
-        if narrow {
-            if matches!(side, Side::Conflicting { .. }) {
-                let red = Style::new().fg(moonlight::RED);
-                spans.push(Span::raw(" ".repeat(gap + 2)));
-                spans.push(Span::styled(sidebar::cut(CONFLICTS, shown_room), red));
+    if shown_room > 0 {
+        let gap = title_room - title_width + SIDE_GAP;
+        match side {
+            Side::Plain("") => {}
+            Side::Plain(text) => {
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(sidebar::cut(text, shown_room), dim));
             }
-        } else {
-            match side {
-                Side::Plain(text) if !text.is_empty() => {
-                    spans.push(Span::raw(" ".repeat(gap + 2)));
-                    spans.push(Span::styled(sidebar::cut(text, shown_room), dim));
-                }
-                Side::Plain(_) => {}
-                Side::Conflicting { branch, draft } => {
-                    let red = Style::new().fg(moonlight::RED);
-                    spans.push(Span::raw(" ".repeat(gap + 2)));
-                    if shown_room > CONFLICTS.len() {
-                        spans.push(Span::styled(CONFLICTS, red));
-                        let rest = if draft {
-                            format!("{SIDE_SEPARATOR}{branch}{SIDE_SEPARATOR}draft")
-                        } else {
-                            format!("{SIDE_SEPARATOR}{branch}")
-                        };
-                        let rest = sidebar::cut(&rest, shown_room - CONFLICTS.len());
-                        spans.push(Span::styled(rest, dim));
+            Side::Conflicting { branch, draft } => {
+                let red = Style::new().fg(moonlight::RED);
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(sidebar::cut(CONFLICTS, shown_room), red));
+                if shown_room > CONFLICTS.len() {
+                    let rest = if draft {
+                        format!("{SIDE_SEPARATOR}{branch}{SIDE_SEPARATOR}draft")
                     } else {
-                        spans.push(Span::styled(sidebar::cut(CONFLICTS_CUT, shown_room), red));
-                    }
+                        format!("{SIDE_SEPARATOR}{branch}")
+                    };
+                    let rest = sidebar::cut(&rest, shown_room - CONFLICTS.len());
+                    spans.push(Span::styled(rest, dim));
                 }
             }
         }
@@ -1450,7 +1433,8 @@ fn row(
     let mut line = Line::from(spans);
     if state != moonlight::SelectionState::None {
         let content_width = effective_width.saturating_sub(moonlight::SELECTION_GUTTER);
-        let pad = content_width.saturating_sub(line.width());
+        let painted: usize = line.spans.iter().map(|span| cells(&span.content)).sum();
+        let pad = content_width.saturating_sub(painted);
         if pad > 0 {
             line.spans.push(Span::raw(" ".repeat(pad)));
         }
@@ -1464,6 +1448,7 @@ mod tests {
     use lune_protocol::github::Mergeability;
     use luned::asks::{AskWire, Marked};
     use luned::work::{Issue, IssueNumber, Issues, Item, More, Pull, PullNumber, Work};
+    use unicode_width::UnicodeWidthStr as _;
 
     use super::*;
     use crate::menu;
@@ -3237,6 +3222,51 @@ mod tests {
                     assert!(!colourless[(0, 4)].modifier.contains(Modifier::REVERSED));
                 } else {
                     assert!(!colourless[(0, 3)].modifier.contains(Modifier::REVERSED));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_conflict_reserves_a_gap_only_when_the_badge_fits() {
+        let mut home = home();
+        home.listed(Ok(sample_work()), Instant::now());
+        assert_eq!(shown(&mut home, 16, 12)[3], "▸ ◇ !1234  Fix…");
+        assert_eq!(shown(&mut home, 17, 12)[3], "▸ ◇ !1234  Fix …");
+        assert_eq!(shown(&mut home, 18, 12)[3], "▸ ◇ !1234  Fi…  …");
+    }
+
+    #[test]
+    fn project_header_leaves_a_trailing_cell_after_a_multilingual_name() {
+        let mut home = home();
+        let _ = home.named("لاｶﾞلا", &Dir::parse("/work/payments").unwrap());
+        let area = Rect::new(0, 0, 14, 1);
+        let mut buffer = Buffer::empty(area);
+        home.draw_lists(&mut buffer, area, Focus::Insert);
+        assert_eq!(buffer[(9, 0)].symbol(), "w");
+        assert_eq!(buffer[(12, 0)].symbol(), "…");
+        assert_eq!(buffer[(13, 0)].symbol(), " ");
+    }
+
+    #[test]
+    fn rails_and_selection_use_the_cells_painted_by_the_terminal() {
+        for (branch, labels) in [("Pلاｶﾞxy", &["L"][..]), ("P", &["Lلا", "ｶﾞ"][..])] {
+            let mut home = home();
+            home.listed(
+                Ok(work(&[(1, "Issue", labels)], &[(2, "لاｶﾞ", branch, false)])),
+                Instant::now(),
+            );
+            for (width, rail) in [(64, 56), (120, 112), (172, 112)] {
+                let area = Rect::new(0, 0, width, 8);
+                let mut buffer = Buffer::empty(area);
+                home.draw_lists(&mut buffer, area, Focus::Insert);
+                assert_eq!(buffer[(rail, 3)].symbol(), "P");
+                assert_eq!(buffer[(rail, 6)].symbol(), "L");
+                assert_ne!(buffer[(rail + 6, 3)].symbol(), "…");
+                assert_ne!(buffer[(rail + 6, 6)].symbol(), "…");
+                assert_eq!(buffer[(rail + 7, 3)].bg, moonlight::SELECTION_FOCUSED);
+                if width > 120 {
+                    assert_eq!(buffer[(120, 3)].bg, ratatui::style::Color::Reset);
                 }
             }
         }
