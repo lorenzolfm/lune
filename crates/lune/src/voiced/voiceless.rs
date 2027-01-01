@@ -147,7 +147,13 @@ pub fn mouth(voiced: Voiced, _: VoiceFiles, _: Echo) -> Mouth {
 }
 
 impl Mouth {
-    pub fn read(&mut self, _: &str, _: &Quiet, _: impl Fn() -> f32) -> Result<(), String> {
+    pub fn read(
+        &mut self,
+        _: &str,
+        _: &Quiet,
+        _: impl Fn() -> f32,
+        _: impl FnMut(&str),
+    ) -> Result<(), String> {
         match self.voiced.0 {}
     }
 }

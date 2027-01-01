@@ -104,6 +104,33 @@ const WAITING: usize = 16;
 
 const SHOWN_CHARS: usize = 200;
 
+const _: () = assert!(SHOWN_CHARS > 0);
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Snippet(String);
+
+impl Snippet {
+    #[must_use]
+    pub fn new(text: &str) -> Option<Self> {
+        let mut chars = text
+            .split(|c: char| c.is_control() || c.is_whitespace())
+            .filter(|word| !word.is_empty())
+            .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+            .skip(1);
+        let mut line: String = chars.by_ref().take(SHOWN_CHARS).collect();
+        if line.is_empty() {
+            return None;
+        }
+        if chars.next().is_some() {
+            line.pop();
+            line.push('…');
+        }
+        assert!(line.chars().count() <= SHOWN_CHARS);
+        assert!(!line.contains(char::is_control));
+        Some(Self(line))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentRead {
     Queue,
@@ -292,7 +319,7 @@ impl Waiting {
 struct Now {
     number: u64,
     whose: Whose,
-    text: String,
+    text: Option<Snippet>,
     _reading: Reading,
 }
 
@@ -300,7 +327,6 @@ struct Now {
 struct Next {
     spoken: String,
     whose: Whose,
-    text: String,
 }
 
 #[derive(Debug, Default)]
@@ -422,11 +448,24 @@ impl Queue {
             }
             let Waiting { whose, text, .. } = next;
             return Some(Next {
-                spoken: text.clone(),
+                spoken: text,
                 whose,
-                text,
             });
         }
+    }
+
+    fn speaking(&mut self, number: u64, text: Snippet) -> bool {
+        let Some(now) = &mut self.now else {
+            return false;
+        };
+        if now.number != number {
+            return false;
+        }
+        if now.text.as_ref() == Some(&text) {
+            return false;
+        }
+        now.text = Some(text);
+        true
     }
 
     fn ended(&mut self, number: u64) -> bool {
@@ -902,6 +941,11 @@ impl Aloud {
     }
 
     #[must_use]
+    pub fn speaking(&mut self, number: u64, text: Snippet) -> bool {
+        self.queue.speaking(number, text)
+    }
+
+    #[must_use]
     pub fn ended(&mut self, number: u64, ended: Result<(), String>) -> Option<String> {
         let reading = self.queue.ended(number);
         let refused = self.go_on();
@@ -964,11 +1008,7 @@ impl Aloud {
             VoiceModel::Fetching(_) => return None,
             VoiceModel::Fetched => {}
         }
-        let Next {
-            spoken,
-            whose,
-            text,
-        } = self.queue.next(Instant::now())?;
+        let Next { spoken, whose } = self.queue.next(Instant::now())?;
         let held = &self.held;
         let echo = &self.echo;
         let voice = self
@@ -976,8 +1016,8 @@ impl Aloud {
             .get_or_insert_with(|| Voice::start(voiced, Arc::clone(held), echo.clone()));
         self.queue.numbered += 1;
         let number = self.queue.numbered;
+        let text = Snippet::new(&spoken);
         let reading = voice.read(number, spoken, self.speed.clone(), &self.events);
-        let text = one_line(&text, SHOWN_CHARS);
         self.queue.now = Some(Now {
             number,
             whose,
@@ -994,7 +1034,7 @@ impl Aloud {
         self.queue.now = Some(Now {
             number: 1,
             whose,
-            text: String::new(),
+            text: None,
             _reading: reading,
         });
         quiet
@@ -1009,7 +1049,9 @@ impl Aloud {
         if let Some(Now { whose, text, .. }) = &self.queue.now {
             return Some(Shown::Reading {
                 whose: whose.clone(),
-                text: text.clone(),
+                text: text
+                    .as_ref()
+                    .map_or_else(String::new, |snippet| snippet.0.clone()),
                 speed: self.speed.current(),
                 paused,
             });
@@ -1095,7 +1137,7 @@ mod tests {
         queue.now = Some(Now {
             number,
             whose,
-            text: String::new(),
+            text: None,
             _reading: reading,
         });
         quiet
@@ -2130,6 +2172,96 @@ mod tests {
                     assert_eq!(icon.is_some(), spot, "{button:?} in {width}: {row:?}");
                     if let Some(icon) = icon {
                         assert!(hit(icon), "{button:?} at {icon} in {width}: {row:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn snippet(text: &str) -> Snippet {
+        Snippet::new(text).expect("nonblank speech")
+    }
+
+    #[test]
+    fn snippets_bound_the_display_text_before_delivery() {
+        assert_eq!(Snippet::new("  \n\t\x1b\0 "), None);
+        assert_eq!(snippet("one\x1b\x07two\nthree").0, "one two three");
+        let exact = "é".repeat(SHOWN_CHARS);
+        assert_eq!(snippet(&exact).0, exact);
+        let long = format!("{exact} more");
+        assert_eq!(snippet(&long).0, one_line(&long, SHOWN_CHARS));
+    }
+
+    #[test]
+    fn speaking_updates_matching_utterance_and_sanitizes_text() {
+        let mut queue = Queue::default();
+        let _quiet = reading(&mut queue, 7);
+        assert!(queue.speaking(7, snippet("  first\n\tsegment  ")));
+        assert_eq!(
+            queue.now.as_ref().unwrap().text,
+            Some(snippet("first segment"))
+        );
+        assert!(
+            !queue.speaking(7, snippet("first segment")),
+            "identical segment should not mark dirty"
+        );
+        assert_eq!(
+            queue.now.as_ref().unwrap().text,
+            Some(snippet("first segment"))
+        );
+
+        let long = "x".repeat(SHOWN_CHARS + 20);
+        assert!(queue.speaking(7, snippet(&long)));
+        assert_eq!(queue.now.as_ref().unwrap().text, Some(snippet(&long)));
+    }
+
+    #[test]
+    fn speaking_ignores_stale_or_stopped_utterance_numbers() {
+        let mut queue = Queue::default();
+        assert!(!queue.speaking(1, snippet("nothing playing")));
+
+        let _quiet = reading(&mut queue, 3);
+        assert!(queue.speaking(3, snippet("active segment")));
+        assert!(!queue.speaking(2, snippet("late segment")));
+        assert!(!queue.speaking(4, snippet("future segment")));
+        assert_eq!(
+            queue.now.as_ref().unwrap().text,
+            Some(snippet("active segment"))
+        );
+
+        assert!(queue.stop());
+        assert!(!queue.speaking(3, snippet("after stop")));
+        assert!(queue.now.is_none());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn aloud_speaking_updates_shown_text_and_keeps_buttons_aligned() {
+        let (mut aloud, _quiet) = aloud_reading();
+        assert!(!aloud.speaking(99, snippet("wrong number")));
+        for segment in [
+            "Short.",
+            "A medium spoken sentence with punctuation!",
+            "A much longer spoken clause that must truncate cleanly before the speed badge and buttons on narrow bars.",
+        ] {
+            assert!(aloud.speaking(1, snippet(segment)));
+            let shown = aloud.shown().expect("reading is shown");
+            assert!(matches!(
+                &shown,
+                Shown::Reading { text, .. } if text == segment
+            ));
+            for width in [16u16, 28, 48] {
+                let (line, spots) = shown.line(usize::from(width));
+                let area = Rect::new(0, 0, width, 1);
+                let mut buffer = Buffer::empty(area);
+                buffer.set_line(0, 0, &line, width);
+                let placed = spots.placed(area);
+                for button in [Button::Pause, Button::Stop] {
+                    let icon = (0..width).find(|x| buffer[(*x, 0)].symbol() == button.icon());
+                    let hit = |x| placed.at(Position::new(x, 0)) == Some(&button);
+                    assert_eq!(icon.is_some(), (0..width).any(hit));
+                    if let Some(icon) = icon {
+                        assert!(hit(icon));
                     }
                 }
             }

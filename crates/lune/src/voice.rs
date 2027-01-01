@@ -5,10 +5,10 @@ use std::thread;
 
 use luned::log;
 
-use crate::aloud::Speed;
+use crate::aloud::{Snippet, Speed};
 use crate::brief::Asking;
 use crate::due::Due;
-use crate::host::{Event, Events};
+use crate::host::{Event, Events, ToLoop};
 use crate::models::{self, Pin};
 use crate::voiced::{self, Echo, Mouth, Quiet, VoiceFiles, Voiced};
 
@@ -72,9 +72,11 @@ pub struct Voice {
 }
 
 struct Job {
+    number: u64,
     text: String,
     quiet: Quiet,
     speed: Speed,
+    events: ToLoop,
     ended: Due<()>,
 }
 
@@ -86,17 +88,24 @@ impl Voice {
             let mut mouth: Option<Mouth> = None;
             for job in taken {
                 let Job {
+                    number,
                     text,
                     quiet,
                     speed,
+                    events,
                     ended,
                 } = job;
+                let speaking = |segment: &str| {
+                    if let Some(text) = Snippet::new(segment) {
+                        events.deliver(Event::VoiceSpeaking { number, text });
+                    }
+                };
                 let read = match &mut mouth {
-                    Some(mouth) => mouth.read(&text, &quiet, || speed.factor()),
+                    Some(mouth) => mouth.read(&text, &quiet, || speed.factor(), speaking),
                     None => files().and_then(|files| {
                         mouth
                             .insert(voiced::mouth(voiced, files, worker_echo.clone()))
-                            .read(&text, &quiet, || speed.factor())
+                            .read(&text, &quiet, || speed.factor(), speaking)
                     }),
                 };
                 ended.pay(read);
@@ -114,9 +123,11 @@ impl Voice {
         let (reading, quiet) = Reading::new(Arc::clone(&self.held));
         let ended = Due::new(events, move |ended| Event::Voiced { number, ended });
         if let Err(SendError(job)) = self.jobs.send(Job {
+            number,
             text,
             quiet,
             speed,
+            events: events.to_loop(),
             ended,
         }) {
             log::say("the voice's thread had ended: another reads");
