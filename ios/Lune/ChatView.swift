@@ -124,25 +124,6 @@ struct ChatView: View {
     }
 }
 
-struct ScrollFollow: Equatable {
-    private let turnID: AskTurn.ID?
-    private let stepCount: Int
-    private let stopped: TurnStop?
-    private let waiting: Bool
-
-    init(lastTurn: AskTurn?, waiting: Bool) {
-        turnID = lastTurn?.id
-        stepCount = lastTurn?.steps.count ?? 0
-        stopped = lastTurn?.stopped
-        self.waiting = waiting
-    }
-
-    func shouldScroll(from previous: Self, awayFromEnd: Bool) -> Bool {
-        if turnID != previous.turnID { return true }
-        return !awayFromEnd && self != previous
-    }
-}
-
 private struct ChatTranscript: View {
     let thread: ChatThread
     let machines: [MachineReach]
@@ -153,77 +134,50 @@ private struct ChatTranscript: View {
     @Environment(\.scenePhase) private var phase
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
-    @State private var awayFromEnd = false
     @State private var pendingEdit: String?
     @State private var pendingQueuedEdit: QueuedPrompt?
     @State private var surface = UUID()
 
     var body: some View {
-        ScrollViewReader { reader in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 26) {
-                    if thread.trimmed {
-                        Text("Showing the most recent messages")
-                            .font(.footnote).foregroundStyle(Palette.mute)
-                    }
-                    ForEach(thread.turns) { turn in
-                        ChatExchange(
-                            turn: turn,
-                            harness: thread.harness,
-                            retry: access.canSend ? { retry(turn) } : nil,
-                            edit: thread.busy ? nil : { edit(turn.words) }
-                        )
-                    }
-                    if thread.waiting {
-                        LabeledProgressView("Waiting for \(thread.harness.title)")
-                            .foregroundStyle(Palette.mute)
-                    }
-                    Color.clear.frame(height: 1).id("end")
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 26) {
+                if thread.trimmed {
+                    Text("Showing the most recent messages")
+                        .font(.footnote).foregroundStyle(Palette.mute)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 16)
-            }
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .scrollDismissesKeyboard(.interactively)
-            .simultaneousGesture(
-                TapGesture().onEnded { _ in typing = false },
-                including: typing ? .all : .subviews
-            )
-            .onChange(
-                of: ScrollFollow(lastTurn: thread.turns.last, waiting: thread.waiting)
-            ) { old, new in
-                if new.shouldScroll(from: old, awayFromEnd: awayFromEnd) {
-                    reader.scrollTo("end", anchor: .bottom)
-                }
-            }
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.contentSize.height - geometry.visibleRect.maxY > 100
-            } action: { _, far in
-                awayFromEnd = far
-            }
-            .overlay(alignment: .bottom) {
-                if awayFromEnd {
-                    Button {
-                        reader.scrollTo("end", anchor: .bottom)
-                    } label: {
-                        Label("Latest message", systemImage: "arrow.down")
-                            .labelStyle(.iconOnly)
-                            .touchTarget()
-                            .background(.regularMaterial, in: Circle())
-                    }
-                    .padding(.bottom, 6)
-                }
-            }
-            .overlay {
-                if thread.turns.isEmpty && !thread.busy {
-                    ChatWelcome(harness: thread.harness, reachable: activeMachine != nil) {
-                        pick(thread.machine, $0)
-                    }
-                    .simultaneousGesture(
-                        TapGesture().onEnded { _ in typing = false },
-                        including: typing ? .all : .subviews
+                ForEach(thread.turns) { turn in
+                    ChatExchange(
+                        turn: turn,
+                        harness: thread.harness,
+                        retry: access.canSend ? { retry(turn) } : nil,
+                        edit: thread.busy ? nil : { edit(turn.words) }
                     )
                 }
+                if thread.waiting {
+                    LabeledProgressView("Waiting for \(thread.harness.title)")
+                        .foregroundStyle(Palette.mute)
+                }
+                TranscriptScroll.endAnchor
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 16)
+        }
+        .transcriptScroll(
+            follow: ScrollFollow(lastTurn: thread.turns.last, waiting: thread.waiting)
+        )
+        .simultaneousGesture(
+            TapGesture().onEnded { _ in typing = false },
+            including: typing ? .all : .subviews
+        )
+        .overlay {
+            if thread.turns.isEmpty && !thread.busy {
+                ChatWelcome(harness: thread.harness, reachable: activeMachine != nil) {
+                    pick(thread.machine, $0)
+                }
+                .simultaneousGesture(
+                    TapGesture().onEnded { _ in typing = false },
+                    including: typing ? .all : .subviews
+                )
             }
         }
         .refreshable { await luned.refresh() }

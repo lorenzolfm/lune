@@ -28,6 +28,7 @@ struct AskView: View {
     @FocusState private var typing: Bool
 
     var body: some View {
+        let follow = ScrollFollow(lastTurn: turns.last, waiting: waiting)
         MoonList {
             if place.isTalk {
                 TalkBriefContent(status: briefStatus, retry: retryBrief)
@@ -41,7 +42,16 @@ struct AskView: View {
             if waiting {
                 LabeledProgressView("Waiting for Claude")
             }
+            if follow.hasTurn {
+                TranscriptScroll.endAnchor
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets())
+            }
         }
+        .environment(\.defaultMinListRowHeight, 0)
+        .transcriptScroll(follow: follow, isTalk: place.isTalk)
+        .id(hostEpoch)
         .announceTalkBrief(
             briefStatus, gate: briefAnnouncement, isTalk: place.isTalk,
             isReached: activeMachineIsReached, surface: surface
@@ -50,8 +60,6 @@ struct AskView: View {
         .announceReachability(of: activeMachineReach, surface: surface)
         .announceNews(of: turns.last, surface: surface)
         .outboxFeedback(outbox, surface: surface)
-        .defaultScrollAnchor(.bottom)
-        .scrollDismissesKeyboard(.immediately)
         .simultaneousGesture(
             TapGesture().onEnded { _ in typing = false },
             including: typing ? .all : .subviews
@@ -91,13 +99,9 @@ struct AskView: View {
         )
         .safeAreaInset(edge: .bottom) {
             AskComposer(
-                outbox: outbox,
-                dictation: dictation,
+                outbox: outbox, dictation: dictation,
                 prompt: conversation?.resumes() == true ? "Answer" : "Ask",
-                access: access,
-                typing: $typing,
-                send: send,
-                toggleDictation: toggleDictation,
+                access: access, typing: $typing, send: send, toggleDictation: toggleDictation,
                 stop: busy ? { cancelTurn() } : nil
             )
         }
@@ -134,9 +138,7 @@ extension AskView {
     private var activeMachine: String? {
         guard place.isTalk else { return place.machine }
         return MachineReachability.preferredHost(
-            in: machines,
-            selected: selectedHost,
-            fallback: place.machine
+            in: machines, selected: selectedHost, fallback: place.machine
         )
     }
 
@@ -156,10 +158,7 @@ extension AskView {
 
     private var waiting: Bool { asking != nil || resending }
     private var busy: Bool { waiting || outbox.locked }
-
-    private var access: ComposerAccess {
-        ComposerAccess(busy: busy, reach: activeMachineReach)
-    }
+    private var access: ComposerAccess { ComposerAccess(busy: busy, reach: activeMachineReach) }
 
     private var showEmptyHint: Bool { turns.isEmpty && (!place.isTalk || briefStatus.isEmpty) }
 
