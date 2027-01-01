@@ -228,7 +228,7 @@ final class ChatThread: Identifiable {
         for turn in turns.suffix(Self.turnsMax).reversed() {
             remaining -= turn.words.utf8.count
             remaining -= turn.failed?.utf8.count ?? 0
-            for step in turn.renderedSteps {
+            for step in turn.steps {
                 if case .said(let text, _) = step.content {
                     remaining -= text.utf8.count
                 }

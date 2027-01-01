@@ -1,38 +1,31 @@
 import Accessibility
 import Foundation
-import LunePhone
 
-extension Step {
+extension TurnStep {
     private static let spokenCharactersMax = 200
     private static let markdownCharactersMax = 4096
 
     var spoken: Spoken? {
-        switch self {
-        case .said(let text):
-            let words = Step.clipped(Step.withoutMarkdown(text))
+        switch content {
+        case .said(let text, let rendered):
+            let words = Self.clipped(Self.withoutMarkdown(text, rendered: rendered))
             return words.isEmpty ? nil : Spoken(words, .low)
         case .ran(_, let command):
-            return Spoken("Ran \(Step.clipped(command))", .low)
+            return Spoken("Ran \(Self.clipped(command))", .low)
         case .denied:
             return .error("A command was denied")
         }
     }
 
-    private static func withoutMarkdown(_ text: String) -> String {
+    private static func withoutMarkdown(_ text: String, rendered: AttributedString) -> String {
         let trimmed = text.drop(while: \.isWhitespace)
         let sample = trimmed.prefix(markdownCharactersMax)
-        let plain = parsedMarkdown(String(sample))
+        if sample.startIndex == text.startIndex, sample.endIndex == text.endIndex {
+            return String(rendered.characters)
+        }
+        let plain = String(StepMarkdown.parse(String(sample)).characters)
         let saysAll = trimmed[sample.endIndex...].allSatisfy(\.isWhitespace)
         return saysAll ? plain : plain + "…"
-    }
-
-    private static func parsedMarkdown(_ sample: String) -> String {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        guard let parsed = try? AttributedString(markdown: sample, options: options) else {
-            return sample
-        }
-        return String(parsed.characters)
     }
 
     private static func clipped(_ text: String) -> String {
@@ -83,7 +76,7 @@ struct TurnAnnouncementKey: Equatable {
 
     init(_ turn: AskTurn?) {
         turnID = turn?.id
-        stepCount = turn?.renderedSteps.count ?? 0
+        stepCount = turn?.steps.count ?? 0
         stopped = turn?.stopped
     }
 
@@ -117,7 +110,7 @@ extension AskTurn {
         let sameTurn = before.turnID == id
         let heardSteps = sameTurn ? before.stepCount : 0
         let heardStopped = sameTurn ? before.stopped : nil
-        let news = renderedSteps.dropFirst(heardSteps).compactMap { $0.rawStep.spoken }
+        let news = steps.dropFirst(heardSteps).compactMap(\.spoken)
         guard let stopped, stopped != heardStopped else { return news }
         return news + [stopped.spoken]
     }

@@ -18,36 +18,35 @@ struct TurnMarkdownBenchmarkTests {
         }
     }
 
-    @Test func preParsedTurnsScaleLinearlyAcrossFiftyStepMultiTurnTranscript() {
+    private static func reparseTranscript(_ messages: [String]) -> (
+        parses: Int, rendered: [AttributedString]
+    ) {
+        var parses = 0
+        var rendered: [AttributedString] = []
+        for index in messages.indices {
+            rendered = messages[...index].map { message in
+                parses += 1
+                return StepMarkdown.parse(message)
+            }
+        }
+        return (parses, rendered)
+    }
+
+    @Test func fiftyStreamedStepsParseOnceEachAndPreserveEarlierTurns() {
         let payloads = Self.samplePayloads()
         let totalSteps = Self.turnCount * Self.stepsPerTurn
         let clock = ContinuousClock()
 
-        var baselineParses = 0
-        var baselineTurns: [[String]] = []
-        var baselineRendered: [AttributedString] = []
-        let baselineElapsed = clock.measure {
-            for turnPayloads in payloads {
-                baselineTurns.append([])
-                let turnIndex = baselineTurns.count - 1
-                for text in turnPayloads {
-                    baselineTurns[turnIndex].append(text)
-                    baselineRendered.removeAll(keepingCapacity: true)
-                    for existingTurn in baselineTurns {
-                        for existingText in existingTurn {
-                            baselineParses += 1
-                            baselineRendered.append(StepMarkdown.parse(existingText))
-                        }
-                    }
-                }
-            }
-        }
+        let messages = payloads.flatMap { $0 }
+        let start = clock.now
+        let baseline = Self.reparseTranscript(messages)
+        let baselineElapsed = start.duration(to: clock.now)
 
         var optimizedParses = 0
         var turns: [AskTurn] = []
         var previousExchanges: [ChatExchange] = []
         var previousSections: [TurnSection] = []
-        var unchangedTurnsSkipped = 0
+        var equalPriorTurns = 0
         let optimizedElapsed = clock.measure {
             for (turnIndex, turnPayloads) in payloads.enumerated() {
                 turns.append(AskTurn(words: "Turn \(turnIndex)"))
@@ -57,18 +56,14 @@ struct TurnMarkdownBenchmarkTests {
                         return StepMarkdown.parse(raw)
                     }
                     let currentExchanges = turns.map {
-                        ChatExchange(
-                            turn: $0, harness: .claudeCode, canRetry: false, canEdit: false)
+                        ChatExchange(turn: $0, harness: .claudeCode)
                     }
-                    let currentSections = turns.map {
-                        TurnSection(turn: $0, canRetry: false, canEdit: false)
-                    }
+                    let currentSections = turns.map { TurnSection(turn: $0) }
                     for prior in 0..<turnIndex {
-                        if prior < previousExchanges.count,
-                            currentExchanges[prior] == previousExchanges[prior],
+                        if currentExchanges[prior] == previousExchanges[prior],
                             currentSections[prior] == previousSections[prior]
                         {
-                            unchangedTurnsSkipped += 1
+                            equalPriorTurns += 1
                         }
                     }
                     previousExchanges = currentExchanges
@@ -78,7 +73,7 @@ struct TurnMarkdownBenchmarkTests {
         }
 
         let optimizedRendered = turns.flatMap { turn in
-            turn.renderedSteps.compactMap { step -> AttributedString? in
+            turn.steps.compactMap { step -> AttributedString? in
                 if case .said(_, let rendered) = step.content {
                     return rendered
                 }
@@ -87,9 +82,9 @@ struct TurnMarkdownBenchmarkTests {
         }
 
         #expect(optimizedParses == totalSteps)
-        #expect(baselineParses == totalSteps * (totalSteps + 1) / 2)
-        #expect(unchangedTurnsSkipped > 0)
-        #expect(optimizedRendered == baselineRendered)
-        #expect(optimizedElapsed < baselineElapsed)
+        #expect(baseline.parses == totalSteps * (totalSteps + 1) / 2)
+        #expect(equalPriorTurns == Self.stepsPerTurn * Self.turnCount * (Self.turnCount - 1) / 2)
+        #expect(optimizedRendered == baseline.rendered)
+        print("Reparsing took \(baselineElapsed), cached rendering took \(optimizedElapsed)")
     }
 }

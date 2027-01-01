@@ -131,7 +131,7 @@ struct ReachabilityAnnouncementsTests {
         before = TurnAnnouncementKey(turn)
 
         bus.uncover(briefSheet)
-        turn.steps.append(.said(text: "Hidden behind sheet"))
+        turn.append(.said(text: "Hidden behind sheet"))
         let hiddenNews = before.news(
             for: turn,
             isVisible: bus.isFrontmost(chat),
@@ -144,7 +144,7 @@ struct ReachabilityAnnouncementsTests {
         before = TurnAnnouncementKey(turn)
 
         bus.close(briefSheet)
-        turn.steps.append(.said(text: "After sheet"))
+        turn.append(.said(text: "After sheet"))
         for spoken in before.news(
             for: turn,
             isVisible: bus.isFrontmost(chat),

@@ -239,7 +239,9 @@ struct AskTurnTests {
         #expect(AskConfirmation.close.valid(for: "alpha", in: [alpha]) == .close)
         #expect(AskConfirmation.close.valid(for: nil, in: []) == .close)
     }
+}
 
+extension AskTurnTests {
     @Test func appendingStepsParsesEachSaidStepOnceAndFallsBackOnMalformedMarkdown() throws {
         var turn = AskTurn(words: "stream")
         var parseCount = 0
@@ -260,10 +262,10 @@ struct AskTurnTests {
         }
 
         #expect(parseCount == 20)
-        #expect(turn.renderedSteps.count == 22)
-        #expect(turn.renderedSteps.map(\.id) == Array(0..<22))
+        #expect(turn.steps.count == 22)
+        #expect(turn.steps.map(\.id) == Array(0..<22))
 
-        let first = try #require(turn.renderedSteps.first)
+        let first = try #require(turn.steps.first)
         guard case .said(let rawText, let rendered) = first.content else {
             Issue.record("expected .said content for first step")
             return
@@ -283,52 +285,44 @@ struct AskTurnTests {
         #expect(fallback == AttributedString("plain **fallback**"))
     }
 
-    @Test func chatExchangeTurnSectionAndStepRowEqualityReflectOnlyVisibleState() throws {
-        let completed = AskTurn(words: "earlier", steps: [.said(text: "Done **now**")])
-        var active = AskTurn(words: "current")
+    @Test func turnViewsTrackStepsAndStopsOnTheSameTurn() throws {
+        var active = AskTurn(words: "current", steps: [.said(text: "Done **now**")])
+        let before = active
+        let exchange = ChatExchange(turn: before, harness: .claudeCode)
+        let section = TurnSection(turn: before)
 
-        let exchangeBefore = ChatExchange(
-            turn: completed, harness: .claudeCode, canRetry: false, canEdit: true)
-        let sectionBefore = TurnSection(turn: completed, canRetry: false, canEdit: true)
+        #expect(exchange == ChatExchange(turn: active, harness: .claudeCode))
+        #expect(section == TurnSection(turn: active))
+        #expect(exchange != ChatExchange(turn: active, harness: .codex))
+        #expect(TurnStopActionsNotice(turn: active) == nil)
 
         active.append(.said(text: "streaming"))
+        #expect(active.id == before.id)
+        #expect(before.steps.count == 1)
+        #expect(active.steps.map(\.id) == [0, 1])
+        #expect(exchange != ChatExchange(turn: active, harness: .claudeCode))
+        #expect(section != TurnSection(turn: active))
 
-        let exchangeAfter = ChatExchange(
-            turn: completed, harness: .claudeCode, canRetry: false, canEdit: true)
-        let sectionAfter = TurnSection(turn: completed, canRetry: false, canEdit: true)
+        let first = try #require(before.steps.first)
+        let unchanged = try #require(active.steps.first)
+        let changed = TurnStep(id: first.id, step: .said(text: "different"))
+        #expect(StepRow(step: first) == StepRow(step: unchanged))
+        #expect(StepRow(step: first) != StepRow(step: changed))
 
-        #expect(exchangeBefore == exchangeAfter)
-        #expect(sectionBefore == sectionAfter)
+        let streaming = active
+        active.stopped = .cancelled
         #expect(
-            exchangeBefore
-                != ChatExchange(
-                    turn: completed, harness: .codex, canRetry: false, canEdit: true))
-        #expect(
-            exchangeBefore
-                != ChatExchange(
-                    turn: completed, harness: .claudeCode, canRetry: true, canEdit: true))
-        #expect(
-            exchangeBefore
-                != ChatExchange(
-                    turn: completed, harness: .claudeCode, canRetry: false, canEdit: false))
-        #expect(
-            exchangeBefore
-                != ChatExchange(
-                    turn: active, harness: .claudeCode, canRetry: false, canEdit: true))
-        #expect(sectionBefore != TurnSection(turn: completed, canRetry: true, canEdit: true))
-        #expect(sectionBefore != TurnSection(turn: completed, canRetry: false, canEdit: false))
-        #expect(sectionBefore != TurnSection(turn: active, canRetry: false, canEdit: true))
-
-        let firstStep = try #require(completed.renderedSteps.first)
-        let activeStep = try #require(active.renderedSteps.first)
-        #expect(StepRow(step: firstStep) == StepRow(step: firstStep))
-        #expect(StepRow(step: firstStep) != StepRow(step: activeStep))
+            ChatExchange(turn: streaming, harness: .claudeCode)
+                != ChatExchange(turn: active, harness: .claudeCode))
+        #expect(TurnSection(turn: streaming) != TurnSection(turn: active))
     }
 
-    @Test func turnActionsRoutesRetryAndEditHandlers() {
+    @Test func stoppedTurnsOnlyOfferAvailableActions() throws {
         let turn = AskTurn(words: "retry me", stopped: .failed("offline"))
-        TurnActions.none.retry(turn)
-        TurnActions.none.edit(turn.words)
+        let stopped = try #require(TurnStopActionsNotice(turn: turn))
+        let unavailable = stopped.notice(using: TurnActions(retry: nil, edit: nil))
+        #expect(unavailable.retry == nil)
+        #expect(unavailable.edit == nil)
 
         var retried: [UUID] = []
         var edited: [String] = []
@@ -336,11 +330,18 @@ struct AskTurnTests {
             retry: { retried.append($0.id) },
             edit: { edited.append($0) }
         )
-
-        actions.retry(turn)
-        actions.edit(turn.words)
-
+        let available = stopped.notice(using: actions)
+        available.retry?()
+        available.edit?()
         #expect(retried == [turn.id])
         #expect(edited == ["retry me"])
+
+        let marked = Marked(issues: [], pulls: [])
+        let tackle = AskTurn(words: "tackle", tackles: marked, stopped: .cancelled)
+        let cancelled = try #require(TurnStopActionsNotice(turn: tackle))
+        let notice = cancelled.notice(using: actions)
+        #expect(notice.edit == nil)
+        notice.retry?()
+        #expect(retried == [turn.id, tackle.id])
     }
 }

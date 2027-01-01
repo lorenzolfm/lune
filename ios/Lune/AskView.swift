@@ -37,12 +37,7 @@ struct AskView: View {
                 Text(place.emptyHint).foregroundStyle(Palette.mute)
             }
             ForEach(turns) { turn in
-                TurnSection(
-                    turn: turn,
-                    canRetry: access.canSend,
-                    canEdit: !busy && turn.tackles == nil
-                )
-                .equatable()
+                TurnSection(turn: turn).equatable()
             }
             if waiting {
                 LabeledProgressView("Waiting for Claude")
@@ -64,8 +59,8 @@ struct AskView: View {
         .environment(
             \.turnActions,
             TurnActions(
-                retry: { retry($0) },
-                edit: { edit($0) }
+                retry: access.canSend ? retry : nil,
+                edit: busy ? nil : edit
             )
         )
         .announce(Self.waitingAnnouncement(isWaiting: waiting), surface: surface)

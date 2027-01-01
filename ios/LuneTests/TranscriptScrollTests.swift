@@ -9,7 +9,7 @@ struct TranscriptScrollTests {
     @Test func streamChangesRespectScrollbackUntilANewTurn() {
         var turn = AskTurn(words: "hello")
         let started = ScrollFollow(lastTurn: turn, waiting: true)
-        turn.steps.append(.said(text: "partial"))
+        turn.append(.said(text: "partial"))
         let streamed = ScrollFollow(lastTurn: turn, waiting: true)
         turn.stopped = .cancelled
         let stopped = ScrollFollow(lastTurn: turn, waiting: true)

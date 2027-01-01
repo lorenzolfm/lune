@@ -11,7 +11,7 @@ enum TurnStop: Equatable {
     }
 }
 
-enum StepMarkdown {
+nonisolated enum StepMarkdown {
     static func parse(_ text: String) -> AttributedString {
         parse(text) { markdown, options in
             try AttributedString(markdown: markdown, options: options)
@@ -53,45 +53,25 @@ struct TurnStep: Identifiable, Equatable {
             self.content = .denied(id: stepID)
         }
     }
-
-    var rawStep: Step {
-        switch content {
-        case .said(let text, _):
-            .said(text: text)
-        case .ran(let stepID, let command):
-            .ran(id: stepID, command: command)
-        case .denied(let stepID):
-            .denied(id: stepID)
-        }
-    }
 }
 
 struct AskTurn: Identifiable, Equatable {
-    let id: UUID
+    let id = UUID()
     let words: String
-    var tackles: Marked?
-    private(set) var renderedSteps: [TurnStep]
+    let tackles: Marked?
+    private(set) var steps: [TurnStep]
     var stopped: TurnStop?
 
     init(
         words: String,
         tackles: Marked? = nil,
         steps: [Step] = [],
-        stopped: TurnStop? = nil,
-        parseMarkdown: (String) -> AttributedString = StepMarkdown.parse
+        stopped: TurnStop? = nil
     ) {
-        self.id = UUID()
         self.words = words
         self.tackles = tackles
-        self.renderedSteps = steps.enumerated().map { index, step in
-            TurnStep(id: index, step: step, parseMarkdown: parseMarkdown)
-        }
+        self.steps = steps.enumerated().map { TurnStep(id: $0.offset, step: $0.element) }
         self.stopped = stopped
-    }
-
-    var steps: [Step] {
-        get { renderedSteps.map(\.rawStep) }
-        set { syncRenderedSteps(to: newValue) }
     }
 
     var failed: String? {
@@ -103,38 +83,20 @@ struct AskTurn: Identifiable, Equatable {
         _ step: Step,
         parseMarkdown: (String) -> AttributedString = StepMarkdown.parse
     ) {
-        renderedSteps.append(
-            TurnStep(id: renderedSteps.count, step: step, parseMarkdown: parseMarkdown))
-    }
-
-    private mutating func syncRenderedSteps(
-        to newSteps: [Step],
-        parseMarkdown: (String) -> AttributedString = StepMarkdown.parse
-    ) {
-        var prefix = 0
-        let limit = min(renderedSteps.count, newSteps.count)
-        while prefix < limit && renderedSteps[prefix].rawStep == newSteps[prefix] {
-            prefix += 1
-        }
-        if prefix < renderedSteps.count {
-            renderedSteps.removeSubrange(prefix...)
-        }
-        for index in prefix..<newSteps.count {
-            renderedSteps.append(
-                TurnStep(id: index, step: newSteps[index], parseMarkdown: parseMarkdown))
-        }
+        precondition(stopped == nil, "a stopped turn must be restarted before it receives steps")
+        let index = steps.count
+        steps.append(TurnStep(id: index, step: step, parseMarkdown: parseMarkdown))
+        assert(steps[index].id == index)
     }
 }
 
 nonisolated struct TurnActions: Sendable {
-    let retry: @MainActor (AskTurn) -> Void
-    let edit: @MainActor (String) -> Void
-
-    static let none = TurnActions(retry: { _ in }, edit: { _ in })
+    let retry: (@MainActor (AskTurn) -> Void)?
+    let edit: (@MainActor (String) -> Void)?
 }
 
 nonisolated private struct TurnActionsKey: EnvironmentKey {
-    static let defaultValue = TurnActions.none
+    static let defaultValue = TurnActions(retry: nil, edit: nil)
 }
 
 extension EnvironmentValues {
@@ -215,39 +177,39 @@ struct TurnStopNotice: View {
 }
 
 struct TurnStopActionsNotice: View {
-    let stopped: TurnStop
-    let turn: AskTurn
-    let canRetry: Bool
-    let canEdit: Bool
+    private let stopped: TurnStop
+    private let turn: AskTurn
     @Environment(\.turnActions) private var turnActions
 
+    init?(turn: AskTurn) {
+        guard let stopped = turn.stopped else { return nil }
+        self.stopped = stopped
+        self.turn = turn
+    }
+
     var body: some View {
-        TurnStopNotice(
+        notice(using: turnActions)
+    }
+
+    func notice(using actions: TurnActions) -> TurnStopNotice {
+        let edit = turn.tackles == nil ? actions.edit : nil
+        return TurnStopNotice(
             stopped: stopped,
-            retry: canRetry ? { turnActions.retry(turn) } : nil,
-            edit: canEdit ? { turnActions.edit(turn.words) } : nil
+            retry: actions.retry.map { retry in { retry(turn) } },
+            edit: edit.map { edit in { edit(turn.words) } }
         )
     }
 }
 
 struct TurnSection: View, Equatable {
     let turn: AskTurn
-    var canRetry = false
-    var canEdit = false
 
     var body: some View {
         Section {
-            ForEach(turn.renderedSteps) { step in
+            ForEach(turn.steps) { step in
                 StepRow(step: step).equatable()
             }
-            if let stopped = turn.stopped {
-                TurnStopActionsNotice(
-                    stopped: stopped,
-                    turn: turn,
-                    canRetry: canRetry,
-                    canEdit: canEdit
-                )
-            }
+            TurnStopActionsNotice(turn: turn)
         } header: {
             Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
         }

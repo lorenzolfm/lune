@@ -165,8 +165,6 @@ struct RemovedHostBanner: View {
 struct ChatExchange: View, Equatable {
     let turn: AskTurn
     let harness: Harness
-    let canRetry: Bool
-    let canEdit: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -178,22 +176,15 @@ struct ChatExchange: View, Equatable {
                 .padding(.leading, 38)
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .accessibilityLabel("You, \(turn.words)")
-            if !turn.renderedSteps.isEmpty {
+            if !turn.steps.isEmpty {
                 Label(harness.title, image: "harness-\(harness.program)")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Palette.mute)
-                ForEach(turn.renderedSteps) { step in
+                ForEach(turn.steps) { step in
                     StepRow(step: step).equatable().lineSpacing(4)
                 }
             }
-            if let stopped = turn.stopped {
-                TurnStopActionsNotice(
-                    stopped: stopped,
-                    turn: turn,
-                    canRetry: canRetry,
-                    canEdit: canEdit
-                )
-            }
+            TurnStopActionsNotice(turn: turn)
         }
     }
 }

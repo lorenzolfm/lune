@@ -146,13 +146,7 @@ private struct ChatTranscript: View {
                         .font(.footnote).foregroundStyle(Palette.mute)
                 }
                 ForEach(thread.turns) { turn in
-                    ChatExchange(
-                        turn: turn,
-                        harness: thread.harness,
-                        canRetry: access.canSend,
-                        canEdit: !thread.busy
-                    )
-                    .equatable()
+                    ChatExchange(turn: turn, harness: thread.harness).equatable()
                 }
                 if thread.waiting {
                     LabeledProgressView("Waiting for \(thread.harness.title)")
@@ -185,8 +179,8 @@ private struct ChatTranscript: View {
         .environment(
             \.turnActions,
             TurnActions(
-                retry: { retry($0) },
-                edit: { edit($0) }
+                retry: access.canSend ? retry : nil,
+                edit: thread.busy ? nil : edit
             )
         )
         .background(Palette.ink.ignoresSafeArea())

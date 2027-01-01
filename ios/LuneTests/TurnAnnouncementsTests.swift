@@ -1,4 +1,5 @@
 import Accessibility
+import Foundation
 import LunePhone
 import Testing
 
@@ -12,7 +13,8 @@ struct TurnAnnouncementsTests {
         #expect(turn.spoken(since: TurnAnnouncementKey(nil)) == [Spoken("Looking", .low)])
         #expect(turn.spoken(since: TurnAnnouncementKey(heard)).isEmpty)
 
-        turn.steps += [.ran(id: "1", command: "ls"), .denied(id: "2")]
+        turn.append(.ran(id: "1", command: "ls"))
+        turn.append(.denied(id: "2"))
         #expect(
             turn.spoken(since: TurnAnnouncementKey(heard))
                 == [Spoken("Ran ls", .low), .error("A command was denied")])
@@ -34,19 +36,29 @@ struct TurnAnnouncementsTests {
             ])
     }
 
+    private func spoken(_ step: Step) -> Spoken? {
+        TurnStep(id: 0, step: step).spoken
+    }
+
+    @Test func announcementsReuseTheDisplayedMarkdownForACompleteSample() {
+        var turn = AskTurn(words: "why")
+        turn.append(.said(text: "raw")) { _ in AttributedString("displayed") }
+        #expect(turn.spoken(since: TurnAnnouncementKey(nil)) == [Spoken("displayed", .low)])
+    }
+
     @Test func stepsAreSpokenShortPlainAndOnOneLine() {
-        #expect(Step.said(text: " \n ").spoken == nil)
+        #expect(spoken(.said(text: " \n ")) == nil)
         #expect(
-            Step.said(text: "See **this**\n\n[page](https://example.com)").spoken
+            spoken(.said(text: "See **this**\n\n[page](https://example.com)"))
                 == Spoken("See this page", .low))
         #expect(
-            Step.ran(id: "1", command: "cat <<E\n  a\nE").spoken == Spoken("Ran cat <<E a E", .low))
+            spoken(.ran(id: "1", command: "cat <<E\n  a\nE")) == Spoken("Ran cat <<E a E", .low))
 
         let exact = String(repeating: "x", count: 200)
-        #expect(Step.said(text: exact).spoken == Spoken(exact, .low))
-        #expect(Step.said(text: exact + "y").spoken == Spoken(exact + "…", .low))
+        #expect(spoken(.said(text: exact)) == Spoken(exact, .low))
+        #expect(spoken(.said(text: exact + "y")) == Spoken(exact + "…", .low))
         #expect(
-            Step.ran(id: "1", command: exact + "y").spoken == Spoken("Ran " + exact + "…", .low))
+            spoken(.ran(id: "1", command: exact + "y")) == Spoken("Ran " + exact + "…", .low))
     }
 
     @Test func turnAnnouncementKeyTracksIdentityStepCountAndStopState() {
@@ -60,7 +72,7 @@ struct TurnAnnouncementsTests {
         #expect(turn.spoken(since: empty) == [Spoken("First", .low)])
         #expect(turn.spoken(since: first).isEmpty)
 
-        turn.steps.append(.ran(id: "1", command: "ls"))
+        turn.append(.ran(id: "1", command: "ls"))
         let stepped = TurnAnnouncementKey(turn)
         #expect(stepped != first)
         #expect(turn.spoken(since: first) == [Spoken("Ran ls", .low)])
@@ -89,7 +101,7 @@ struct TurnAnnouncementsTests {
             ).isEmpty)
         before = TurnAnnouncementKey(turn)
 
-        turn.steps.append(.said(text: "Second"))
+        turn.append(.said(text: "Second"))
         #expect(
             before.news(
                 for: turn,
@@ -99,7 +111,7 @@ struct TurnAnnouncementsTests {
             ).isEmpty)
         before = TurnAnnouncementKey(turn)
 
-        turn.steps.append(.said(text: "Third"))
+        turn.append(.said(text: "Third"))
         #expect(
             before.news(
                 for: turn,
@@ -138,30 +150,30 @@ struct TurnAnnouncementsTests {
             "   \nSee **this** [page](https://example.com) "
             + String(repeating: "a", count: 100_000)
         let expectedSaid = "See this page " + String(repeating: "a", count: 186) + "…"
-        #expect(Step.said(text: largeSaid).spoken == Spoken(expectedSaid, .low))
+        #expect(spoken(.said(text: largeSaid)) == Spoken(expectedSaid, .low))
 
         let largeRan = "  echo   " + String(repeating: "b", count: 100_000)
         let expectedRan = "Ran echo " + String(repeating: "b", count: 195) + "…"
-        #expect(Step.ran(id: "1", command: largeRan).spoken == Spoken(expectedRan, .low))
+        #expect(spoken(.ran(id: "1", command: largeRan)) == Spoken(expectedRan, .low))
 
         let exact = String(repeating: "x", count: 200)
-        #expect(Step.said(text: exact + "   \n ").spoken == Spoken(exact, .low))
-        #expect(Step.ran(id: "1", command: exact + "   \n ").spoken == Spoken("Ran " + exact, .low))
+        #expect(spoken(.said(text: exact + "   \n ")) == Spoken(exact, .low))
+        #expect(spoken(.ran(id: "1", command: exact + "   \n ")) == Spoken("Ran " + exact, .low))
 
         let oneShort = String(repeating: "x", count: 199)
-        #expect(Step.said(text: oneShort + "   more").spoken == Spoken(oneShort + " …", .low))
+        #expect(spoken(.said(text: oneShort + "   more")) == Spoken(oneShort + " …", .low))
 
         let padded = String(repeating: " ", count: 2048) + "**ready**"
-        #expect(Step.said(text: padded).spoken == Spoken("ready", .low))
+        #expect(spoken(.said(text: padded)) == Spoken("ready", .low))
 
         let longLink =
             "See [link](https://example.com/" + String(repeating: "z", count: 2000) + ")"
-        #expect(Step.said(text: longLink).spoken == Spoken("See link", .low))
+        #expect(spoken(.said(text: longLink)) == Spoken("See link", .low))
     }
 
     @Test func shortSpokenTextSaysWhenMoreFollowsTheParsedPart() {
         let gap = String(repeating: " ", count: 5000)
-        #expect(Step.said(text: "**Look**" + gap + "here").spoken == Spoken("Look …", .low))
-        #expect(Step.said(text: "**Look**" + gap).spoken == Spoken("Look", .low))
+        #expect(spoken(.said(text: "**Look**" + gap + "here")) == Spoken("Look …", .low))
+        #expect(spoken(.said(text: "**Look**" + gap)) == Spoken("Look", .low))
     }
 }
