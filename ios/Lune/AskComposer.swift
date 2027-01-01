@@ -295,35 +295,32 @@ struct AskComposer: View {
         .background(Palette.ink)
     }
 
-    private var usesStackedLayout: Bool {
-        dynamicTypeSize.isAccessibilitySize || (stop != nil && access.canQueue)
+    private var showsQueueButton: Bool {
+        stop != nil && access.canQueue
     }
 
-    @ViewBuilder
     private var composerContainer: some View {
-        if usesStackedLayout {
-            VStack(alignment: .leading, spacing: 4) {
-                composerField
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                HStack(spacing: 8) {
+        let stacked = dynamicTypeSize.isAccessibilitySize || showsQueueButton
+        let layout =
+            stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .bottom, spacing: 8))
+        return layout {
+            if !stacked, typing.wrappedValue {
+                hideKeyboardButton
+            }
+            composerField
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 12)
+                .padding(.trailing, stacked ? 12 : 0)
+                .padding(.vertical, 10)
+            HStack(spacing: 8) {
+                if stacked {
                     if typing.wrappedValue {
                         hideKeyboardButton
                     }
                     Spacer(minLength: 0)
-                    dictationButton
-                    primaryActionButton
                 }
-            }
-        } else {
-            HStack(alignment: .bottom, spacing: 8) {
-                if typing.wrappedValue {
-                    hideKeyboardButton
-                }
-                composerField
-                    .padding(.leading, 12)
-                    .padding(.vertical, 10)
                 dictationButton
                 primaryActionButton
             }
@@ -363,9 +360,9 @@ struct AskComposer: View {
     @ViewBuilder
     private var primaryActionButton: some View {
         if let stop {
-            if access.canQueue {
-                HStack(spacing: 4) {
-                    stopButton(stop)
+            HStack(spacing: 4) {
+                stopButton(stop)
+                if showsQueueButton {
                     SendButton(
                         title: "Queue", systemImage: "arrow.up.circle.fill", outbox: outbox,
                         enabled: true, touchTarget: true, action: send
@@ -373,8 +370,6 @@ struct AskComposer: View {
                     .labelStyle(.iconOnly)
                     .font(.title)
                 }
-            } else {
-                stopButton(stop)
             }
         } else {
             SendButton(
