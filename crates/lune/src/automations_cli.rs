@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use lune_domain::agent::{Effort, Harness, LaunchOptions, ModelName};
 use luned::api::{
     AutomationJob, AutomationRun, AutomationRunStatus, AutomationSchedule, AutomationSessionMode,
@@ -49,6 +49,79 @@ impl CliPreset {
     }
 }
 
+#[derive(Clone, Args)]
+pub struct RemoteArg {
+    #[arg(long, value_name = "MACHINE", help = "Manage on a remote watched host")]
+    on: Option<Destination>,
+}
+
+#[derive(Clone, Args)]
+pub struct OutputArgs {
+    #[arg(
+        long,
+        conflicts_with = "json",
+        help = "Show full multi-line run summaries and errors"
+    )]
+    full: bool,
+    #[arg(long, help = "Print output as JSON")]
+    json: bool,
+}
+
+#[derive(Clone, Args)]
+pub struct ScheduleAndSessionArgs {
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = ["cron", "once"],
+        help = "Schedule preset: hourly, daily, weekdays, or weekly"
+    )]
+    preset: Option<CliPreset>,
+    #[arg(
+        long,
+        value_name = "EXPR",
+        conflicts_with_all = ["preset", "once"],
+        help = "Standard 5-field cron expression (minute hour dom month dow)"
+    )]
+    cron: Option<String>,
+    #[arg(
+        long,
+        value_name = "RFC3339",
+        conflicts_with_all = ["preset", "cron"],
+        help = "One-shot RFC 3339 timestamp"
+    )]
+    once: Option<String>,
+    #[arg(
+        long,
+        value_name = "HH:MM",
+        help = "Time for --preset (default 09:00). Hourly uses only the minute (default 00)"
+    )]
+    at: Option<String>,
+    #[arg(
+        long,
+        value_name = "SECS",
+        help = "Shell precheck timeout in seconds (1..=300)"
+    )]
+    precheck_timeout: Option<u32>,
+    #[arg(
+        long,
+        conflicts_with = "fresh_session",
+        help = "Reuse the automation's agent session across runs"
+    )]
+    reuse_session: bool,
+    #[arg(
+        long,
+        conflicts_with = "reuse_session",
+        help = "Run each invocation in a fresh headless session"
+    )]
+    fresh_session: bool,
+    #[arg(
+        long,
+        value_name = "MINS",
+        help = "Grace window in minutes for running missed slots after wake"
+    )]
+    missed_run_grace_minutes: Option<u32>,
+}
+
 #[derive(Clone, Subcommand)]
 pub enum Action {
     #[command(about = "Create a scheduled automation")]
@@ -63,33 +136,8 @@ pub enum Action {
         project: String,
         #[arg(long, value_name = "PROMPT", help = "Prompt to send to the agent")]
         prompt: String,
-        #[arg(
-            long,
-            value_enum,
-            conflicts_with_all = ["cron", "once"],
-            help = "Schedule preset: hourly, daily, weekdays, or weekly"
-        )]
-        preset: Option<CliPreset>,
-        #[arg(
-            long,
-            value_name = "EXPR",
-            conflicts_with_all = ["preset", "once"],
-            help = "Standard 5-field cron expression (minute hour dom month dow)"
-        )]
-        cron: Option<String>,
-        #[arg(
-            long,
-            value_name = "RFC3339",
-            conflicts_with_all = ["preset", "cron"],
-            help = "One-shot RFC 3339 timestamp"
-        )]
-        once: Option<String>,
-        #[arg(
-            long,
-            value_name = "HH:MM",
-            help = "Time of day for preset schedules (default 09:00)"
-        )]
-        at: Option<String>,
+        #[command(flatten)]
+        schedule: ScheduleAndSessionArgs,
         #[arg(
             long,
             value_name = "IANA",
@@ -103,30 +151,6 @@ pub enum Action {
             help = "Shell precheck command; non-zero exit skips the run"
         )]
         precheck: Option<String>,
-        #[arg(
-            long,
-            value_name = "SECS",
-            help = "Shell precheck timeout in seconds (1..=300)"
-        )]
-        precheck_timeout: Option<u32>,
-        #[arg(
-            long,
-            conflicts_with = "fresh_session",
-            help = "Reuse the automation's agent session across runs"
-        )]
-        reuse_session: bool,
-        #[arg(
-            long,
-            conflicts_with = "reuse_session",
-            help = "Run each invocation in a fresh headless session"
-        )]
-        fresh_session: bool,
-        #[arg(
-            long,
-            value_name = "MINS",
-            help = "Grace window in minutes for running missed slots after wake"
-        )]
-        missed_run_grace_minutes: Option<u32>,
         #[arg(long, help = "Record empty or NO_ACTION replies as quiet runs")]
         quiet: bool,
         #[arg(long, help = "Create the automation in a paused state")]
@@ -158,32 +182,22 @@ pub enum Action {
             help = "Extra argument passed to the agent harness (repeatable)"
         )]
         extra_agent_args: Vec<String>,
-        #[arg(long, value_name = "MACHINE", help = "Manage on a remote watched host")]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "List scheduled automations")]
     List {
-        #[arg(long, value_name = "MACHINE", help = "List on a remote watched host")]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Show details and recent runs for an automation")]
     Show {
         #[arg(value_name = "TARGET", help = "Automation name or ID")]
         target: String,
-        #[arg(
-            long,
-            conflicts_with = "json",
-            help = "Show full multi-line run summaries and errors"
-        )]
-        full: bool,
-        #[arg(long, help = "Print automation details and recent runs as JSON")]
-        json: bool,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Inspect on a remote watched host"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        output: OutputArgs,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Edit an existing automation")]
     Edit {
@@ -199,29 +213,8 @@ pub enum Action {
         project: Option<String>,
         #[arg(long, value_name = "PROMPT", help = "New prompt")]
         prompt: Option<String>,
-        #[arg(
-            long,
-            value_enum,
-            conflicts_with_all = ["cron", "once"],
-            help = "New schedule preset"
-        )]
-        preset: Option<CliPreset>,
-        #[arg(
-            long,
-            value_name = "EXPR",
-            conflicts_with_all = ["preset", "once"],
-            help = "New 5-field cron expression"
-        )]
-        cron: Option<String>,
-        #[arg(
-            long,
-            value_name = "RFC3339",
-            conflicts_with_all = ["preset", "cron"],
-            help = "New one-shot RFC 3339 timestamp"
-        )]
-        once: Option<String>,
-        #[arg(long, value_name = "HH:MM", help = "New time of day for preset")]
-        at: Option<String>,
+        #[command(flatten)]
+        schedule: ScheduleAndSessionArgs,
         #[arg(long, value_name = "IANA", help = "New IANA timezone")]
         timezone: Option<String>,
         #[arg(
@@ -233,30 +226,6 @@ pub enum Action {
         precheck: Option<String>,
         #[arg(long, help = "Remove the shell precheck command")]
         clear_precheck: bool,
-        #[arg(
-            long,
-            value_name = "SECS",
-            help = "New shell precheck timeout in seconds"
-        )]
-        precheck_timeout: Option<u32>,
-        #[arg(
-            long,
-            conflicts_with = "fresh_session",
-            help = "Switch to reusable session mode"
-        )]
-        reuse_session: bool,
-        #[arg(
-            long,
-            conflicts_with = "reuse_session",
-            help = "Switch to fresh session mode"
-        )]
-        fresh_session: bool,
-        #[arg(
-            long,
-            value_name = "MINS",
-            help = "New missed-run grace window in minutes"
-        )]
-        missed_run_grace_minutes: Option<u32>,
         #[arg(long, value_name = "BOOL", help = "Enable or disable quiet run mode")]
         quiet: Option<bool>,
         #[arg(
@@ -305,22 +274,22 @@ pub enum Action {
         extra_agent_args: Vec<String>,
         #[arg(long, help = "Clear extra agent arguments")]
         clear_extra_agent_args: bool,
-        #[arg(long, value_name = "MACHINE", help = "Edit on a remote watched host")]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Pause an automation")]
     Pause {
         #[arg(value_name = "TARGET", help = "Automation name or ID")]
         target: String,
-        #[arg(long, value_name = "MACHINE", help = "Pause on a remote watched host")]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Resume a paused automation")]
     Resume {
         #[arg(value_name = "TARGET", help = "Automation name or ID")]
         target: String,
-        #[arg(long, value_name = "MACHINE", help = "Resume on a remote watched host")]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Trigger an automation immediately")]
     Run {
@@ -333,12 +302,8 @@ pub enum Action {
         wait: bool,
         #[arg(long, help = "Print run result as JSON")]
         json: bool,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Trigger on a remote watched host"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "List recent automation runs")]
     Runs {
@@ -351,20 +316,10 @@ pub enum Action {
             help = "Maximum runs to display"
         )]
         limit: u32,
-        #[arg(
-            long,
-            conflicts_with = "json",
-            help = "Show full multi-line run summaries and errors"
-        )]
-        full: bool,
-        #[arg(long, help = "Print runs as JSON")]
-        json: bool,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Inspect on a remote watched host"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        output: OutputArgs,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(
         name = "run-show",
@@ -375,12 +330,8 @@ pub enum Action {
         run_id: String,
         #[arg(long, help = "Print run details as JSON")]
         json: bool,
-        #[arg(
-            long,
-            value_name = "MACHINE",
-            help = "Inspect on a remote watched host"
-        )]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
     #[command(about = "Remove an automation and its run history")]
     Remove {
@@ -388,8 +339,8 @@ pub enum Action {
         target: String,
         #[arg(long, help = "Confirm removing the automation and its run history")]
         yes: bool,
-        #[arg(long, value_name = "MACHINE", help = "Remove on a remote watched host")]
-        on: Option<Destination>,
+        #[command(flatten)]
+        remote: RemoteArg,
     },
 }
 
@@ -399,16 +350,19 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             name,
             project,
             prompt,
-            preset,
-            cron,
-            once,
-            at,
+            schedule:
+                ScheduleAndSessionArgs {
+                    preset,
+                    cron,
+                    once,
+                    at,
+                    precheck_timeout,
+                    reuse_session,
+                    fresh_session: _,
+                    missed_run_grace_minutes,
+                },
             timezone,
             precheck,
-            precheck_timeout,
-            reuse_session,
-            fresh_session: _,
-            missed_run_grace_minutes,
             quiet,
             paused,
             harness,
@@ -416,7 +370,7 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             effort,
             permission_mode,
             extra_agent_args,
-            on,
+            remote: RemoteArg { on },
         } => {
             let schedule =
                 match build_schedule(preset, cron.as_deref(), once.as_deref(), at.as_deref()) {
@@ -459,13 +413,9 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 launch_options: launch.to_api(),
                 extra_agent_args,
             };
-            let tasks = luned::tasks::shared();
-            let daemon = match tasks.block_on(daemon::current(folder)) {
-                Ok(current) => current.daemon,
-                Err(why) => {
-                    eprintln!("lune: automations create: {why}");
-                    return ExitCode::FAILURE;
-                }
+            let (tasks, daemon) = match connect_current("create", folder) {
+                Ok(pair) => pair,
+                Err(code) => return code,
             };
             match tasks.block_on(daemon.create_automation(daemon::ASKING, request)) {
                 Ok(response) => {
@@ -480,14 +430,12 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 }
             }
         }
-        Action::List { on } => {
-            let tasks = luned::tasks::shared();
-            let daemon = match tasks.block_on(daemon::running(folder)) {
-                Ok(daemon) => daemon,
-                Err(unreached) => {
-                    eprintln!("lune: {unreached}");
-                    return unreached.exit_code();
-                }
+        Action::List {
+            remote: RemoteArg { on },
+        } => {
+            let (tasks, daemon) = match connect_running(folder) {
+                Ok(pair) => pair,
+                Err(code) => return code,
             };
             let request = ListAutomationsRequest { on: on_of(on) };
             match tasks.block_on(daemon.list_automations(daemon::ASKING, request)) {
@@ -509,17 +457,12 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
         }
         Action::Show {
             target,
-            full,
-            json,
-            on,
+            output: OutputArgs { full, json },
+            remote: RemoteArg { on },
         } => {
-            let tasks = luned::tasks::shared();
-            let daemon = match tasks.block_on(daemon::running(folder)) {
-                Ok(daemon) => daemon,
-                Err(unreached) => {
-                    eprintln!("lune: {unreached}");
-                    return unreached.exit_code();
-                }
+            let (tasks, daemon) = match connect_running(folder) {
+                Ok(pair) => pair,
+                Err(code) => return code,
             };
             let request = ShowAutomationRequest {
                 on: on_of(on),
@@ -547,17 +490,20 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             name,
             project,
             prompt,
-            preset,
-            cron,
-            once,
-            at,
+            schedule:
+                ScheduleAndSessionArgs {
+                    preset,
+                    cron,
+                    once,
+                    at,
+                    precheck_timeout,
+                    reuse_session,
+                    fresh_session,
+                    missed_run_grace_minutes,
+                },
             timezone,
             precheck,
             clear_precheck,
-            precheck_timeout,
-            reuse_session,
-            fresh_session,
-            missed_run_grace_minutes,
             quiet,
             harness,
             clear_harness,
@@ -569,7 +515,7 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             clear_permission_mode,
             extra_agent_args,
             clear_extra_agent_args,
-            on,
+            remote: RemoteArg { on },
         } => {
             let schedule =
                 match build_schedule(preset, cron.as_deref(), once.as_deref(), at.as_deref()) {
@@ -629,7 +575,10 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             };
             run_update("edit", request, folder)
         }
-        Action::Pause { target, on } => run_update(
+        Action::Pause {
+            target,
+            remote: RemoteArg { on },
+        } => run_update(
             "pause",
             UpdateAutomationRequest {
                 on: on_of(on),
@@ -639,7 +588,10 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             },
             folder,
         ),
-        Action::Resume { target, on } => run_update(
+        Action::Resume {
+            target,
+            remote: RemoteArg { on },
+        } => run_update(
             "resume",
             UpdateAutomationRequest {
                 on: on_of(on),
@@ -653,15 +605,11 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
             target,
             wait,
             json,
-            on,
+            remote: RemoteArg { on },
         } => {
-            let tasks = luned::tasks::shared();
-            let daemon = match tasks.block_on(daemon::current(folder)) {
-                Ok(current) => current.daemon,
-                Err(why) => {
-                    eprintln!("lune: automations run: {why}");
-                    return ExitCode::FAILURE;
-                }
+            let (tasks, daemon) = match connect_current("run", folder) {
+                Ok(pair) => pair,
+                Err(code) => return code,
             };
             let request = RunAutomationNowRequest {
                 on: on_of(on.clone()),
@@ -708,17 +656,12 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
         Action::Runs {
             target,
             limit,
-            full,
-            json,
-            on,
+            output: OutputArgs { full, json },
+            remote: RemoteArg { on },
         } => {
-            let tasks = luned::tasks::shared();
-            let daemon = match tasks.block_on(daemon::running(folder)) {
-                Ok(daemon) => daemon,
-                Err(unreached) => {
-                    eprintln!("lune: {unreached}");
-                    return unreached.exit_code();
-                }
+            let (tasks, daemon) = match connect_running(folder) {
+                Ok(pair) => pair,
+                Err(code) => return code,
             };
             let request = ListAutomationRunsRequest {
                 on: on_of(on),
@@ -751,7 +694,11 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 }
             }
         }
-        Action::RunShow { run_id, json, on } => {
+        Action::RunShow {
+            run_id,
+            json,
+            remote: RemoteArg { on },
+        } => {
             let run_id = match RunId::parse(&run_id) {
                 Ok(run_id) => run_id,
                 Err(why) => {
@@ -759,13 +706,9 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let tasks = luned::tasks::shared();
-            let daemon = match tasks.block_on(daemon::running(folder)) {
-                Ok(daemon) => daemon,
-                Err(unreached) => {
-                    eprintln!("lune: {unreached}");
-                    return unreached.exit_code();
-                }
+            let (tasks, daemon) = match connect_running(folder) {
+                Ok(pair) => pair,
+                Err(code) => return code,
             };
             match find_run_by_id(&tasks, &daemon, &run_id, on.as_ref()) {
                 Ok(Some(run)) => {
@@ -789,14 +732,14 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
                 }
             }
         }
-        Action::Remove { target, yes, on } => {
-            let tasks = luned::tasks::shared();
-            let daemon = match tasks.block_on(daemon::running(folder)) {
-                Ok(daemon) => daemon,
-                Err(unreached) => {
-                    eprintln!("lune: {unreached}");
-                    return unreached.exit_code();
-                }
+        Action::Remove {
+            target,
+            yes,
+            remote: RemoteArg { on },
+        } => {
+            let (tasks, daemon) = match connect_running(folder) {
+                Ok(pair) => pair,
+                Err(code) => return code,
             };
             if !yes {
                 let show_request = ShowAutomationRequest {
@@ -839,14 +782,37 @@ pub fn run(action: &Action, folder: &Path) -> ExitCode {
     }
 }
 
-fn run_update(verb: &str, request: UpdateAutomationRequest, folder: &Path) -> ExitCode {
+fn connect_running(folder: &Path) -> Result<(tokio::runtime::Handle, luned::Shared), ExitCode> {
     let tasks = luned::tasks::shared();
     let daemon = match tasks.block_on(daemon::running(folder)) {
         Ok(daemon) => daemon,
         Err(unreached) => {
             eprintln!("lune: {unreached}");
-            return unreached.exit_code();
+            return Err(unreached.exit_code());
         }
+    };
+    Ok((tasks, daemon))
+}
+
+fn connect_current(
+    verb: &str,
+    folder: &Path,
+) -> Result<(tokio::runtime::Handle, luned::Shared), ExitCode> {
+    let tasks = luned::tasks::shared();
+    let daemon = match tasks.block_on(daemon::current(folder)) {
+        Ok(current) => current.daemon,
+        Err(why) => {
+            eprintln!("lune: automations {verb}: {why}");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    Ok((tasks, daemon))
+}
+
+fn run_update(verb: &str, request: UpdateAutomationRequest, folder: &Path) -> ExitCode {
+    let (tasks, daemon) = match connect_running(folder) {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
     let clears = Clears::of(&request);
     match tasks.block_on(daemon.update_automation(daemon::ASKING, request)) {
@@ -1460,7 +1426,14 @@ pub fn run_status_label(raw: i32) -> &'static str {
 mod tests {
     use super::*;
     use clap::Parser;
+    use clap::error::ErrorKind;
     use luned::api;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        action: Action,
+    }
 
     #[test]
     fn builds_preset_cron_and_once_schedules() {
@@ -1605,12 +1578,6 @@ mod tests {
 
     #[test]
     fn edit_clear_flags_conflict_with_set_flags_and_remove_accepts_yes() {
-        #[derive(Parser)]
-        struct TestCli {
-            #[command(subcommand)]
-            action: Action,
-        }
-
         let parsed = TestCli::try_parse_from([
             "automations",
             "edit",
@@ -1686,8 +1653,10 @@ mod tests {
             Some(crate::Command::Asked(crate::commands::Command::Automations {
                 action: Action::Show {
                     ref target,
-                    full: true,
-                    json: false,
+                    output: OutputArgs {
+                        full: true,
+                        json: false,
+                    },
                     ..
                 }
             })) if target == "daily"
@@ -1700,8 +1669,10 @@ mod tests {
             Some(crate::Command::Asked(crate::commands::Command::Automations {
                 action: Action::Runs {
                     target: Some(ref target),
-                    full: false,
-                    json: true,
+                    output: OutputArgs {
+                        full: false,
+                        json: true,
+                    },
                     ..
                 }
             })) if target == "daily"
@@ -1735,17 +1706,153 @@ mod tests {
             })) if target == "daily"
         ));
 
-        assert!(
-            crate::Cli::try_parse_from([
-                "lune",
-                "automations",
-                "show",
-                "daily",
-                "--full",
-                "--json"
-            ])
-            .is_err()
-        );
+        for action in ["show", "runs"] {
+            let args = ["lune", "automations", action, "daily", "--full", "--json"];
+            let error = crate::Cli::try_parse_from(args)
+                .err()
+                .expect("--full conflicts with --json");
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+    }
+
+    const CREATE: &[&str] = &[
+        "automations",
+        "create",
+        "--name",
+        "daily",
+        "--project",
+        "/repo",
+        "--prompt",
+        "check",
+    ];
+    const EDIT: &[&str] = &["automations", "edit", "daily"];
+
+    #[test]
+    fn create_and_edit_parse_schedule_and_session_flags() {
+        let created = TestCli::try_parse_from(CREATE.iter().copied().chain([
+            "--preset",
+            "daily",
+            "--at",
+            "09:00",
+            "--precheck-timeout",
+            "45",
+            "--reuse-session",
+            "--missed-run-grace-minutes",
+            "20",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            created.action,
+            Action::Create {
+                schedule: ScheduleAndSessionArgs {
+                    preset: Some(CliPreset::Daily),
+                    cron: None,
+                    once: None,
+                    at: Some(ref at),
+                    precheck_timeout: Some(45),
+                    reuse_session: true,
+                    fresh_session: false,
+                    missed_run_grace_minutes: Some(20),
+                },
+                ..
+            } if at == "09:00"
+        ));
+
+        let edited = TestCli::try_parse_from(EDIT.iter().copied().chain([
+            "--cron",
+            "*/15 * * * *",
+            "--fresh-session",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            edited.action,
+            Action::Edit {
+                schedule: ScheduleAndSessionArgs {
+                    preset: None,
+                    cron: Some(ref cron),
+                    once: None,
+                    at: None,
+                    precheck_timeout: None,
+                    reuse_session: false,
+                    fresh_session: true,
+                    missed_run_grace_minutes: None,
+                },
+                ..
+            } if cron == "*/15 * * * *"
+        ));
+    }
+
+    #[test]
+    fn create_and_edit_accept_once_and_reject_conflicting_flags() {
+        const ONCE: &str = "2026-07-01T10:00:00Z";
+        for base in [CREATE, EDIT] {
+            let parsed =
+                TestCli::try_parse_from(base.iter().copied().chain(["--once", ONCE])).unwrap();
+            let (Action::Create { schedule, .. } | Action::Edit { schedule, .. }) = parsed.action
+            else {
+                panic!("expected create or edit for {base:?}");
+            };
+            assert_eq!(schedule.once.as_deref(), Some(ONCE));
+            assert!(schedule.preset.is_none());
+            assert!(schedule.cron.is_none());
+            assert!(!schedule.reuse_session);
+            assert!(!schedule.fresh_session);
+
+            for conflict in [
+                &["--preset", "daily", "--cron", "0 9 * * *"][..],
+                &["--preset", "daily", "--once", ONCE],
+                &["--cron", "0 9 * * *", "--once", ONCE],
+                &["--reuse-session", "--fresh-session"],
+            ] {
+                let error = TestCli::try_parse_from(base.iter().chain(conflict))
+                    .err()
+                    .expect("mutually exclusive flags");
+                assert_eq!(
+                    error.kind(),
+                    ErrorKind::ArgumentConflict,
+                    "{base:?} {conflict:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_action_defaults_to_local_and_accepts_a_remote_host() {
+        let destination = |action| match action {
+            Action::List { remote }
+            | Action::Show { remote, .. }
+            | Action::Pause { remote, .. }
+            | Action::Resume { remote, .. }
+            | Action::Run { remote, .. }
+            | Action::Runs { remote, .. }
+            | Action::RunShow { remote, .. }
+            | Action::Remove { remote, .. }
+            | Action::Create { remote, .. }
+            | Action::Edit { remote, .. } => remote.on,
+        };
+        let create = [CREATE, &["--preset", "daily"]].concat();
+        for args in [
+            create.as_slice(),
+            &["automations", "edit", "daily", "--fresh-session"],
+            &["automations", "list"],
+            &["automations", "show", "daily"],
+            &["automations", "pause", "daily"],
+            &["automations", "resume", "daily"],
+            &["automations", "run", "daily"],
+            &["automations", "runs"],
+            &["automations", "run-show", "run-1"],
+            &["automations", "remove", "daily"],
+        ] {
+            let local = TestCli::try_parse_from(args).unwrap();
+            assert!(destination(local.action).is_none(), "{args:?}");
+            let remote =
+                TestCli::try_parse_from(args.iter().copied().chain(["--on", "build-box"])).unwrap();
+            assert_eq!(
+                destination(remote.action).as_ref().map(Destination::as_str),
+                Some("build-box"),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
