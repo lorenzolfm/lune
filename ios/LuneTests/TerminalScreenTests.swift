@@ -177,8 +177,7 @@ struct TerminalScreenTests {
             rowCount: 20, cursor: TerminalCursor(row: 2, column: 4, shape: .block))
         let view = FakeScreenTerminalView()
         let seeing = Seeing.shown(store, through: view)
-        let canvas = GridCanvas(
-            store: store, size: 12, cell: CGSize(width: 8, height: 16), visibleRows: 0..<10)
+        let canvas = GridCanvas(store: store, size: 12, visibleRows: 0..<10)
         let controls = TerminalControls(
             store: store, font: TerminalFont(dynamicTypeSize: .large),
             textSize: .constant(.automatic), scroll: { _ in }, paste: {})
@@ -305,20 +304,38 @@ struct TerminalScreenTests {
         let font = TerminalFont(dynamicTypeSize: .large)
         let base = font.points(for: .automatic)
 
-        #expect(font.pinchScale(for: .automatic, magnification: 1) == 1)
-        #expect(font.pinchScale(for: .automatic, magnification: 0) == 1)
-        #expect(font.pinchScale(for: .automatic, magnification: -2) == 1)
-        #expect(font.pinchScale(for: .automatic, magnification: .nan) == 1)
-        #expect(font.pinchScale(for: .automatic, magnification: .infinity) == 1)
+        #expect(font.pinchLayout(for: .automatic, magnification: 1).scale == 1)
+        #expect(font.pinchLayout(for: .automatic, magnification: 0).scale == 1)
+        #expect(font.pinchLayout(for: .automatic, magnification: -2).scale == 1)
+        #expect(font.pinchLayout(for: .automatic, magnification: .nan).scale == 1)
+        #expect(font.pinchLayout(for: .automatic, magnification: .infinity).scale == 1)
 
-        let zoomIn = font.pinchScale(for: .automatic, magnification: 1.5)
+        let zoomIn = font.pinchLayout(for: .automatic, magnification: 1.5).scale
         #expect(abs(zoomIn - 1.5) < 0.0001)
 
-        let maxScale = font.pinchScale(for: .automatic, magnification: 100)
+        let maxScale = font.pinchLayout(for: .automatic, magnification: 100).scale
         #expect(abs(maxScale - (font.largest / base)) < 0.0001)
 
-        let minScale = font.pinchScale(for: .automatic, magnification: 0.001)
+        let minScale = font.pinchLayout(for: .automatic, magnification: 0.001).scale
         #expect(abs(minScale - (TerminalFont.smallest / base)) < 0.0001)
+    }
+
+    @Test func pinchLayoutKeepsVisibleRowsAlignedWithTheScaledCanvas() {
+        let font = TerminalFont(dynamicTypeSize: .large)
+        let base = TerminalFont.cell(font.points(for: .automatic))
+        let zoomOut = font.pinchLayout(for: .automatic, magnification: 0.5)
+        let zoomIn = font.pinchLayout(for: .automatic, magnification: 2)
+        #expect(zoomOut.cell.width == base.width * zoomOut.scale)
+        #expect(zoomIn.cell.width == base.width * zoomIn.scale)
+
+        func visibleRows(_ cell: CGSize) -> Range<Int> {
+            TerminalViewport.visibleRowRange(
+                top: 64.25 * base.height, height: 15.5 * base.height,
+                rowHeight: cell.height, rowCount: 200, overscan: 0)
+        }
+        #expect(visibleRows(base) == 64..<80)
+        #expect(visibleRows(zoomOut.cell) == 128..<160)
+        #expect(visibleRows(zoomIn.cell) == 32..<40)
     }
 
     @Test func pinchGestureStateStartsAtOneAndUpdatesOnlyForValidMagnification() throws {

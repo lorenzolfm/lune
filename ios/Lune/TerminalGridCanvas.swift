@@ -2,7 +2,10 @@ import LunePhone
 import SwiftUI
 
 extension TerminalGrid {
-    static func applyRows(_ delta: GridDelta, to rows: inout [Row], width: UInt16) {
+    static func applyRows<Element>(
+        _ delta: GridDelta, to rows: inout [Element], width: UInt16,
+        makeRow: (Row) -> Element
+    ) {
         precondition(width > 0, "terminal width must be positive")
         precondition(!rows.isEmpty, "terminal rows must not be empty")
         precondition(
@@ -48,13 +51,13 @@ extension TerminalGrid {
                 seenRevealed[offset] = true
                 coveredRevealed += 1
             }
-            rows[index] = changed.row
+            rows[index] = makeRow(changed.row)
         }
         precondition(coveredRevealed == revealed.count, "delta missing revealed rows")
     }
 
     mutating func apply(_ delta: GridDelta) {
-        Self.applyRows(delta, to: &rows, width: width)
+        Self.applyRows(delta, to: &rows, width: width) { $0 }
         cursor = delta.cursor
         scrolledBack = delta.scrolledBack
         scrollback = delta.scrollback
@@ -110,6 +113,20 @@ struct TerminalRowCacheKey: Equatable {
     let colorSchemeContrast: ColorSchemeContrast
     let legibilityWeight: LegibilityWeight?
     let layoutDirection: LayoutDirection
+    let locale: Locale
+
+    init(size: CGFloat, environment: EnvironmentValues) {
+        self.size = size
+        cell = TerminalFont.cell(size)
+        displayScale = environment.displayScale
+        colorScheme = environment.colorScheme
+        colorSchemeContrast = environment.colorSchemeContrast
+        legibilityWeight = environment.legibilityWeight
+        layoutDirection = environment.layoutDirection
+        locale = environment.locale
+    }
+
+    var font: Font { .system(size: size, design: .monospaced) }
 }
 
 @MainActor
@@ -117,7 +134,7 @@ final class TerminalRowCache {
     struct CachedRun {
         let resolved: GraphicsContext.ResolvedText
         let textOffset: CGPoint
-        let centered: Bool
+        let anchor: UnitPoint
         let backgroundRect: CGRect
         let background: Color?
     }
@@ -126,17 +143,17 @@ final class TerminalRowCache {
         let runs: [CachedRun]
     }
 
+    private weak var source: TerminalGridStore?
     private var key: TerminalRowCacheKey?
     private var rowsByVersion: [UInt64: CachedRow] = [:]
-    private var liveVersionScratch: Set<UInt64> = []
-    private var staleKeysScratch: [UInt64] = []
+    private var nextRows: [UInt64: CachedRow] = [:]
     private(set) var resolvedRowCount = 0
 
     var cachedRowCount: Int {
         rowsByVersion.count
     }
 
-    static func styledText(for run: Run, font: Font) -> Text {
+    private static func styledText(for run: Run, font: Font) -> Text {
         var text = Text(run.text).font(font).foregroundStyle(Color(run.foreground))
         if run.bold { text = text.bold() }
         if run.italic { text = text.italic() }
@@ -145,22 +162,46 @@ final class TerminalRowCache {
         return text
     }
 
-    func prepare(for nextKey: TerminalRowCacheKey) {
-        guard key != nextKey else { return }
-        rowsByVersion.removeAll(keepingCapacity: true)
-        key = nextKey
+    func draw(
+        store: TerminalGridStore,
+        visibleRows: Range<Int>?,
+        size: CGFloat,
+        in context: GraphicsContext
+    ) {
+        let key = TerminalRowCacheKey(size: size, environment: context.environment)
+        if source !== store || self.key != key {
+            rowsByVersion.removeAll(keepingCapacity: true)
+            source = store
+            self.key = key
+        }
+
+        let drawn = store.clampedRows(for: visibleRows)
+        let font = key.font
+        assert(nextRows.isEmpty)
+        nextRows.reserveCapacity(drawn.count)
+        for index in drawn {
+            let entry = store.versionedRow(at: index)
+            let cached: CachedRow
+            if let hit = rowsByVersion[entry.version] {
+                cached = hit
+            } else {
+                cached = Self.resolve(entry.row, font: font, cell: key.cell, in: context)
+                resolvedRowCount += 1
+            }
+            nextRows[entry.version] = cached
+            Self.draw(cached, at: index, cell: key.cell, in: context)
+        }
+        swap(&rowsByVersion, &nextRows)
+        nextRows.removeAll(keepingCapacity: true)
+        assert(rowsByVersion.count == drawn.count, "each drawn row needs a unique version")
     }
 
-    func cachedRow(
-        for row: Row,
-        version: UInt64,
+    static func resolve(
+        _ row: Row,
         font: Font,
         cell: CGSize,
         in context: GraphicsContext
     ) -> CachedRow {
-        if let cached = rowsByVersion[version] {
-            return cached
-        }
         var cachedRuns: [CachedRun] = []
         cachedRuns.reserveCapacity(row.runs.count)
         for run in row.runs {
@@ -179,29 +220,11 @@ final class TerminalRowCache {
                 CachedRun(
                     resolved: resolved,
                     textOffset: textOffset,
-                    centered: centered,
+                    anchor: centered ? .center : .topLeading,
                     backgroundRect: backgroundRect,
                     background: run.background.map(Color.init)))
         }
-        let cached = CachedRow(runs: cachedRuns)
-        rowsByVersion[version] = cached
-        resolvedRowCount += 1
-        return cached
-    }
-
-    func evictStale(keeping liveVersions: [UInt64]) {
-        guard !rowsByVersion.isEmpty else { return }
-        liveVersionScratch.removeAll(keepingCapacity: true)
-        for version in liveVersions {
-            liveVersionScratch.insert(version)
-        }
-        staleKeysScratch.removeAll(keepingCapacity: true)
-        for version in rowsByVersion.keys where !liveVersionScratch.contains(version) {
-            staleKeysScratch.append(version)
-        }
-        for version in staleKeysScratch {
-            rowsByVersion.removeValue(forKey: version)
-        }
+        return CachedRow(runs: cachedRuns)
     }
 
     static func draw(
@@ -217,10 +240,7 @@ final class TerminalRowCache {
                 context.fill(Path(place), with: .color(background))
             }
             let point = CGPoint(x: run.textOffset.x, y: top + run.textOffset.y)
-            context.draw(
-                run.resolved,
-                at: point,
-                anchor: run.centered ? .center : .topLeading)
+            context.draw(run.resolved, at: point, anchor: run.anchor)
         }
     }
 }
@@ -231,48 +251,24 @@ struct GridCanvas: View {
     let cell: CGSize
     let visibleRows: Range<Int>?
 
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.legibilityWeight) private var legibilityWeight
-    @Environment(\.layoutDirection) private var layoutDirection
     @State private var cache = TerminalRowCache()
 
     init(
         store: TerminalGridStore,
         size: CGFloat,
-        cell: CGSize,
         visibleRows: Range<Int>?
     ) {
         self.store = store
         self.size = size
-        self.cell = cell
+        self.cell = TerminalFont.cell(size)
         self.visibleRows = visibleRows
     }
 
     var body: some View {
-        let font = Font.system(size: size, design: .monospaced)
         let revision = store.revision
-        let cacheKey = TerminalRowCacheKey(
-            size: size,
-            cell: cell,
-            displayScale: displayScale,
-            colorScheme: colorScheme,
-            colorSchemeContrast: colorSchemeContrast,
-            legibilityWeight: legibilityWeight,
-            layoutDirection: layoutDirection)
         Canvas { context, _ in
             _ = revision
-            cache.prepare(for: cacheKey)
-            let drawn = store.clampedRows(for: visibleRows)
-            for index in drawn {
-                let row = store.row(at: index)
-                let version = store.rowVersion(at: index)
-                let cached = cache.cachedRow(
-                    for: row, version: version, font: font, cell: cell, in: context)
-                TerminalRowCache.draw(cached, at: index, cell: cell, in: context)
-            }
-            cache.evictStale(keeping: store.rowVersions)
+            cache.draw(store: store, visibleRows: visibleRows, size: size, in: context)
             if let cursor = store.cursor {
                 let cursorColor = Color(store.foreground)
                 context.stroke(

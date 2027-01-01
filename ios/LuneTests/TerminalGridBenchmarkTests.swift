@@ -97,27 +97,7 @@ struct TerminalGridBenchmarkTests {
 }
 
 extension TerminalGridBenchmarkTests {
-    private struct RenderTarget {
-        let cache: TerminalRowCache
-        let key: TerminalRowCacheKey
-        let font: Font
-        let cell: CGSize
-
-        init(cache: TerminalRowCache, size: CGFloat) {
-            let cell = TerminalFont.cell(size)
-            self.cache = cache
-            self.cell = cell
-            self.font = Font.system(size: size, design: .monospaced)
-            self.key = TerminalRowCacheKey(
-                size: size,
-                cell: cell,
-                displayScale: 2,
-                colorScheme: .dark,
-                colorSchemeContrast: .standard,
-                legibilityWeight: nil,
-                layoutDirection: .leftToRight)
-        }
-    }
+    private static let fontSize: CGFloat = 12
 
     private struct RenderBenchmarkResult {
         var didRender = false
@@ -131,39 +111,21 @@ extension TerminalGridBenchmarkTests {
     private static func drawUncached(
         store: TerminalGridStore,
         rows: Range<Int>,
-        font: Font,
         in context: GraphicsContext
     ) -> Int {
+        let key = TerminalRowCacheKey(size: fontSize, environment: context.environment)
+        let font = key.font
         for index in rows {
-            for run in store.row(at: index).runs {
-                _ = context.resolve(TerminalRowCache.styledText(for: run, font: font))
-            }
+            let resolved = TerminalRowCache.resolve(
+                store.row(at: index), font: font, cell: key.cell, in: context)
+            TerminalRowCache.draw(resolved, at: index, cell: key.cell, in: context)
         }
         return rows.count
     }
 
-    private static func drawCached(
-        store: TerminalGridStore,
-        rows: Range<Int>,
-        target: RenderTarget,
-        in context: GraphicsContext
-    ) {
-        target.cache.prepare(for: target.key)
-        for index in rows {
-            let cached = target.cache.cachedRow(
-                for: store.row(at: index),
-                version: store.rowVersion(at: index),
-                font: target.font,
-                cell: target.cell,
-                in: context)
-            TerminalRowCache.draw(cached, at: index, cell: target.cell, in: context)
-        }
-        target.cache.evictStale(keeping: store.rowVersions)
-    }
-
     private static func verifyScrollAndResizeSteps(
         store: TerminalGridStore,
-        target: RenderTarget,
+        cache: TerminalRowCache,
         in context: GraphicsContext
     ) {
         let rowTotal = store.rowCount
@@ -173,9 +135,9 @@ extension TerminalGridBenchmarkTests {
                 scroll: .up(rows: 1),
                 rows: [ChangedRow(index: UInt16(rowTotal - 1), row: Self.makeRow("scrolled-up"))],
                 cursor: nil, scrolledBack: 0, scrollback: 100))
-        drawCached(store: store, rows: rows, target: target, in: context)
-        #expect(target.cache.resolvedRowCount == rowTotal + 2)
-        #expect(target.cache.cachedRowCount == rowTotal)
+        cache.draw(store: store, visibleRows: rows, size: fontSize, in: context)
+        #expect(cache.resolvedRowCount == rowTotal + 2)
+        #expect(cache.cachedRowCount == rowTotal)
 
         store.apply(
             GridDelta(
@@ -185,14 +147,13 @@ extension TerminalGridBenchmarkTests {
                     ChangedRow(index: 1, row: Self.makeRow("scrolled-down-1")),
                 ],
                 cursor: nil, scrolledBack: 2, scrollback: 100))
-        drawCached(store: store, rows: rows, target: target, in: context)
-        #expect(target.cache.resolvedRowCount == rowTotal + 4)
-        #expect(target.cache.cachedRowCount == rowTotal)
+        cache.draw(store: store, visibleRows: rows, size: fontSize, in: context)
+        #expect(cache.resolvedRowCount == rowTotal + 4)
+        #expect(cache.cachedRowCount == rowTotal)
 
-        let resized = RenderTarget(cache: target.cache, size: 14)
-        drawCached(store: store, rows: rows, target: resized, in: context)
-        #expect(target.cache.resolvedRowCount == rowTotal * 2 + 4)
-        #expect(target.cache.cachedRowCount == rowTotal)
+        cache.draw(store: store, visibleRows: rows, size: 14, in: context)
+        #expect(cache.resolvedRowCount == rowTotal * 2 + 4)
+        #expect(cache.cachedRowCount == rowTotal)
     }
 
     @Test func cachedRowRenderSkipsUnchangedAndScrolledRows() {
@@ -203,32 +164,66 @@ extension TerminalGridBenchmarkTests {
                 width: Self.columns, rows: initialRows, cursor: nil, scrolledBack: 0,
                 scrollback: 100, foreground: Rgb(red: 255, green: 255, blue: 255),
                 background: Rgb(red: 0, green: 0, blue: 0)))
-        let target = RenderTarget(cache: TerminalRowCache(), size: 12)
+        let cache = TerminalRowCache()
         var didRender = false
         let renderer = ImageRenderer(
             content: Canvas { context, _ in
                 didRender = true
                 let rows = 0..<rowTotal
-                Self.drawCached(store: store, rows: rows, target: target, in: context)
-                #expect(target.cache.resolvedRowCount == rowTotal)
-                #expect(target.cache.cachedRowCount == rowTotal)
+                cache.draw(store: store, visibleRows: rows, size: Self.fontSize, in: context)
+                #expect(cache.resolvedRowCount == rowTotal)
+                #expect(cache.cachedRowCount == rowTotal)
 
-                Self.drawCached(store: store, rows: rows, target: target, in: context)
-                #expect(target.cache.resolvedRowCount == rowTotal)
+                cache.draw(store: store, visibleRows: rows, size: Self.fontSize, in: context)
+                #expect(cache.resolvedRowCount == rowTotal)
 
                 store.apply(
                     GridDelta(
                         scroll: nil, rows: [ChangedRow(index: 3, row: Self.makeRow("edited-3"))],
                         cursor: nil, scrolledBack: 0, scrollback: 100))
-                Self.drawCached(store: store, rows: rows, target: target, in: context)
-                #expect(target.cache.resolvedRowCount == rowTotal + 1)
-                #expect(target.cache.cachedRowCount == rowTotal)
+                cache.draw(store: store, visibleRows: rows, size: Self.fontSize, in: context)
+                #expect(cache.resolvedRowCount == rowTotal + 1)
+                #expect(cache.cachedRowCount == rowTotal)
 
-                Self.verifyScrollAndResizeSteps(store: store, target: target, in: context)
+                Self.verifyScrollAndResizeSteps(store: store, cache: cache, in: context)
             }
             .frame(width: 640, height: 640))
         _ = renderer.cgImage
         #expect(didRender)
+    }
+
+    @Test func cacheTracksVisibleRowsAndStoreAcrossCanvases() throws {
+        let store = TerminalGridStore(Self.makeGrid())
+        let cache = TerminalRowCache()
+
+        func render(_ source: TerminalGridStore, _ rows: Range<Int>, locale: String = "en_US")
+            throws
+        {
+            let renderer = ImageRenderer(
+                content: Canvas { context, _ in
+                    cache.draw(store: source, visibleRows: rows, size: Self.fontSize, in: context)
+                }
+                .environment(\.locale, Locale(identifier: locale))
+                .frame(width: 640, height: 160))
+            _ = try #require(renderer.cgImage)
+        }
+
+        try render(store, 0..<4)
+        #expect(cache.resolvedRowCount == 4)
+        try render(store, 1..<5)
+        #expect(cache.resolvedRowCount == 5)
+        #expect(cache.cachedRowCount == 4)
+
+        let other = TerminalGridStore(Self.makeGrid())
+        try render(other, 1..<5)
+        #expect(cache.resolvedRowCount == 9)
+        other.replace(with: Self.makeGrid())
+        try render(other, 1..<5)
+        #expect(cache.resolvedRowCount == 13)
+        try render(other, 1..<5, locale: "ja_JP")
+        #expect(cache.resolvedRowCount == 17)
+        try render(other, 0..<0)
+        #expect(cache.cachedRowCount == 0)
     }
 
     private static func measureRenderBenchmark(
@@ -237,28 +232,32 @@ extension TerminalGridBenchmarkTests {
         in context: GraphicsContext
     ) -> RenderBenchmarkResult {
         let clock = ContinuousClock()
-        let target = RenderTarget(cache: TerminalRowCache(), size: 12)
+        let cache = TerminalRowCache()
+        var context = context
+        context.translateBy(
+            x: 0, y: -CGFloat(visibleRows.lowerBound) * TerminalFont.cell(fontSize).height)
         var result = RenderBenchmarkResult(didRender: true)
         let baselineStore = TerminalGridStore(Self.makeGrid())
         result.baselineElapsed = clock.measure {
             result.baselineResolutions += drawUncached(
-                store: baselineStore, rows: visibleRows, font: target.font, in: context)
+                store: baselineStore, rows: visibleRows, in: context)
             for delta in deltas {
                 baselineStore.apply(delta)
                 result.baselineResolutions += drawUncached(
-                    store: baselineStore, rows: visibleRows, font: target.font, in: context)
+                    store: baselineStore, rows: visibleRows, in: context)
             }
         }
         let cachedStore = TerminalGridStore(Self.makeGrid())
         result.cachedElapsed = clock.measure {
-            drawCached(store: cachedStore, rows: visibleRows, target: target, in: context)
+            cache.draw(store: cachedStore, visibleRows: visibleRows, size: fontSize, in: context)
             for delta in deltas {
                 cachedStore.apply(delta)
-                drawCached(store: cachedStore, rows: visibleRows, target: target, in: context)
+                cache.draw(
+                    store: cachedStore, visibleRows: visibleRows, size: fontSize, in: context)
             }
         }
-        result.cachedResolutions = target.cache.resolvedRowCount
-        result.cachedEntries = target.cache.cachedRowCount
+        result.cachedResolutions = cache.resolvedRowCount
+        result.cachedEntries = cache.cachedRowCount
         return result
     }
 
