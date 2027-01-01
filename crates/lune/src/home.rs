@@ -12,7 +12,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr as _;
 
 use crate::actions::PressedKey;
 use crate::ask::{self, Ask};
@@ -22,6 +21,7 @@ use crate::machines::Machine;
 use crate::menu::Hint;
 use crate::moonlight;
 use crate::sidebar::{self, ACCENT};
+use crate::sweep::cells;
 
 pub const AGAIN: Duration = Duration::from_secs(60);
 
@@ -41,15 +41,21 @@ const ISSUES_OFF: &str = "   the repository has its issues turned off on GitHub"
 
 const CONFLICTS: &str = "conflicts";
 
-const CONFLICTS_CUT: &str = "conflicts ";
-
 const SIDE_SEPARATOR: &str = " · ";
 
+const LABEL_SEPARATOR: &str = ", ";
+
 const _: () = assert!(CONFLICTS.is_ascii());
-const _: () = assert!(CONFLICTS_CUT.len() == CONFLICTS.len() + 1);
-const _: () = assert!(CONFLICTS_CUT.as_bytes()[CONFLICTS.len()] == b' ');
 
 const ASK_ROWS_MIN: u16 = 4;
+
+const CONTENT_WIDTH_MAX: usize = 120;
+
+const PANE_WIDTH_WITH_METADATA_MIN: usize = 64;
+
+const SIDE_GAP: usize = 2;
+
+const _: () = assert!(PANE_WIDTH_WITH_METADATA_MIN <= CONTENT_WIDTH_MAX);
 
 mod list_state {
     use std::num::NonZeroUsize;
@@ -61,18 +67,25 @@ mod list_state {
     use ratatui::style::{Modifier, Style};
     use ratatui::text::{Line, Span};
 
-    use super::{AGAIN, ASKING, ISSUES_OFF, SIDE_SEPARATOR, Side, UNHOSTED, row};
+    use super::{
+        AGAIN, ASKING, ISSUES_OFF, LABEL_SEPARATOR, SIDE_SEPARATOR, Side, UNHOSTED, row,
+        side_width_issue, side_width_pull,
+    };
+    use crate::home::Focus;
     use crate::menu;
     use crate::moonlight;
-    use crate::sidebar::ACCENT;
+    use crate::sidebar::{self, ACCENT};
 
     mod listed_work {
         use luned::work::{self, Work};
+
+        use super::{side_width_issue, side_width_pull};
 
         #[derive(Debug)]
         pub(in crate::home) struct ListedWork {
             work: Work,
             number_width: usize,
+            side_width: usize,
         }
 
         impl ListedWork {
@@ -101,7 +114,18 @@ mod list_state {
                         "non-empty work formats prefixed positive numbers"
                     );
                 }
-                Self { work, number_width }
+                let side_width = work
+                    .pulls()
+                    .iter()
+                    .map(side_width_pull)
+                    .chain(work.issues().open().iter().map(side_width_issue))
+                    .max()
+                    .unwrap_or(0);
+                Self {
+                    work,
+                    number_width,
+                    side_width,
+                }
             }
 
             pub(in crate::home) fn work(&self) -> &Work {
@@ -110,6 +134,10 @@ mod list_state {
 
             pub(super) fn number_width(&self) -> usize {
                 self.number_width
+            }
+
+            pub(super) fn side_width(&self) -> usize {
+                self.side_width
             }
         }
     }
@@ -158,6 +186,7 @@ mod list_state {
     struct ListCacheKey {
         revision: u64,
         window: ListWindow,
+        list_focused: bool,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -306,6 +335,26 @@ mod list_state {
 
         pub(super) fn marked(&self) -> &Marked {
             &self.marked
+        }
+
+        pub(super) fn item_count(&self) -> usize {
+            let Listing::Came {
+                shown: Shown::Listed { listed, .. },
+                ..
+            } = &self.listing
+            else {
+                return 0;
+            };
+            let work = listed.work();
+            work.pulls().len() + work.issues().open().len()
+        }
+
+        pub(super) fn has_items(&self) -> bool {
+            self.item_count() >= 1
+        }
+
+        pub(super) fn can_move(&self) -> bool {
+            self.item_count() >= 2
         }
 
         #[cfg(test)]
@@ -490,10 +539,16 @@ mod list_state {
             Some(line)
         }
 
-        pub(super) fn visible_lines(&mut self, window: ListWindow) -> &[Line<'static>] {
+        pub(super) fn visible_lines(
+            &mut self,
+            window: ListWindow,
+            focus: Focus,
+        ) -> &[Line<'static>] {
+            let list_focused = focus == Focus::Insert;
             let key = ListCacheKey {
                 revision: self.revision,
                 window,
+                list_focused,
             };
             let hit = self
                 .cache
@@ -515,6 +570,7 @@ mod list_state {
             let mut formatted = 0;
             let lines = self.list_lines_window(
                 window,
+                list_focused,
                 #[cfg(test)]
                 &mut formatted,
             );
@@ -529,6 +585,7 @@ mod list_state {
         fn list_lines_window(
             &self,
             window: ListWindow,
+            list_focused: bool,
             #[cfg(test)] rows_formatted: &mut usize,
         ) -> Vec<Line<'static>> {
             let width = window.width;
@@ -539,7 +596,10 @@ mod list_state {
             let shown = match &self.listing {
                 Listing::Asking => {
                     let lines = if top == 0 {
-                        vec![Line::styled(format!("   {ASKING}"), dim)]
+                        vec![Line::styled(
+                            sidebar::cut(&format!("   {ASKING}"), width.saturating_sub(1)),
+                            dim,
+                        )]
                     } else {
                         Vec::new()
                     };
@@ -573,6 +633,7 @@ mod list_state {
             };
             let work = listed.work();
             let number_width = listed.number_width();
+            let max_side_width = listed.side_width();
             let pulls = work.pulls();
             let layout = ListLayout::for_pulls(pulls.len());
             let total_lines = layout.total_lines(work.issues());
@@ -593,7 +654,10 @@ mod list_state {
             }
             if pulls.is_empty() {
                 if (top..end).contains(&layout.pulls_start) {
-                    lines.push(Line::styled("   no open pull requests", dim));
+                    lines.push(Line::styled(
+                        sidebar::cut("   no open pull requests", width.saturating_sub(1)),
+                        dim,
+                    ));
                 }
             } else {
                 let start = top.saturating_sub(layout.pulls_start);
@@ -605,6 +669,7 @@ mod list_state {
                             "precomputed number width covers every pull request number"
                         );
                         let here = self.cursor == Some(Item::Pull(pull.number));
+                        let state = selection_state(here, list_focused);
                         let marked = self.marked.contains(&Item::Pull(pull.number));
                         let plain;
                         let side = if pull.mergeability == Some(Mergeability::Conflicting) {
@@ -621,10 +686,10 @@ mod list_state {
                         let pull_label = pull.number.to_string();
                         lines.push(row(
                             width,
-                            (here, marked),
+                            (state, marked),
                             (&pull_label, number_width),
                             &pull.title,
-                            side,
+                            (side, max_side_width),
                         ));
                         #[cfg(test)]
                         {
@@ -646,7 +711,10 @@ mod list_state {
                         ));
                     }
                     if (top..end).contains(&(layout.issues_heading + 1)) {
-                        lines.push(Line::styled(ISSUES_OFF, dim));
+                        lines.push(Line::styled(
+                            sidebar::cut(ISSUES_OFF, width.saturating_sub(1)),
+                            dim,
+                        ));
                     }
                     assert_eq!(
                         lines.len(),
@@ -661,7 +729,10 @@ mod list_state {
             }
             if issues.is_empty() {
                 if (top..end).contains(&layout.issues_start) {
-                    lines.push(Line::styled("   no open issues", dim));
+                    lines.push(Line::styled(
+                        sidebar::cut("   no open issues", width.saturating_sub(1)),
+                        dim,
+                    ));
                 }
             } else {
                 let start = top.saturating_sub(layout.issues_start);
@@ -673,15 +744,16 @@ mod list_state {
                             "precomputed number width covers every issue number"
                         );
                         let here = self.cursor == Some(Item::Issue(issue.number));
+                        let state = selection_state(here, list_focused);
                         let marked = self.marked.contains(&Item::Issue(issue.number));
-                        let side = issue.labels.join(", ");
+                        let side = issue.labels.join(LABEL_SEPARATOR);
                         let issue_label = issue.number.to_string();
                         lines.push(row(
                             width,
-                            (here, marked),
+                            (state, marked),
                             (&issue_label, number_width),
                             &issue.title,
-                            Side::Plain(&side),
+                            (Side::Plain(&side), max_side_width),
                         ));
                         #[cfg(test)]
                         {
@@ -696,6 +768,16 @@ mod list_state {
                 "windowed list matches exact visible line count"
             );
             lines
+        }
+    }
+
+    fn selection_state(here: bool, list_focused: bool) -> moonlight::SelectionState {
+        if !here {
+            moonlight::SelectionState::None
+        } else if list_focused {
+            moonlight::SelectionState::Focused
+        } else {
+            moonlight::SelectionState::Resting
         }
     }
 }
@@ -1020,7 +1102,7 @@ impl Home {
         let hints = self.hints(focus, reads);
         let on = &self.on;
         let Named::As { dir, ask, .. } = &mut self.named else {
-            let cursor = self.draw_lists(buffer, area);
+            let cursor = self.draw_lists(buffer, area, focus);
             return (cadence, cursor);
         };
         let most = (area.height / 2).max(ASK_ROWS_MIN).min(area.height);
@@ -1035,7 +1117,7 @@ impl Home {
         assert!(rows <= area.height, "docked ask height fits in home area");
         cadence.merge(ask_cadence);
         let lists = Rect::new(area.x, area.y, area.width, area.height - rows);
-        let list_cursor = self.draw_lists(buffer, lists);
+        let list_cursor = self.draw_lists(buffer, lists, focus);
         (cadence, ask_cursor.or(list_cursor))
     }
 
@@ -1050,17 +1132,22 @@ impl Home {
                 };
                 vec![(insert, "Insert"), (Hint::Space, "Menu")]
             }
-            Focus::Insert if self.turning() => vec![
-                (Hint::Moves, "Move"),
-                (Hint::Tab, "Mark"),
-                (Hint::Enter, "Queue"),
-                (Hint::Esc, "Stop"),
-            ],
-            Focus::Insert => vec![
-                (Hint::Moves, "Move"),
-                (Hint::Tab, "Mark"),
-                (Hint::Enter, "Send"),
-            ],
+            Focus::Insert => {
+                let mut hints = Vec::with_capacity(4);
+                if self.list.can_move() {
+                    hints.push((Hint::Moves, "Move"));
+                }
+                if self.list.has_items() {
+                    hints.push((Hint::Tab, "Mark"));
+                }
+                if self.turning() {
+                    hints.push((Hint::Enter, "Queue"));
+                    hints.push((Hint::Esc, "Stop"));
+                } else {
+                    hints.push((Hint::Enter, "Send"));
+                }
+                hints
+            }
         };
         if focus != Focus::Unfocused && self.has_reply() {
             hints.push((Hint::Alt('y'), "Copy"));
@@ -1075,26 +1162,14 @@ impl Home {
         &mut self,
         buffer: &mut Buffer,
         area: Rect,
+        focus: Focus,
     ) -> Option<crate::cursor::CursorPlacement> {
         let rows = usize::from(area.height);
         if rows == 0 {
             return None;
         }
         let width = usize::from(area.width);
-        let dim = Style::new().fg(moonlight::MUTE);
-        let head = match &self.named {
-            Named::As { name, dir, .. } => Line::from(vec![
-                Span::raw(" "),
-                Span::styled(
-                    name.clone(),
-                    Style::new()
-                        .fg(moonlight::TEXT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("  {}", sidebar::short_cwd(dir.as_str())), dim),
-            ]),
-            Named::Not { .. } => Line::styled(" …", dim),
-        };
+        let head = project_head(&self.named, width);
         let mut head = vec![head];
         if let Some(why) = self.list.stale_reason() {
             let why = format!(" not listed again: {why}");
@@ -1125,7 +1200,7 @@ impl Home {
             top,
             rows: below,
         };
-        let lines = self.list.visible_lines(window);
+        let lines = self.list.visible_lines(window, focus);
         assert!(
             lines.len() <= below.get(),
             "visible list lines fit below the header"
@@ -1241,19 +1316,59 @@ enum Side<'a> {
     Conflicting { branch: &'a Said, draft: bool },
 }
 
+fn project_head(named: &Named, width: usize) -> Line<'static> {
+    let dim = Style::new().fg(moonlight::MUTE);
+    let Named::As { name, dir, .. } = named else {
+        return Line::styled(sidebar::cut(" …", width), dim);
+    };
+    let budget = width.saturating_sub(2);
+    let shown_name = sidebar::cut(name, budget);
+    let name_width = cells(&shown_name);
+    assert!(name_width <= budget);
+    let remaining = budget - name_width;
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            shown_name,
+            Style::new()
+                .fg(moonlight::TEXT)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if remaining > 2 {
+        let short_cwd = sidebar::short_cwd(dir.as_str());
+        let shown_cwd = sidebar::cut(&short_cwd, remaining - 2);
+        assert!(cells(&shown_cwd) <= remaining - 2);
+        spans.push(Span::styled(format!("  {shown_cwd}"), dim));
+    }
+    Line::from(spans)
+}
+
+fn side_width_pull(pull: &work::Pull) -> usize {
+    let mut width = cells(pull.branch.as_str());
+    if pull.mergeability == Some(lune_protocol::github::Mergeability::Conflicting) {
+        width += CONFLICTS.len() + cells(SIDE_SEPARATOR);
+    }
+    if pull.draft {
+        width += cells(SIDE_SEPARATOR) + "draft".len();
+    }
+    width
+}
+
+fn side_width_issue(issue: &work::Issue) -> usize {
+    let labels: usize = issue.labels.iter().map(|label| cells(label)).sum();
+    labels + issue.labels.len().saturating_sub(1) * cells(LABEL_SEPARATOR)
+}
+
 fn row(
     width: usize,
-    (here, marked): (bool, bool),
+    (state, marked): (moonlight::SelectionState, bool),
     (number, number_width): (&str, usize),
     title: &str,
-    side: Side<'_>,
+    (side, max_side_width): (Side<'_>, usize),
 ) -> Line<'static> {
+    let effective_width = width.min(CONTENT_WIDTH_MAX);
     let dim = Style::new().fg(moonlight::MUTE);
-    let margin = if here {
-        Span::styled(" › ", Style::new().fg(ACCENT))
-    } else {
-        Span::raw("   ")
-    };
     let mark = if marked {
         Span::styled(MARKED, Style::new().fg(ACCENT))
     } else {
@@ -1261,48 +1376,49 @@ fn row(
     };
     let number = Span::styled(
         format!(" {number:<number_width$}  "),
-        Style::new().fg(moonlight::YELLOW),
+        Style::new().fg(moonlight::CYAN),
     );
-    let lead = margin.width() + mark.width() + number.width();
-    let room = width.saturating_sub(lead + 1);
-    let side_width = match side {
-        Side::Plain(text) => text.width(),
-        Side::Conflicting { branch, draft } => {
-            let draft = if draft {
-                SIDE_SEPARATOR.width() + "draft".len()
-            } else {
-                0
-            };
-            CONFLICTS.len() + SIDE_SEPARATOR.width() + branch.as_str().width() + draft
+    let lead = moonlight::SELECTION_GUTTER + mark.width() + number.width();
+    let room = effective_width.saturating_sub(lead + 1);
+    let shown_room = if width < PANE_WIDTH_WITH_METADATA_MIN {
+        match side {
+            Side::Plain(_) => 0,
+            Side::Conflicting { .. } => CONFLICTS.len().min((room / 2).saturating_sub(SIDE_GAP)),
         }
+    } else {
+        max_side_width.min(room / 3)
     };
-    let side_room = if side_width == 0 {
+    let side_room = if shown_room == 0 {
         0
     } else {
-        (side_width + 2).min(room / 3)
+        SIDE_GAP + shown_room
     };
     assert!(side_room <= room);
-    let title_room = room.saturating_sub(side_room);
-    assert_eq!(title_room + side_room, room);
+    let title_room = room - side_room;
     let title = sidebar::cut(title, title_room);
-    let gap = title_room.saturating_sub(title.width());
-    let title_style = if here {
+    let title_width = cells(&title);
+    assert!(title_width <= title_room);
+    let title_style = if state == moonlight::SelectionState::Focused {
         Style::new()
             .fg(moonlight::TEXT)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::new().fg(moonlight::TEXT)
     };
-    let mut spans = vec![margin, mark, number, Span::styled(title, title_style)];
-    if side_room > 2 {
-        spans.push(Span::raw(" ".repeat(gap + 2)));
-        let shown_room = side_room - 2;
+    let mut spans = vec![mark, number, Span::styled(title, title_style)];
+    if shown_room > 0 {
+        let gap = title_room - title_width + SIDE_GAP;
         match side {
-            Side::Plain(text) => spans.push(Span::styled(sidebar::cut(text, shown_room), dim)),
+            Side::Plain("") => {}
+            Side::Plain(text) => {
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(sidebar::cut(text, shown_room), dim));
+            }
             Side::Conflicting { branch, draft } => {
                 let red = Style::new().fg(moonlight::RED);
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(sidebar::cut(CONFLICTS, shown_room), red));
                 if shown_room > CONFLICTS.len() {
-                    spans.push(Span::styled(CONFLICTS, red));
                     let rest = if draft {
                         format!("{SIDE_SEPARATOR}{branch}{SIDE_SEPARATOR}draft")
                     } else {
@@ -1310,13 +1426,20 @@ fn row(
                     };
                     let rest = sidebar::cut(&rest, shown_room - CONFLICTS.len());
                     spans.push(Span::styled(rest, dim));
-                } else {
-                    spans.push(Span::styled(sidebar::cut(CONFLICTS_CUT, shown_room), red));
                 }
             }
         }
     }
-    Line::from(spans)
+    let mut line = Line::from(spans);
+    if state != moonlight::SelectionState::None {
+        let content_width = effective_width.saturating_sub(moonlight::SELECTION_GUTTER);
+        let painted: usize = line.spans.iter().map(|span| cells(&span.content)).sum();
+        let pad = content_width.saturating_sub(painted);
+        if pad > 0 {
+            line.spans.push(Span::raw(" ".repeat(pad)));
+        }
+    }
+    moonlight::selection_line(line, state, state.pane_ground())
 }
 
 #[cfg(test)]
@@ -1325,6 +1448,7 @@ mod tests {
     use lune_protocol::github::Mergeability;
     use luned::asks::{AskWire, Marked};
     use luned::work::{Issue, IssueNumber, Issues, Item, More, Pull, PullNumber, Work};
+    use unicode_width::UnicodeWidthStr as _;
 
     use super::*;
     use crate::menu;
@@ -1442,11 +1566,11 @@ mod tests {
                 " lune  w/lune",
                 "",
                 " Pull requests · 1",
-                "   ◆ !524  Say view, not pane                issue-511 · d…",
+                "  ◆ !524  Say view, not pane",
                 "",
                 " Issues · 2",
-                " › ◇ #507  Open a project on a home view        enhancement",
-                "   ◇ #98   Menu says no",
+                "▸ ◇ #507  Open a project on a home view",
+                "  ◇ #98   Menu says no",
                 "",
             ]
         );
@@ -1592,11 +1716,10 @@ mod tests {
             )),
             now,
         );
-        let lines = shown(&mut home, 60, 14);
+        let lines = shown(&mut home, 70, 14);
         assert_eq!(lines[2], " Pull requests · 1");
         assert!(
-            lines[3].starts_with(" › ◇ !524  Say view, not pane")
-                && lines[3].ends_with("issue-511"),
+            lines[3].starts_with("▸ ◇ !524  Say view, not pane") && lines[3].ends_with("issue-511"),
             "{lines:?}"
         );
         assert_eq!(lines[5..7], [" Issues", ISSUES_OFF]);
@@ -2044,14 +2167,20 @@ mod tests {
             .windows("conflicts".len())
             .position(|it| it.concat() == "conflicts");
         let start = u16::try_from(start.expect("conflicts")).unwrap();
-        assert_eq!(buffer[(start, 3)].fg, moonlight::RED);
-        let dot = start + u16::try_from("conflicts".len()).unwrap();
-        assert_eq!(buffer[(dot, 3)].fg, moonlight::MUTE);
-        assert!(
-            shown(&mut home, 60, 10)[3].ends_with("conflicts · i…"),
-            "{:?}",
-            shown(&mut home, 60, 10)
+        assert_eq!(
+            buffer[(start, 3)].fg,
+            moonlight::readable_on(moonlight::RED, moonlight::SELECTION_FOCUSED)
         );
+        let dot = start + u16::try_from("conflicts".len()).unwrap();
+        assert_eq!(
+            buffer[(dot, 3)].fg,
+            moonlight::readable_on(moonlight::MUTE, moonlight::SELECTION_FOCUSED)
+        );
+        let narrow_60 = shown(&mut home, 60, 10);
+        assert!(narrow_60[3].ends_with("conflicts"), "{narrow_60:?}");
+        assert!(!narrow_60[3].contains("issue-511"), "{narrow_60:?}");
+        assert!(!narrow_60[4].contains("issue-520"), "{narrow_60:?}");
+
         let narrow = Rect::new(0, 0, 45, 10);
         let mut narrow_buffer = Buffer::empty(narrow);
         home.draw(
@@ -2065,29 +2194,12 @@ mod tests {
             .map(|x| narrow_buffer[(x, 3)].symbol())
             .collect();
         let narrow_line = narrow_line.trim_end();
-        assert!(narrow_line.ends_with("conflict…"), "{narrow_line:?}");
-        let ellipsis_x = narrow.width - 2;
-        assert_eq!(narrow_buffer[(ellipsis_x, 3)].symbol(), "…");
-        assert_eq!(narrow_buffer[(ellipsis_x, 3)].fg, moonlight::RED);
-
-        let tight = Rect::new(0, 0, 48, 10);
-        let mut tight_buffer = Buffer::empty(tight);
-        home.draw(
-            &mut tight_buffer,
-            tight,
-            Focus::Insert,
-            SystemTime::UNIX_EPOCH,
-            false,
+        assert!(narrow_line.ends_with("conflicts"), "{narrow_line:?}");
+        let badge_x = u16::try_from(narrow_line.rfind("conflicts").expect("conflicts")).unwrap();
+        assert_eq!(
+            narrow_buffer[(badge_x, 3)].fg,
+            moonlight::readable_on(moonlight::RED, moonlight::SELECTION_FOCUSED)
         );
-        let tight_line: String = (0..tight.width)
-            .map(|x| tight_buffer[(x, 3)].symbol())
-            .collect();
-        let tight_line = tight_line.trim_end();
-        assert!(tight_line.ends_with("conflicts…"), "{tight_line:?}");
-        let tight_ellipsis_x = tight.width - 2;
-        assert_eq!(tight_buffer[(tight_ellipsis_x, 3)].symbol(), "…");
-        assert_eq!(tight_buffer[(tight_ellipsis_x, 3)].fg, moonlight::MUTE);
-        assert_eq!(tight_buffer[(tight_ellipsis_x - 1, 3)].fg, moonlight::RED);
     }
 
     #[test]
@@ -2172,22 +2284,9 @@ mod tests {
         );
     }
 
-    fn reference_draw_lists(home: &Home, buffer: &mut Buffer, area: Rect) {
+    fn reference_draw_lists(home: &Home, buffer: &mut Buffer, area: Rect, focus: Focus) {
         let width = usize::from(area.width);
-        let dim = Style::new().fg(moonlight::MUTE);
-        let head_line = match &home.named {
-            Named::As { name, dir, .. } => Line::from(vec![
-                Span::raw(" "),
-                Span::styled(
-                    name.clone(),
-                    Style::new()
-                        .fg(moonlight::TEXT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("  {}", sidebar::short_cwd(dir.as_str())), dim),
-            ]),
-            Named::Not { .. } => Line::styled(" …", dim),
-        };
+        let head_line = project_head(&home.named, width);
         let mut head = vec![head_line];
         if let Listing::Came {
             shown: Shown::Listed {
@@ -2204,7 +2303,7 @@ mod tests {
         }
         head.push(Line::default());
 
-        let (lines, at) = reference_list_lines(home, width);
+        let (lines, at) = reference_list_lines(home, width, focus == Focus::Insert);
         let rows = usize::from(area.height);
         let below = rows.saturating_sub(head.len());
         let top = match at {
@@ -2220,10 +2319,22 @@ mod tests {
         }
     }
 
-    fn reference_list_lines(home: &Home, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
+    fn reference_list_lines(
+        home: &Home,
+        width: usize,
+        list_focused: bool,
+    ) -> (Vec<Line<'static>>, Option<usize>) {
         let dim = Style::new().fg(moonlight::MUTE);
         let shown = match home.list.listing() {
-            Listing::Asking => return (vec![Line::styled(format!("   {ASKING}"), dim)], None),
+            Listing::Asking => {
+                return (
+                    vec![Line::styled(
+                        sidebar::cut(&format!("   {ASKING}"), width.saturating_sub(1)),
+                        dim,
+                    )],
+                    None,
+                );
+            }
             Listing::Came { shown, .. } => shown,
         };
         let work = match shown {
@@ -2243,6 +2354,13 @@ mod tests {
             .chain(work.pulls().iter().map(|it| it.number.width()))
             .max()
             .unwrap_or(0);
+        let max_side_width = work
+            .pulls()
+            .iter()
+            .map(side_width_pull)
+            .chain(work.issues().open().iter().map(side_width_issue))
+            .max()
+            .unwrap_or(0);
         let (mut lines, mut at) = (Vec::new(), None);
         let heading = |title: &str, count: usize, more: bool| {
             let more = if more { "+" } else { "" };
@@ -2260,11 +2378,21 @@ mod tests {
             work.more().pulls,
         ));
         if work.pulls().is_empty() {
-            lines.push(Line::styled("   no open pull requests", dim));
+            lines.push(Line::styled(
+                sidebar::cut("   no open pull requests", width.saturating_sub(1)),
+                dim,
+            ));
         }
         for pull in work.pulls() {
             let here = home.list.cursor() == Some(Item::Pull(pull.number));
             at = at.or(here.then_some(lines.len()));
+            let state = if !here {
+                moonlight::SelectionState::None
+            } else if list_focused {
+                moonlight::SelectionState::Focused
+            } else {
+                moonlight::SelectionState::Resting
+            };
             let marked = home.list.marked().contains(&Item::Pull(pull.number));
             let plain;
             let side = if pull.mergeability == Some(Mergeability::Conflicting) {
@@ -2281,10 +2409,10 @@ mod tests {
             let pull_label = pull.number.to_string();
             lines.push(row(
                 width,
-                (here, marked),
+                (state, marked),
                 (&pull_label, width_num),
                 &pull.title,
-                side,
+                (side, max_side_width),
             ));
         }
         lines.push(Line::default());
@@ -2295,37 +2423,52 @@ mod tests {
                     " Issues",
                     Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ));
-                lines.push(Line::styled(ISSUES_OFF, dim));
+                lines.push(Line::styled(
+                    sidebar::cut(ISSUES_OFF, width.saturating_sub(1)),
+                    dim,
+                ));
                 return (lines, at);
             }
         };
         lines.push(heading("Issues", issues.len(), work.more().issues));
         if issues.is_empty() {
-            lines.push(Line::styled("   no open issues", dim));
+            lines.push(Line::styled(
+                sidebar::cut("   no open issues", width.saturating_sub(1)),
+                dim,
+            ));
         }
         for issue in issues {
             let here = home.list.cursor() == Some(Item::Issue(issue.number));
             at = at.or(here.then_some(lines.len()));
+            let state = if !here {
+                moonlight::SelectionState::None
+            } else if list_focused {
+                moonlight::SelectionState::Focused
+            } else {
+                moonlight::SelectionState::Resting
+            };
             let marked = home.list.marked().contains(&Item::Issue(issue.number));
             let side = issue.labels.join(", ");
             let issue_label = issue.number.to_string();
             lines.push(row(
                 width,
-                (here, marked),
+                (state, marked),
                 (&issue_label, width_num),
                 &issue.title,
-                Side::Plain(&side),
+                (Side::Plain(&side), max_side_width),
             ));
         }
         (lines, at)
     }
 
     fn assert_lists_match_reference(home: &mut Home, area: Rect) {
-        let mut actual = Buffer::empty(area);
-        let mut expected = Buffer::empty(area);
-        home.draw_lists(&mut actual, area);
-        reference_draw_lists(home, &mut expected, area);
-        assert_eq!(actual, expected, "mismatch for area {area:?}");
+        for focus in [Focus::Insert, Focus::Normal(SingleKeyShortcuts::Enabled)] {
+            let mut actual = Buffer::empty(area);
+            let mut expected = Buffer::empty(area);
+            home.draw_lists(&mut actual, area, focus);
+            reference_draw_lists(home, &mut expected, area, focus);
+            assert_eq!(actual, expected, "mismatch for area {area:?} {focus:?}");
+        }
     }
 
     fn full_work() -> Listed {
@@ -2467,7 +2610,7 @@ mod tests {
         for tiny_height in 0..=2 {
             let tiny = Rect::new(0, 0, 60, tiny_height);
             let mut tiny_buf = Buffer::empty(tiny);
-            home.draw_lists(&mut tiny_buf, tiny);
+            home.draw_lists(&mut tiny_buf, tiny, Focus::Insert);
         }
         assert_eq!(
             home.list.list_rebuilds(),
@@ -2657,9 +2800,9 @@ mod tests {
                 .contains("Read aloud")
         );
         let (buffer, focused_text) = render(&mut home, Focus::Insert, true);
-        assert!(focused_text.contains("<Alt y> Copy"), "{focused_text}");
+        assert!(focused_text.contains("<Alt y> - Copy"), "{focused_text}");
         assert!(
-            focused_text.contains("<Alt u> Read aloud"),
+            focused_text.contains("<Alt u> - Read aloud"),
             "{focused_text}"
         );
 
@@ -2852,5 +2995,378 @@ mod tests {
             !normal_rows.iter().any(|row| row.contains("<Pg↑↓>")),
             "normal mode does not advertise PageUp/PageDown scroll hint when scroll keys are inactive: {normal_rows:#?}"
         );
+    }
+
+    fn sample_work() -> Listed {
+        let pulls = vec![
+            Pull {
+                number: pull_num(1234),
+                title: "Fix retry backoff in job queue".to_owned(),
+                draft: false,
+                branch: said("feat/retry-v2"),
+                author: None,
+                mergeability: Some(Mergeability::Conflicting),
+            },
+            Pull {
+                number: pull_num(1235),
+                title: "Add health check endpoint for worker".to_owned(),
+                draft: false,
+                branch: said("feat/health"),
+                author: None,
+                mergeability: Some(Mergeability::Mergeable),
+            },
+        ];
+        let issues = vec![Issue {
+            number: issue_num(1236),
+            title: "Refactor auth token cache invalidation".to_owned(),
+            labels: vec!["backend".to_owned(), "priority".to_owned()],
+        }];
+        Listed::Work(Work::new(Issues::Open(issues), pulls, More::default()).unwrap())
+    }
+
+    #[test]
+    fn hints_truth_gate_move_and_mark_by_listed_item_count() {
+        let (mut home, now) = (home(), Instant::now());
+        assert_eq!(
+            home.hints(Focus::Insert, false),
+            vec![(Hint::Enter, "Send")]
+        );
+        let asking_rows = shown(&mut home, 52, 12);
+        assert!(
+            asking_rows.iter().any(|row| row.contains("<ENTER> - Send")
+                && !row.contains("Move")
+                && !row.contains("Mark")),
+            "{asking_rows:#?}"
+        );
+
+        home.listed(Ok(Listed::Unhosted), now);
+        assert_eq!(
+            home.hints(Focus::Insert, false),
+            vec![(Hint::Enter, "Send")]
+        );
+
+        home.relist(now + AGAIN);
+        home.listed(Err("gh missing".to_owned()), now + AGAIN);
+        assert_eq!(
+            home.hints(Focus::Insert, false),
+            vec![(Hint::Enter, "Send")]
+        );
+
+        home.relist(now + AGAIN * 2);
+        home.listed(Ok(work(&[], &[])), now + AGAIN * 2);
+        assert_eq!(
+            home.hints(Focus::Insert, false),
+            vec![(Hint::Enter, "Send")]
+        );
+
+        home.relist(now + AGAIN * 3);
+        let one_issue: [(u32, &str, &[&str]); 1] = [(10, "Only issue", &[])];
+        home.listed(Ok(work(&one_issue, &[])), now + AGAIN * 3);
+        assert_eq!(
+            home.hints(Focus::Insert, false),
+            vec![(Hint::Tab, "Mark"), (Hint::Enter, "Send")]
+        );
+
+        home.relist(now + AGAIN * 4);
+        home.listed(
+            Ok(work(&[], &[(20, "Only PR", "feat/one", false)])),
+            now + AGAIN * 4,
+        );
+        assert_eq!(
+            home.hints(Focus::Insert, false),
+            vec![(Hint::Tab, "Mark"), (Hint::Enter, "Send")]
+        );
+
+        home.relist(now + AGAIN * 5);
+        home.listed(Ok(sample_work()), now + AGAIN * 5);
+        assert_eq!(
+            home.hints(Focus::Insert, false),
+            vec![
+                (Hint::Moves, "Move"),
+                (Hint::Tab, "Mark"),
+                (Hint::Enter, "Send"),
+            ]
+        );
+
+        let mut asks = Some(ask::AskId::of(1));
+        let _ = home
+            .ask_numbered(ask::AskId::of(1))
+            .expect("named home holds ask")
+            .in_a_turn(Harness::ClaudeCode, None);
+        assert_eq!(
+            home.hints(Focus::Insert, false),
+            vec![
+                (Hint::Moves, "Move"),
+                (Hint::Tab, "Mark"),
+                (Hint::Enter, "Queue"),
+                (Hint::Esc, "Stop"),
+            ]
+        );
+        let _ = home.stop_turn(&mut asks);
+    }
+
+    #[test]
+    fn selected_row_reflects_focus_state_and_invalidates_cache_on_focus_change() {
+        let (mut home, now) = (home(), Instant::now());
+        home.listed(Ok(sample_work()), now);
+        let area = Rect::new(0, 0, 92, 16);
+
+        let mut insert_buf = Buffer::empty(area);
+        home.draw(
+            &mut insert_buf,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
+        assert_eq!(home.list.list_rebuilds(), 1);
+        assert_eq!(insert_buf[(0, 3)].symbol(), "▸");
+        assert_eq!(insert_buf[(0, 3)].bg, moonlight::SELECTION_FOCUSED);
+        assert_eq!(insert_buf[(91, 3)].bg, moonlight::SELECTION_FOCUSED);
+        assert!(insert_buf[(11, 3)].modifier.contains(Modifier::BOLD));
+        assert_eq!(insert_buf[(0, 4)].symbol(), " ");
+        assert_eq!(insert_buf[(0, 4)].bg, ratatui::style::Color::Reset);
+
+        let mut normal_buf = Buffer::empty(area);
+        home.draw(
+            &mut normal_buf,
+            area,
+            Focus::Normal(SingleKeyShortcuts::Enabled),
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
+        assert_eq!(home.list.list_rebuilds(), 2);
+        assert_eq!(normal_buf[(0, 3)].symbol(), "▹");
+        assert_eq!(normal_buf[(0, 3)].bg, moonlight::SURFACE);
+        assert_eq!(normal_buf[(91, 3)].bg, moonlight::SURFACE);
+        assert!(!normal_buf[(11, 3)].modifier.contains(Modifier::BOLD));
+
+        let mut unfocused_buf = Buffer::empty(area);
+        home.draw(
+            &mut unfocused_buf,
+            area,
+            Focus::Unfocused,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
+        assert_eq!(home.list.list_rebuilds(), 2);
+        assert_eq!(unfocused_buf[(0, 3)].symbol(), "▹");
+        assert_eq!(unfocused_buf[(0, 3)].bg, moonlight::SURFACE);
+        assert!(!unfocused_buf[(11, 3)].modifier.contains(Modifier::BOLD));
+
+        home.draw(
+            &mut insert_buf,
+            area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
+        assert_eq!(home.list.list_rebuilds(), 3);
+        assert_eq!(insert_buf[(0, 3)].symbol(), "▸");
+        assert_eq!(insert_buf[(0, 3)].bg, moonlight::SELECTION_FOCUSED);
+    }
+
+    #[test]
+    fn item_numbers_use_cyan_and_all_widths_pass_moonlight_and_colourless_contrast() {
+        let (mut home, now) = (home(), Instant::now());
+        let _ = home.named(
+            "payments-service",
+            &Dir::parse("/work/acme-org/payments-service-api").unwrap(),
+        );
+        home.listed(Ok(sample_work()), now);
+        press(&mut home, KeyCode::Tab);
+        press(&mut home, KeyCode::Up);
+
+        for width in [52_u16, 92, 172] {
+            for focus in [
+                Focus::Insert,
+                Focus::Normal(SingleKeyShortcuts::Enabled),
+                Focus::Unfocused,
+            ] {
+                let area = Rect::new(0, 0, width, 16);
+                let mut buffer = Buffer::empty(area);
+                home.draw(&mut buffer, area, focus, SystemTime::UNIX_EPOCH, false);
+
+                for y in 0..10_u16 {
+                    for x in 0..width {
+                        assert_ne!(
+                            buffer[(x, y)].fg,
+                            moonlight::YELLOW,
+                            "home list row must not reuse moonlight::YELLOW at ({x}, {y}) width {width} {focus:?}"
+                        );
+                    }
+                }
+
+                let selected_bg = if focus == Focus::Insert {
+                    moonlight::SELECTION_FOCUSED
+                } else {
+                    moonlight::SURFACE
+                };
+                assert_eq!(
+                    buffer[(4, 3)].fg,
+                    moonlight::readable_on(moonlight::CYAN, selected_bg),
+                    "selected PR number uses CYAN on row ground"
+                );
+                assert_eq!(buffer[(4, 4)].fg, moonlight::CYAN);
+                assert_eq!(buffer[(4, 7)].fg, moonlight::CYAN);
+
+                moonlight::assert_buffer_contrast(
+                    &buffer,
+                    &format!("home width={width} focus={focus:?}"),
+                );
+
+                let mut colourless = buffer.clone();
+                moonlight::Look::Colourless.recolour(&mut colourless);
+                if focus == Focus::Insert {
+                    assert!(colourless[(0, 3)].modifier.contains(Modifier::REVERSED));
+                    assert!(!colourless[(0, 4)].modifier.contains(Modifier::REVERSED));
+                } else {
+                    assert!(!colourless[(0, 3)].modifier.contains(Modifier::REVERSED));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_conflict_reserves_a_gap_only_when_the_badge_fits() {
+        let mut home = home();
+        home.listed(Ok(sample_work()), Instant::now());
+        assert_eq!(shown(&mut home, 16, 12)[3], "▸ ◇ !1234  Fix…");
+        assert_eq!(shown(&mut home, 17, 12)[3], "▸ ◇ !1234  Fix …");
+        assert_eq!(shown(&mut home, 18, 12)[3], "▸ ◇ !1234  Fi…  …");
+    }
+
+    #[test]
+    fn project_header_leaves_a_trailing_cell_after_a_multilingual_name() {
+        let mut home = home();
+        let _ = home.named("لاｶﾞلا", &Dir::parse("/work/payments").unwrap());
+        let area = Rect::new(0, 0, 14, 1);
+        let mut buffer = Buffer::empty(area);
+        home.draw_lists(&mut buffer, area, Focus::Insert);
+        assert_eq!(buffer[(9, 0)].symbol(), "w");
+        assert_eq!(buffer[(12, 0)].symbol(), "…");
+        assert_eq!(buffer[(13, 0)].symbol(), " ");
+    }
+
+    #[test]
+    fn rails_and_selection_use_the_cells_painted_by_the_terminal() {
+        for (branch, labels) in [("Pلاｶﾞxy", &["L"][..]), ("P", &["Lلا", "ｶﾞ"][..])] {
+            let mut home = home();
+            home.listed(
+                Ok(work(&[(1, "Issue", labels)], &[(2, "لاｶﾞ", branch, false)])),
+                Instant::now(),
+            );
+            for (width, rail) in [(64, 56), (120, 112), (172, 112)] {
+                let area = Rect::new(0, 0, width, 8);
+                let mut buffer = Buffer::empty(area);
+                home.draw_lists(&mut buffer, area, Focus::Insert);
+                assert_eq!(buffer[(rail, 3)].symbol(), "P");
+                assert_eq!(buffer[(rail, 6)].symbol(), "L");
+                assert_ne!(buffer[(rail + 6, 3)].symbol(), "…");
+                assert_ne!(buffer[(rail + 6, 6)].symbol(), "…");
+                assert_eq!(buffer[(rail + 7, 3)].bg, moonlight::SELECTION_FOCUSED);
+                if width > 120 {
+                    assert_eq!(buffer[(120, 3)].bg, ratatui::style::Color::Reset);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_medium_and_wide_layouts_ellipsize_headers_align_rails_and_bound_measure() {
+        let (mut home, now) = (home(), Instant::now());
+        let _ = home.named(
+            "payments-service",
+            &Dir::parse("/work/acme-org/payments-service-api-long-path").unwrap(),
+        );
+        let asking_narrow = shown(&mut home, 40, 12);
+        assert!(asking_narrow[0].ends_with('…'), "{asking_narrow:?}");
+        assert!(asking_narrow[0].width() < 40, "{asking_narrow:?}");
+        assert!(asking_narrow[2].ends_with('…'), "{asking_narrow:?}");
+        assert!(asking_narrow[2].width() < 40, "{asking_narrow:?}");
+
+        let issues_off_work = Listed::Work(
+            Work::new(
+                Issues::Off,
+                vec![Pull {
+                    number: pull_num(1234),
+                    title: "Fix retry backoff in job queue".to_owned(),
+                    draft: false,
+                    branch: said("feat/retry-v2"),
+                    author: None,
+                    mergeability: Some(Mergeability::Conflicting),
+                }],
+                More::default(),
+            )
+            .unwrap(),
+        );
+        home.listed(Ok(issues_off_work), now);
+        let narrow_off = shown(&mut home, 52, 14);
+        assert!(narrow_off[0].ends_with('…'), "{narrow_off:?}");
+        assert!(narrow_off[0].width() < 52, "{narrow_off:?}");
+        assert!(narrow_off[6].ends_with('…'), "{narrow_off:?}");
+        assert!(narrow_off[6].width() < 52, "{narrow_off:?}");
+
+        home.relist(now + AGAIN);
+        home.listed(Ok(sample_work()), now + AGAIN);
+
+        let narrow_52 = shown(&mut home, 52, 16);
+        assert!(narrow_52[3].ends_with("conflicts"), "{narrow_52:?}");
+        assert!(!narrow_52[3].contains("feat/retry-v2"), "{narrow_52:?}");
+        assert!(
+            narrow_52[4].ends_with("Add health check endpoint for worker"),
+            "{narrow_52:?}"
+        );
+        assert!(!narrow_52[4].contains("feat/health"), "{narrow_52:?}");
+        assert!(
+            narrow_52[7].ends_with("Refactor auth token cache invalidation"),
+            "{narrow_52:?}"
+        );
+        assert!(!narrow_52[7].contains("backend"), "{narrow_52:?}");
+
+        let medium_92 = shown(&mut home, 92, 16);
+        let col = |line: &str, needle: &str| {
+            let byte = line.find(needle).unwrap_or_else(|| {
+                panic!("missing {needle:?} in {line:?}");
+            });
+            line[..byte].width()
+        };
+        let pr1_col = col(&medium_92[3], "conflicts · feat/retry-v2");
+        let pr2_col = col(&medium_92[4], "feat/health");
+        let issue_col = col(&medium_92[7], "backend, priority");
+        assert_eq!(pr1_col, 66, "{medium_92:#?}");
+        assert_eq!(pr2_col, pr1_col, "{medium_92:#?}");
+        assert_eq!(issue_col, pr1_col, "{medium_92:#?}");
+
+        let wide_area = Rect::new(0, 0, 172, 16);
+        let mut wide_buf = Buffer::empty(wide_area);
+        home.draw(
+            &mut wide_buf,
+            wide_area,
+            Focus::Insert,
+            SystemTime::UNIX_EPOCH,
+            false,
+        );
+        let wide_row = |y: u16| -> String {
+            (0..wide_area.width)
+                .map(|x| wide_buf[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        let wide_pr1 = wide_row(3);
+        let wide_pr2 = wide_row(4);
+        let wide_issue = wide_row(7);
+        let wide_col_1 = col(&wide_pr1, "conflicts · feat/retry-v2");
+        let wide_col_2 = col(&wide_pr2, "feat/health");
+        let wide_col_3 = col(&wide_issue, "backend, priority");
+        assert_eq!(wide_col_1, 94, "{wide_pr1:?}");
+        assert_eq!(wide_col_2, wide_col_1, "{wide_pr2:?}");
+        assert_eq!(wide_col_3, wide_col_1, "{wide_issue:?}");
+        assert!(wide_pr1.width() <= CONTENT_WIDTH_MAX);
+        assert!(wide_pr2.width() <= CONTENT_WIDTH_MAX);
+        assert!(wide_issue.width() <= CONTENT_WIDTH_MAX);
+        assert_eq!(wide_buf[(119, 3)].bg, moonlight::SELECTION_FOCUSED);
+        assert_eq!(wide_buf[(120, 3)].bg, ratatui::style::Color::Reset);
     }
 }
