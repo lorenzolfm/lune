@@ -48,18 +48,31 @@ let
       ];
     };
   };
+  testScheme = "LuneTests";
   builds = {
     build = {
       platform = platforms.simulator;
       destination = lib.escapeShellArg "generic/platform=iOS Simulator";
+      scheme = "Lune";
+      action = "build";
     };
     run = {
       platform = platforms.simulator;
       destination = ''"id=$udid"'';
+      scheme = "Lune";
+      action = "build";
+    };
+    test = {
+      platform = platforms.simulator;
+      destination = ''"id=$udid"'';
+      scheme = testScheme;
+      action = "build-for-testing";
     };
     phone = {
       platform = platforms.phone;
       destination = lib.escapeShellArg "generic/platform=iOS";
+      scheme = "Lune";
+      action = "build";
     };
   };
   toolchainFor = targets: toolchain.override { inherit targets; };
@@ -113,7 +126,7 @@ let
       USER="''${USER:-$(id -un)}" xcodegen generate --quiet --spec ios/project.yml
 
       xcodebuild_args=(${lib.concatStringsSep " " p.xcodebuildArgs})
-      xcodebuild-logged ${lib.escapeShellArg mode} build -project ios/Lune.xcodeproj -scheme Lune \
+      xcodebuild-logged ${lib.escapeShellArg mode} ${spec.action} -project ios/Lune.xcodeproj -scheme ${spec.scheme} \
         -configuration ${lib.escapeShellArg p.configuration} -sdk ${lib.escapeShellArg p.sdk} \
         -destination ${spec.destination} \
         -derivedDataPath "$out/derived" "''${xcodebuild_args[@]}"
@@ -127,6 +140,46 @@ let
         printf '%s: empty CFBundleIdentifier in %s/Info.plist\n' ${qLabel} "$app" >&2
         exit 1
       fi
+    '';
+  runTests =
+    { label }:
+    let
+      qLabel = lib.escapeShellArg label;
+    in
+    ''
+      require-xcode
+      udid=""
+      booting=""
+      drop_simulator() {
+        if [ -n "$booting" ]; then
+          kill "$booting" 2>/dev/null || true
+        fi
+        if [ -n "$udid" ]; then
+          test-simulator delete "$udid"
+        fi
+      }
+      trap drop_simulator EXIT
+      udid="$(test-simulator create "$$")"
+      test-simulator boot "$udid" &
+      booting=$!
+      ${buildApp {
+        inherit label;
+        mode = "test";
+      }}
+      wait "$booting"
+      booting=""
+
+      results="$out/${testScheme}.xcresult"
+      rm -rf "$results"
+      xcodebuild-logged test-run test-without-building -project ios/Lune.xcodeproj -scheme ${testScheme} \
+        -destination "id=$udid" -derivedDataPath "$out/derived" \
+        -parallel-testing-enabled NO -resultBundlePath "$results"
+      passed="$(xcrun xcresulttool get test-results summary --path "$results" |
+        jq -er 'select(.result == "Passed" and .passedTests > 0) | .passedTests')" || {
+        printf '%s: %s holds no passed tests\n' ${qLabel} "$results" >&2
+        exit 1
+      }
+      printf '%s: %s tests passed\n' ${qLabel} "$passed" >&2
     '';
   onXcode = ''
     case "$how" in
@@ -157,6 +210,9 @@ let
         xcrun simctl install "$udid" "$app"
         echo "dev ios: $bundle runs on $(checkout-simulator name), which DeviceHub shows" >&2
         exec xcrun simctl launch --console-pty --terminate-running-process "$udid" "$bundle"
+        ;;
+      test)
+        ${runTests { label = "dev ios"; }}
         ;;
       phone)
         if [ -z "''${LUNE_TEAM:-}" ]; then
@@ -210,8 +266,8 @@ let
 in
 {
   name = "ios";
-  usage = "[build|run|phone|clean|fmt]";
-  help = "the iPhone app, on a Mac with ${xcode.xcodeRequirement}: build for the simulator (the default), run it on this checkout's simulator, phone to install it on the paired iPhone (LUNE_TEAM names the signing team, LUNE_PHONE the device when more than one is paired), clean to drop ios/build and the simulator, fmt to format the Swift (on Linux too)";
+  usage = "[build|run|test|phone|clean|fmt]";
+  help = "the iPhone app, on a Mac with ${xcode.xcodeRequirement}: build for the simulator (the default), run it on this checkout's simulator, test to run the unit tests on a simulator made for that run, phone to install it on the paired iPhone (LUNE_TEAM names the signing team, LUNE_PHONE the device when more than one is paired), clean to drop ios/build and the simulator, fmt to format the Swift (on Linux too)";
   tools = [
     pkgs.git
     pkgs.findutils
@@ -228,11 +284,12 @@ in
     case "$#:$*" in
       0: | 1:build) how=build ;;
       1:run) how=run ;;
+      1:test) how="test" ;;
       1:phone) how=phone ;;
       1:clean) how=clean ;;
       1:fmt) how=fmt ;;
       *)
-        echo "usage: dev ios [build|run|phone|clean|fmt]" >&2
+        echo "usage: dev ios [build|run|test|phone|clean|fmt]" >&2
         exit 2
         ;;
     esac
@@ -244,32 +301,21 @@ in
 
     ${if onMac then onXcode else noXcode "dev ios"}
   '';
-  build = {
-    name = "ios-build";
+  test = {
+    name = "ios-test";
     tools = lib.optionals onMac (
       [
         (toolchainFor [ platforms.simulator.target ])
       ]
       ++ buildKit
+      ++ xcode.runTools
     );
     text = ''
       if [ "$#" -ne 0 ]; then
-        echo "usage: dev-ios-build" >&2
+        echo "usage: dev-ios-test" >&2
         exit 2
       fi
-      ${
-        if onMac then
-          ''
-            require-xcode
-            ${buildApp {
-              label = "dev-ios-build";
-              mode = "build";
-            }}
-            echo "dev-ios-build: built $bundle in $app" >&2
-          ''
-        else
-          noXcode "dev-ios-build"
-      }
+      ${if onMac then runTests { label = "dev-ios-test"; } else noXcode "dev-ios-test"}
     '';
   };
 }

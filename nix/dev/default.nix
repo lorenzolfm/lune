@@ -156,7 +156,7 @@ pkgs.writeShellApplication {
         hooks
         ;
       ci-cache-export = ciCacheExport;
-      ios-build = command (import ./commands/ios.nix args).build;
+      ios-test = command (import ./commands/ios.nix args).test;
     };
   };
   text = ''

@@ -871,8 +871,9 @@ what a step's command names and what that refers to at run time, so the commands
 also name the dependencies and the build that `luned` is stamped from. On a Mac
 that takes one job at a time, `macos` runs the tests, and `package-macos` builds
 the package once they pass, so Garimpo only caches a package whose tests passed.
-The `ios` step builds the simulator app on the same Mac, for pull requests and
-pushes to `main` that change its inputs. No CI runs the `aarch64-linux` tests.
+The `ios` step builds the simulator app and runs its unit tests on the same Mac,
+for pull requests and pushes to `main` that change its inputs. No CI runs the
+`aarch64-linux` tests.
 
 GitHub Actions (`.github/workflows/ci.yml`) builds, checksums and attests the
 release packages for all three systems on every push to `main` that changes more
@@ -893,6 +894,7 @@ dev test             # the tests, on nextest
 dev clippy && dev lint
 nix build .#packages.<system>.tests  # every test for your platform, as CI runs them
 dev ios              # build the iOS simulator app on macOS
+dev ios test         # run the iOS unit tests in a simulator of their own on macOS
 dev ci               # check `garimpo / all`, and the release build on main
 ```
 
