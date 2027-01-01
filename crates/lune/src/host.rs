@@ -1449,6 +1449,7 @@ mod pane {
                         | Over::CommentTargets(_)
                         | Over::SuggestedCommands(_)
                         | Over::QuitConfirm(_)
+                        | Over::OffloadConfirm(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Pairing(_)
@@ -1473,6 +1474,7 @@ mod pane {
                         | Over::CommentTargets(_)
                         | Over::SuggestedCommands(_)
                         | Over::QuitConfirm(_)
+                        | Over::OffloadConfirm(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Pairing(_)
@@ -1500,6 +1502,7 @@ enum Over {
     CommentTargets(CommentTargetPicker),
     SuggestedCommands(SuggestedCommandPicker),
     QuitConfirm(QuitConfirm),
+    OffloadConfirm(Box<OffloadConfirm>),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
     Pairing(PairingModal),
@@ -1745,6 +1748,139 @@ impl QuitConfirm {
         let content_area = crate::cursor::box_content(box_area);
         crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
     }
+}
+
+#[derive(Debug)]
+enum LaunchNotice {
+    Clone {
+        repository: NameWithOwner,
+        target: String,
+    },
+    New {
+        target: String,
+    },
+}
+
+impl LaunchNotice {
+    fn message(self, on: &Machine) -> String {
+        match self {
+            LaunchNotice::Clone { repository, target } => match on {
+                Machine::Local => format!("cloning {repository} into {target}"),
+                Machine::Remote(destination) => {
+                    format!("cloning {repository} into {target} on {destination}")
+                }
+            },
+            LaunchNotice::New { target } => match on {
+                Machine::Local => format!("making {target}"),
+                Machine::Remote(destination) => format!("making {target} on {destination}"),
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OffloadConfirm {
+    pending: MakeWorktree,
+    target_name: String,
+    target_used: luned::hardware::Use,
+    suggested_on: Machine,
+    suggested_name: String,
+    suggested_used: luned::hardware::Use,
+    suggested_project: Option<ProjectId>,
+    notice: Option<LaunchNotice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OffloadConfirmOutcome {
+    Continue,
+    Accept,
+    Stay,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchOutcome {
+    Refused,
+    Prompted,
+    Started,
+}
+
+impl OffloadConfirm {
+    fn key(key: &KeyEvent, shortcuts: SingleKeyShortcuts) -> OffloadConfirmOutcome {
+        if key.kind != KeyEventKind::Press {
+            return OffloadConfirmOutcome::Continue;
+        }
+        match menu::PaneKey::of(key, shortcuts) {
+            menu::PaneKey::Bare(KeyCode::Enter)
+            | menu::PaneKey::Ctrl('y')
+            | menu::PaneKey::Shortcut('y') => OffloadConfirmOutcome::Accept,
+            menu::PaneKey::Ctrl('n' | 's') | menu::PaneKey::Shortcut('n' | 's') => {
+                OffloadConfirmOutcome::Stay
+            }
+            menu::PaneKey::Bare(KeyCode::Esc) => OffloadConfirmOutcome::Cancel,
+            _ => OffloadConfirmOutcome::Continue,
+        }
+    }
+
+    fn draw(
+        &self,
+        buffer: &mut Buffer,
+        area: Rect,
+        shortcuts: SingleKeyShortcuts,
+    ) -> Option<crate::cursor::CursorPlacement> {
+        let box_room = brief::BoxRoom::of(area)?;
+        let inner = box_room.inner();
+        let room = box_room.room();
+        if inner < 10 || room < 4 {
+            return None;
+        }
+        let stay = menu::pane_hint('n', shortcuts).unwrap_or(menu::Hint::Ctrl('n'));
+        let keys = menu::keys_line(
+            inner,
+            &[
+                (menu::Hint::Enter, "Offload"),
+                (stay, "Stay here"),
+                (menu::Hint::Esc, "Cancel"),
+            ],
+        );
+        let current = machine_load_line(&self.target_name, self.target_used);
+        let suggested = machine_load_line(&self.suggested_name, self.suggested_used);
+        let warning = format!(
+            "{} is under high load. Launch on {} instead?",
+            self.target_name, self.suggested_name
+        );
+        let mut lines = Vec::new();
+        if room >= 7 {
+            lines.extend(warning_lines(&warning, inner, room - 5));
+            lines.push(Line::default());
+            lines.push(current);
+            lines.push(suggested);
+            lines.push(Line::default());
+            lines.push(keys);
+        } else {
+            let warn_room = room.saturating_sub(3);
+            if warn_room > 0 {
+                lines.extend(warning_lines(&warning, inner, warn_room));
+            }
+            lines.push(current);
+            lines.push(suggested);
+            lines.push(keys);
+        }
+        let box_area = box_room.draw(buffer, "Offload launch?", "", &lines);
+        let content_area = crate::cursor::box_content(box_area);
+        crate::cursor::navigation_on_row(buffer, content_area, content_area.y)
+    }
+}
+
+fn machine_load_line(name: &str, used: luned::hardware::Use) -> Line<'static> {
+    let cpu = statusbar::format_percent(used.cpu, false);
+    let ram = statusbar::format_percent(used.memory, false);
+    Line::from(vec![
+        Span::raw(format!(" {name}: CPU ")),
+        Span::styled(cpu, statusbar::pressure_style(used.cpu)),
+        Span::raw("  RAM "),
+        Span::styled(ram, statusbar::pressure_style(used.memory)),
+    ])
 }
 
 fn warning_lines(warning: &str, inner: usize, lines_max: usize) -> Vec<Line<'static>> {
@@ -3449,6 +3585,53 @@ impl MakeWorktree {
             | MakeWorktree::Talk { .. } => None,
             MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndStartFlow { menu, .. } => {
                 Some(*menu)
+            }
+        }
+    }
+
+    fn machine(&self) -> Option<&Machine> {
+        match self {
+            MakeWorktree::Branch { on, .. }
+            | MakeWorktree::Add { on, .. }
+            | MakeWorktree::At { on, .. }
+            | MakeWorktree::Visit { on, .. }
+            | MakeWorktree::StartScratch { on, .. }
+            | MakeWorktree::OpenScratch { on, .. }
+            | MakeWorktree::PromoteScratch { on, .. }
+            | MakeWorktree::ToResume { on, .. }
+            | MakeWorktree::BranchedAt { on, .. }
+            | MakeWorktree::Clone { on, .. }
+            | MakeWorktree::New { on, .. }
+            | MakeWorktree::Pulled { on, .. }
+            | MakeWorktree::AndStartFlow { on, .. } => Some(on),
+            MakeWorktree::Talk { .. } => None,
+        }
+    }
+
+    fn offload_to(&mut self, peer: Machine, peer_project: Option<ProjectId>) {
+        match self {
+            MakeWorktree::Branch { on, project, .. } => {
+                *on = peer;
+                if let Some(id) = peer_project {
+                    *project = id;
+                }
+            }
+            MakeWorktree::Clone { on, .. }
+            | MakeWorktree::New { on, .. }
+            | MakeWorktree::BranchedAt { on, .. }
+            | MakeWorktree::At { on, .. }
+            | MakeWorktree::AndStartFlow { on, .. } => {
+                *on = peer;
+            }
+            MakeWorktree::Add { .. }
+            | MakeWorktree::Visit { .. }
+            | MakeWorktree::StartScratch { .. }
+            | MakeWorktree::OpenScratch { .. }
+            | MakeWorktree::PromoteScratch { .. }
+            | MakeWorktree::ToResume { .. }
+            | MakeWorktree::Pulled { .. }
+            | MakeWorktree::Talk { .. } => {
+                unreachable!("only offloadable launches open OffloadConfirm")
             }
         }
     }
@@ -10507,6 +10690,7 @@ impl App {
                 | Over::CommentTargets(_)
                 | Over::SuggestedCommands(_)
                 | Over::QuitConfirm(_)
+                | Over::OffloadConfirm(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Pairing(_)
@@ -11442,10 +11626,8 @@ impl App {
     fn ask_hardware(&mut self, now: Instant) {
         let target = self.right_target();
         let mut wanted = vec![target.machine().clone()];
-        if self.viewed().is_some_and(Viewed::has_dashboard) {
-            let reached = self.work.get().reached().into_iter();
-            wanted.extend(reached.filter(|on| on != target.machine()));
-        }
+        let reached = self.work.get().reached().into_iter();
+        wanted.extend(reached.filter(|on| on != target.machine()));
         for on in self.hardware.ask(&wanted, now) {
             self.queue_effect(Effect::Hardware { on });
         }
@@ -11531,6 +11713,7 @@ impl App {
                     | Over::CommentTargets(_)
                     | Over::SuggestedCommands(_)
                     | Over::QuitConfirm(_)
+                    | Over::OffloadConfirm(_)
                     | Over::Forwards(_)
                     | Over::Pairing(_)
                     | Over::Update(_)
@@ -11809,6 +11992,33 @@ impl App {
                             let restart = confirm.restart.take();
                             self.give(self.pane.side(), None, now.system);
                             self.quit(restart);
+                        }
+                    }
+                    return true;
+                }
+                Some(Over::OffloadConfirm(_)) => {
+                    let shortcuts = self.sidebar.single_key_shortcuts();
+                    match OffloadConfirm::key(key, shortcuts) {
+                        OffloadConfirmOutcome::Continue => {}
+                        OffloadConfirmOutcome::Cancel => {
+                            self.give(self.pane.side(), None, now.system);
+                        }
+                        OffloadConfirmOutcome::Accept => {
+                            let Some(Over::OffloadConfirm(mut confirm)) = self.over.take() else {
+                                unreachable!("matched Over::OffloadConfirm");
+                            };
+                            confirm
+                                .pending
+                                .offload_to(confirm.suggested_on, confirm.suggested_project);
+                            self.give(self.pane.side().session(ViewMode::Insert), None, now.system);
+                            let _ = self.execute_make(confirm.pending, confirm.notice);
+                        }
+                        OffloadConfirmOutcome::Stay => {
+                            let Some(Over::OffloadConfirm(confirm)) = self.over.take() else {
+                                unreachable!("matched Over::OffloadConfirm");
+                            };
+                            self.give(self.pane.side().session(ViewMode::Insert), None, now.system);
+                            let _ = self.execute_make(confirm.pending, confirm.notice);
                         }
                     }
                     return true;
@@ -12689,8 +12899,11 @@ impl App {
                 true
             }
             crate::welcome::WelcomeAction::OpenRepository { on, folder } => {
-                self.make_worktree(MakeWorktree::At { on, folder });
-                self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                if self.launch_worktree(MakeWorktree::At { on, folder }, None, now)
+                    != LaunchOutcome::Prompted
+                {
+                    self.give(self.pane.side().session(ViewMode::Insert), None, now);
+                }
                 true
             }
             crate::welcome::WelcomeAction::OpenScratch { on, dir } => {
@@ -14024,6 +14237,7 @@ impl App {
                 | Over::CommentTargets(_)
                 | Over::SuggestedCommands(_)
                 | Over::QuitConfirm(_)
+                | Over::OffloadConfirm(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Pairing(_)
@@ -14611,15 +14825,19 @@ impl App {
                 project,
                 branch,
             } => {
-                self.make_worktree(MakeWorktree::Branch {
-                    on,
-                    project,
-                    branch,
-                });
+                self.launch_worktree(
+                    MakeWorktree::Branch {
+                        on,
+                        project,
+                        branch,
+                    },
+                    None,
+                    wall,
+                );
                 self.enter_insert(wall);
             }
             Asked::NewWorktreeAt { on, folder, branch } => {
-                self.make_worktree(MakeWorktree::BranchedAt { on, folder, branch });
+                self.launch_worktree(MakeWorktree::BranchedAt { on, folder, branch }, None, wall);
                 self.enter_insert(wall);
             }
             Asked::PromoteScratch { on, dir, folder } => {
@@ -14671,18 +14889,18 @@ impl App {
                 harness,
                 start,
             } => {
-                let busy = |busy: &str| format!("menu: {}", worktrees::unopened(&cwd, &name, busy));
-                if self.refuse_naming(Some(menu), busy) {
-                    return;
-                }
-                self.naming_on(MakeWorktree::AndStartFlow {
-                    menu,
-                    on,
-                    cwd,
-                    name,
-                    harness,
-                    start,
-                });
+                self.launch_worktree(
+                    MakeWorktree::AndStartFlow {
+                        menu,
+                        on,
+                        cwd,
+                        name,
+                        harness,
+                        start,
+                    },
+                    None,
+                    wall,
+                );
             }
             Asked::StartFlow {
                 on,
@@ -17197,8 +17415,11 @@ impl App {
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
             Picked::Make { on, folder } => {
-                self.make_worktree(MakeWorktree::At { on, folder });
-                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+                if self.launch_worktree(MakeWorktree::At { on, folder }, None, wall)
+                    != LaunchOutcome::Prompted
+                {
+                    self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+                }
             }
             Picked::Visit { on, folder } => {
                 self.make_worktree(MakeWorktree::Visit { on, folder });
@@ -17206,44 +17427,32 @@ impl App {
             }
             Picked::Clone { on, repository } => {
                 let opens = self.first_agent();
-                if self.make_worktree(MakeWorktree::Clone {
-                    on: on.clone(),
+                let notice = LaunchNotice::Clone {
                     repository: repository.name_with_owner().clone(),
-                    opens,
-                }) {
-                    let notice = match &on {
-                        Machine::Local => format!(
-                            "cloning {} into {}",
-                            repository.name_with_owner(),
-                            repository.target()
-                        ),
-                        Machine::Remote(destination) => format!(
-                            "cloning {} into {} on {destination}",
-                            repository.name_with_owner(),
-                            repository.target()
-                        ),
-                    };
-                    self.sidebar.notify(Level::Info, notice);
+                    target: repository.target().clone(),
+                };
+                if self.launch_worktree(
+                    MakeWorktree::Clone {
+                        on,
+                        repository: repository.name_with_owner().clone(),
+                        opens,
+                    },
+                    Some(notice),
+                    wall,
+                ) != LaunchOutcome::Prompted
+                {
+                    self.give(self.pane.side().session(ViewMode::Insert), None, wall);
                 }
-                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
             Picked::New { on, folder } => {
-                let target = folder.target();
+                let target = folder.target().clone();
                 let opens = self.first_agent();
-                if self.make_worktree(MakeWorktree::New {
-                    on: on.clone(),
-                    folder,
-                    opens,
-                }) {
-                    let notice = match &on {
-                        Machine::Local => format!("making {target}"),
-                        Machine::Remote(destination) => {
-                            format!("making {target} on {destination}")
-                        }
-                    };
-                    self.sidebar.notify(Level::Info, notice);
+                let notice = LaunchNotice::New { target };
+                if self.launch_worktree(MakeWorktree::New { on, folder, opens }, Some(notice), wall)
+                    != LaunchOutcome::Prompted
+                {
+                    self.give(self.pane.side().session(ViewMode::Insert), None, wall);
                 }
-                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
             Picked::Plan { on, session, scope } => {
                 let plan = self.sidebar.plan(&on, &session, scope);
@@ -18998,6 +19207,131 @@ impl App {
         dirty | self.sync_tabs()
     }
 
+    fn machine_name(&self, on: &Machine) -> String {
+        on.destination()
+            .map_or_else(|| self.here_name.clone(), ToString::to_string)
+    }
+
+    fn peer_project_id(
+        &self,
+        from: &Machine,
+        project: ProjectId,
+        peer: &Machine,
+    ) -> Option<ProjectId> {
+        let peer_projects = self.projected.projects(peer);
+        if let Some(exact) = peer_projects
+            .iter()
+            .find(|candidate| !candidate.missing() && candidate.id() == project)
+        {
+            return Some(exact.id());
+        }
+        let source = self.projected.project(from, project)?;
+        peer_projects
+            .iter()
+            .find(|candidate| {
+                !candidate.missing()
+                    && candidate.is_persistent()
+                    && candidate.name() == source.name()
+            })
+            .map(rows::Project::id)
+    }
+
+    fn offload_offer_for(
+        &self,
+        make: &MakeWorktree,
+    ) -> Option<(hardware::OffloadOffer, Option<ProjectId>)> {
+        match make {
+            MakeWorktree::Branch { on, project, .. } => {
+                let reached = self.work.get().reached();
+                let eligible: Vec<Machine> = reached
+                    .into_iter()
+                    .filter(|peer| peer != on && self.peer_project_id(on, *project, peer).is_some())
+                    .collect();
+                let offer = self.hardware.suggest_offload(on, &eligible)?;
+                let peer_project = self.peer_project_id(on, *project, &offer.suggested.on);
+                Some((offer, peer_project))
+            }
+            MakeWorktree::Clone { on, .. }
+            | MakeWorktree::New { on, .. }
+            | MakeWorktree::BranchedAt { on, .. }
+            | MakeWorktree::At { on, .. }
+            | MakeWorktree::AndStartFlow { on, .. } => {
+                let reached = self.work.get().reached();
+                let offer = self.hardware.suggest_offload(on, &reached)?;
+                Some((offer, None))
+            }
+            MakeWorktree::Add { .. }
+            | MakeWorktree::Visit { .. }
+            | MakeWorktree::StartScratch { .. }
+            | MakeWorktree::OpenScratch { .. }
+            | MakeWorktree::PromoteScratch { .. }
+            | MakeWorktree::ToResume { .. }
+            | MakeWorktree::Pulled { .. }
+            | MakeWorktree::Talk { .. } => None,
+        }
+    }
+
+    fn launch_worktree(
+        &mut self,
+        make: MakeWorktree,
+        notice: Option<LaunchNotice>,
+        wall: SystemTime,
+    ) -> LaunchOutcome {
+        if self.refuse_make(&make) {
+            return LaunchOutcome::Refused;
+        }
+        if let Some((offer, suggested_project)) = self.offload_offer_for(&make)
+            && let Some(target_on) = make.machine().cloned()
+        {
+            let confirm = OffloadConfirm {
+                pending: make,
+                target_name: self.machine_name(&target_on),
+                target_used: offer.target,
+                suggested_name: self.machine_name(&offer.suggested.on),
+                suggested_on: offer.suggested.on,
+                suggested_used: offer.suggested.used,
+                suggested_project,
+                notice,
+            };
+            self.give(
+                self.pane.side(),
+                Some(Over::OffloadConfirm(Box::new(confirm))),
+                wall,
+            );
+            return LaunchOutcome::Prompted;
+        }
+        if self.execute_make(make, notice) {
+            LaunchOutcome::Started
+        } else {
+            LaunchOutcome::Refused
+        }
+    }
+
+    fn refuse_make(&mut self, make: &MakeWorktree) -> bool {
+        match make {
+            MakeWorktree::AndStartFlow {
+                menu, cwd, name, ..
+            } => {
+                let busy = |busy: &str| format!("menu: {}", worktrees::unopened(cwd, name, busy));
+                self.refuse_naming(Some(*menu), busy)
+            }
+            _ => self.refuse_naming(None, |busy| format!("menu: {busy}")),
+        }
+    }
+
+    fn execute_make(&mut self, make: MakeWorktree, notice: Option<LaunchNotice>) -> bool {
+        if self.refuse_make(&make) {
+            return false;
+        }
+        if let Some(notice) = notice
+            && let Some(on) = make.machine()
+        {
+            self.sidebar.notify(Level::Info, notice.message(on));
+        }
+        self.naming_on(make);
+        true
+    }
+
     fn make_worktree(&mut self, make: MakeWorktree) -> bool {
         if self.refuse_naming(None, |busy| format!("menu: {busy}")) {
             return false;
@@ -19350,6 +19684,11 @@ impl App {
             }
             Some(Over::Pairing(modal)) => {
                 self.queue_effect(Effect::CancelPairing { id: modal.id() });
+            }
+            Some(Over::OffloadConfirm(confirm)) => {
+                if let Some(menu) = confirm.pending.menu() {
+                    self.sidebar.unmade(menu, "cancelled".to_owned());
+                }
             }
             Some(
                 Over::Brief(_)
@@ -19997,6 +20336,10 @@ impl App {
                 (Drawn::Nothing, cursor, None)
             }
             Some(Over::QuitConfirm(confirm)) => {
+                let cursor = confirm.draw(buffer, right, shortcuts);
+                (Drawn::Nothing, cursor, None)
+            }
+            Some(Over::OffloadConfirm(confirm)) => {
                 let cursor = confirm.draw(buffer, right, shortcuts);
                 (Drawn::Nothing, cursor, None)
             }
@@ -45833,6 +46176,528 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .iter()
                 .any(|effect| matches!(effect, Effect::Ask(pending) if pending.turn() != turn2)),
             "alt-enter sends remaining queued prompt on home: {resumed:?}"
+        );
+    }
+
+    fn hardware_use(cpu: u16, memory: u16) -> luned::hardware::Use {
+        luned::hardware::Use {
+            cpu: lune_protocol::telemetry::UsedPermille::try_new(cpu).unwrap(),
+            memory: lune_protocol::telemetry::UsedPermille::try_new(memory).unwrap(),
+            disk: None,
+        }
+    }
+
+    fn clone_project_api(id: u64, name: &str, dir: &str, worktree_id: u64) -> luned::api::Project {
+        use luned::api;
+        api::Project {
+            id,
+            name: name.to_owned(),
+            dir: dir.to_owned(),
+            missing: false,
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![api::Worktree {
+                    id: worktree_id,
+                    name: "main".to_owned(),
+                    folder: dir.to_owned(),
+                    seen: Some(api::worktree::Seen::Unread(())),
+                    terminals: Vec::new(),
+                    tabs: Vec::new(),
+                    ..api::Worktree::default()
+                }],
+                listing: None,
+            })),
+        }
+    }
+
+    fn reached_remote_api(
+        destination: &Destination,
+        projects: Vec<luned::api::Project>,
+    ) -> luned::api::Remote {
+        use luned::api::{self, projects as api_projects};
+        luned::api::Remote {
+            destination: destination.to_string(),
+            reached: Some(api::remote::Reached::Host(api::remote::Host {
+                projects: Some(api::Projects {
+                    held: Some(api_projects::Held::Kept(api_projects::Kept {
+                        projects,
+                        version: None,
+                    })),
+                }),
+                ..api::remote::Host::default()
+            })),
+        }
+    }
+
+    #[test]
+    fn ask_hardware_polls_all_reached_machines_outside_dashboard() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let peer_dest: Destination = "me@box-1".parse().unwrap();
+        let peer = Machine::Remote(peer_dest.clone());
+        let host = luned::api::Host {
+            remotes: vec![reached_remote_api(&peer_dest, Vec::new())],
+            ..luned::api::Host::default()
+        };
+        assert!(!app.viewed().is_some_and(Viewed::has_dashboard));
+
+        app.apply_at(Event::Daemon(Ok(host)), now);
+        app.ask_hardware(now.steady);
+        let effects = app.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Hardware { on: Machine::Local })),
+            "local hardware is polled: {effects:?}"
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Hardware { on } if *on == peer)),
+            "reached peer hardware is polled outside dashboard: {effects:?}"
+        );
+
+        let reading = hardware_use(240, 310);
+        app.apply_at(
+            Event::Hardware {
+                on: peer.clone(),
+                used: Ok(reading),
+            },
+            now,
+        );
+        assert_eq!(app.hardware.used(&peer), Some(reading));
+    }
+
+    #[test]
+    fn offload_confirm_keys_and_draw_render_both_machines_and_respect_shortcuts() {
+        use luned::keys::SingleKeyShortcuts::{Alt, Disabled, Enabled};
+
+        let bare = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+
+        for mode in [Enabled, Alt, Disabled] {
+            assert_eq!(
+                OffloadConfirm::key(&KeyEvent::from(KeyCode::Enter), mode),
+                OffloadConfirmOutcome::Accept
+            );
+            assert_eq!(
+                OffloadConfirm::key(&KeyEvent::from(KeyCode::Esc), mode),
+                OffloadConfirmOutcome::Cancel
+            );
+            assert_eq!(
+                OffloadConfirm::key(&ctrl('y'), mode),
+                OffloadConfirmOutcome::Accept
+            );
+            assert_eq!(
+                OffloadConfirm::key(&ctrl('n'), mode),
+                OffloadConfirmOutcome::Stay
+            );
+            assert_eq!(
+                OffloadConfirm::key(&ctrl('s'), mode),
+                OffloadConfirmOutcome::Stay
+            );
+        }
+        assert_eq!(
+            OffloadConfirm::key(&bare('y'), Enabled),
+            OffloadConfirmOutcome::Accept
+        );
+        assert_eq!(
+            OffloadConfirm::key(&bare('n'), Enabled),
+            OffloadConfirmOutcome::Stay
+        );
+        assert_eq!(
+            OffloadConfirm::key(&bare('s'), Enabled),
+            OffloadConfirmOutcome::Stay
+        );
+        assert_eq!(
+            OffloadConfirm::key(&bare('y'), Disabled),
+            OffloadConfirmOutcome::Continue
+        );
+        assert_eq!(
+            OffloadConfirm::key(&bare('n'), Alt),
+            OffloadConfirmOutcome::Continue
+        );
+        assert_eq!(
+            OffloadConfirm::key(&alt('y'), Alt),
+            OffloadConfirmOutcome::Accept
+        );
+        assert_eq!(
+            OffloadConfirm::key(&alt('s'), Alt),
+            OffloadConfirmOutcome::Stay
+        );
+
+        let peer: Destination = "me@cool-box".parse().unwrap();
+        let confirm = OffloadConfirm {
+            pending: MakeWorktree::At {
+                on: Machine::Local,
+                folder: worktrees::Folder::typed("/w/lune").unwrap(),
+            },
+            target_name: "workstation".to_owned(),
+            target_used: hardware_use(880, 620),
+            suggested_on: Machine::Remote(peer.clone()),
+            suggested_name: peer.to_string(),
+            suggested_used: hardware_use(240, 310),
+            suggested_project: None,
+            notice: None,
+        };
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buf = Buffer::empty(area);
+        let _ = confirm.draw(&mut buf, area, Enabled);
+        let rendered: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Offload launch?"), "{rendered}");
+        assert!(rendered.contains("workstation"), "{rendered}");
+        assert!(rendered.contains("me@cool-box"), "{rendered}");
+        assert!(rendered.contains("88%"), "{rendered}");
+        assert!(rendered.contains("62%"), "{rendered}");
+        assert!(rendered.contains("24%"), "{rendered}");
+        assert!(rendered.contains("31%"), "{rendered}");
+        assert!(rendered.contains("<ENTER>"), "{rendered}");
+        assert!(rendered.contains("<n>"), "{rendered}");
+        assert!(rendered.contains("<ESC>"), "{rendered}");
+    }
+
+    #[test]
+    fn offload_modal_intercepts_clone_new_and_at_for_accept_stay_and_cancel() {
+        let mut app = App::new(100, 24);
+        app.here_name = "workstation".to_owned();
+        let now = Moment::now();
+        let warm_dest: Destination = "me@warm".parse().unwrap();
+        let cool_dest: Destination = "me@cool".parse().unwrap();
+        let warm = Machine::Remote(warm_dest.clone());
+        let cool = Machine::Remote(cool_dest.clone());
+        let host = luned::api::Host {
+            remotes: vec![
+                reached_remote_api(&warm_dest, Vec::new()),
+                reached_remote_api(&cool_dest, Vec::new()),
+            ],
+            ..luned::api::Host::default()
+        };
+        app.apply_at(Event::Daemon(Ok(host)), now);
+        app.ask_hardware(now.steady);
+        let _ = app.take_effects();
+        app.apply_at(
+            Event::Hardware {
+                on: Machine::Local,
+                used: Ok(hardware_use(880, 500)),
+            },
+            now,
+        );
+        app.apply_at(
+            Event::Hardware {
+                on: warm,
+                used: Ok(hardware_use(600, 400)),
+            },
+            now,
+        );
+        app.apply_at(
+            Event::Hardware {
+                on: cool.clone(),
+                used: Ok(hardware_use(240, 310)),
+            },
+            now,
+        );
+
+        let repo = NameWithOwner::parse("lorenzolfm", "lune").unwrap();
+        let notice = LaunchNotice::Clone {
+            repository: repo.clone(),
+            target: "~/code/lune".to_owned(),
+        };
+        let opens = app.first_agent();
+        let outcome = app.launch_worktree(
+            MakeWorktree::Clone {
+                on: Machine::Local,
+                repository: repo,
+                opens,
+            },
+            Some(notice),
+            now.system,
+        );
+        assert_eq!(outcome, LaunchOutcome::Prompted);
+        assert!(app.take_effects().is_empty());
+        assert!(matches!(
+            &app.over,
+            Some(Over::OffloadConfirm(confirm)) if confirm.suggested_on == cool
+        ));
+
+        assert!(app.key(&KeyEvent::from(KeyCode::Enter), now));
+        assert!(app.over.is_none());
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::Clone { on, .. }) if *on == cool
+            )),
+            "accepting offload runs clone on cooler peer: {effects:?}"
+        );
+
+        app.naming = Naming::Idle;
+        let folder = luned::repositories::NewFolder::parse("demo").unwrap();
+        let opens = app.first_agent();
+        let outcome = app.launch_worktree(
+            MakeWorktree::New {
+                on: Machine::Local,
+                folder,
+                opens,
+            },
+            Some(LaunchNotice::New {
+                target: "~/code/demo".to_owned(),
+            }),
+            now.system,
+        );
+        assert_eq!(outcome, LaunchOutcome::Prompted);
+        assert!(app.key(&KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), now));
+        assert!(app.over.is_none());
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::New {
+                    on: Machine::Local,
+                    ..
+                })
+            )),
+            "declining offload runs new project on original machine: {effects:?}"
+        );
+
+        app.naming = Naming::Idle;
+        let outcome = app.launch_worktree(
+            MakeWorktree::At {
+                on: Machine::Local,
+                folder: worktrees::Folder::typed("/w/lune").unwrap(),
+            },
+            None,
+            now.system,
+        );
+        assert_eq!(outcome, LaunchOutcome::Prompted);
+        assert!(app.key(&KeyEvent::from(KeyCode::Esc), now));
+        assert!(app.over.is_none());
+        assert!(app.take_effects().is_empty());
+        assert_eq!(app.naming, Naming::Idle);
+    }
+
+    #[test]
+    fn offload_modal_for_branch_requires_cooler_peer_housing_the_project() {
+        use luned::api::{self, projects as api_projects};
+
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let empty_dest: Destination = "me@empty".parse().unwrap();
+        let shared_dest: Destination = "me@shared".parse().unwrap();
+        let empty_peer = Machine::Remote(empty_dest.clone());
+        let shared_peer = Machine::Remote(shared_dest.clone());
+        let host = api::Host {
+            projects: Some(api::Projects {
+                held: Some(api_projects::Held::Kept(api_projects::Kept {
+                    projects: vec![
+                        clone_project_api(1, "lune", "/local/lune", 10),
+                        clone_project_api(2, "solo", "/local/solo", 20),
+                    ],
+                    version: None,
+                })),
+            }),
+            remotes: vec![
+                reached_remote_api(&empty_dest, Vec::new()),
+                reached_remote_api(
+                    &shared_dest,
+                    vec![clone_project_api(77, "lune", "/remote/lune", 770)],
+                ),
+            ],
+            ..api::Host::default()
+        };
+        app.apply_at(Event::Daemon(Ok(host)), now);
+        app.ask_hardware(now.steady);
+        let _ = app.take_effects();
+        app.apply_at(
+            Event::Hardware {
+                on: Machine::Local,
+                used: Ok(hardware_use(900, 500)),
+            },
+            now,
+        );
+        app.apply_at(
+            Event::Hardware {
+                on: empty_peer,
+                used: Ok(hardware_use(100, 100)),
+            },
+            now,
+        );
+        app.apply_at(
+            Event::Hardware {
+                on: shared_peer.clone(),
+                used: Ok(hardware_use(300, 250)),
+            },
+            now,
+        );
+
+        let branch = luned::links::Branch::parse("feat-offload").unwrap();
+        app.follow(
+            Asked::NewWorktree {
+                on: Machine::Local,
+                project: ProjectId::of(1).unwrap(),
+                branch: branch.clone(),
+            },
+            now,
+        );
+        assert!(matches!(
+            &app.over,
+            Some(Over::OffloadConfirm(confirm))
+                if confirm.suggested_on == shared_peer
+                    && confirm.suggested_project == Some(ProjectId::of(77).unwrap())
+        ));
+        assert!(app.key(&KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), now));
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::Branch { on, project, .. })
+                    if *on == shared_peer && *project == ProjectId::of(77).unwrap()
+            )),
+            "branch offload rewrites both machine and peer project id: {effects:?}"
+        );
+
+        app.naming = Naming::Idle;
+        app.follow(
+            Asked::NewWorktree {
+                on: Machine::Local,
+                project: ProjectId::of(2).unwrap(),
+                branch,
+            },
+            now,
+        );
+        assert!(app.over.is_none());
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::Branch {
+                    on: Machine::Local,
+                    project,
+                    ..
+                }) if *project == ProjectId::of(2).unwrap()
+            )),
+            "branch bypasses modal when no cooler peer houses the project: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn offload_modal_bypasses_when_unloaded_and_intercepts_branched_at_and_flow() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let peer_dest: Destination = "me@peer".parse().unwrap();
+        let peer = Machine::Remote(peer_dest.clone());
+        let host = luned::api::Host {
+            remotes: vec![reached_remote_api(&peer_dest, Vec::new())],
+            ..luned::api::Host::default()
+        };
+        app.apply_at(Event::Daemon(Ok(host)), now);
+        app.ask_hardware(now.steady);
+        let _ = app.take_effects();
+        app.apply_at(
+            Event::Hardware {
+                on: Machine::Local,
+                used: Ok(hardware_use(700, 700)),
+            },
+            now,
+        );
+        app.apply_at(
+            Event::Hardware {
+                on: peer.clone(),
+                used: Ok(hardware_use(100, 100)),
+            },
+            now,
+        );
+
+        let branch = luned::links::Branch::parse("feat-cool").unwrap();
+        let outcome = app.launch_worktree(
+            MakeWorktree::BranchedAt {
+                on: Machine::Local,
+                folder: worktrees::Folder::typed("/w/lune").unwrap(),
+                branch: branch.clone(),
+            },
+            None,
+            now.system,
+        );
+        assert_eq!(outcome, LaunchOutcome::Started);
+        assert!(app.over.is_none());
+        let _ = app.take_effects();
+
+        app.naming = Naming::Idle;
+        let later = Moment {
+            steady: now.steady + hardware::EVERY,
+            system: now.system + hardware::EVERY,
+        };
+        let _ = app
+            .hardware
+            .ask(&[Machine::Local, peer.clone()], later.steady);
+        app.apply_at(
+            Event::Hardware {
+                on: Machine::Local,
+                used: Ok(hardware_use(400, 860)),
+            },
+            later,
+        );
+        app.apply_at(
+            Event::Hardware {
+                on: peer.clone(),
+                used: Ok(hardware_use(200, 200)),
+            },
+            later,
+        );
+
+        let outcome = app.launch_worktree(
+            MakeWorktree::BranchedAt {
+                on: Machine::Local,
+                folder: worktrees::Folder::typed("/w/lune").unwrap(),
+                branch,
+            },
+            None,
+            now.system,
+        );
+        assert_eq!(outcome, LaunchOutcome::Prompted);
+        assert!(app.key(&KeyEvent::from(KeyCode::Enter), now));
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::BranchedAt { on, .. }) if *on == peer
+            )),
+            "branched_at offloads to cooler peer: {effects:?}"
+        );
+
+        app.naming = Naming::Idle;
+        let outcome = app.launch_worktree(
+            MakeWorktree::AndStartFlow {
+                menu: MenuId::first(),
+                on: Machine::Local,
+                cwd: Dir::parse("/w/lune").unwrap(),
+                name: "ship".to_owned(),
+                harness: FlowHarness::ClaudeCode,
+                start: FlowStart::Ship {
+                    mode: lune_domain::flows::FlowMode::of_api(1).unwrap(),
+                    prompt: None,
+                    skills: lune_domain::flows::ShipReviewSkills::default(),
+                    terms: Box::default(),
+                },
+            },
+            None,
+            now.system,
+        );
+        assert_eq!(outcome, LaunchOutcome::Prompted);
+        assert!(app.key(&KeyEvent::from(KeyCode::Enter), now));
+        let effects = app.take_effects();
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::AndStartFlow { on, .. }) if *on == peer
+            )),
+            "and_start_flow offloads to cooler peer: {effects:?}"
         );
     }
 }

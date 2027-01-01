@@ -16,9 +16,73 @@ pub const SAMPLES_MAX: usize = 60;
 
 pub const MACHINES_MAX: usize = 64;
 
+pub const LOADED_PERMILLE: u16 = 800;
+
+pub const OFFLOAD_HEADROOM_PERMILLE: u16 = 100;
+
 const _: () = assert!(EVERY.as_secs() >= 1);
 const _: () = assert!(SAMPLES_MAX >= 2);
 const _: () = assert!(MACHINES_MAX >= 1);
+const _: () = assert!(LOADED_PERMILLE <= 1000);
+const _: () = assert!(OFFLOAD_HEADROOM_PERMILLE > 0);
+const _: () = assert!(OFFLOAD_HEADROOM_PERMILLE <= LOADED_PERMILLE);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffloadCandidate {
+    pub on: Machine,
+    pub used: Use,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffloadOffer {
+    pub target: Use,
+    pub suggested: OffloadCandidate,
+}
+
+#[must_use]
+pub const fn peak_permille(used: Use) -> u16 {
+    let cpu = used.cpu.get();
+    let memory = used.memory.get();
+    if cpu >= memory { cpu } else { memory }
+}
+
+#[must_use]
+pub const fn is_loaded(used: Use) -> bool {
+    peak_permille(used) >= LOADED_PERMILLE
+}
+
+#[must_use]
+pub fn suggest_offload<'a>(
+    target: &Machine,
+    target_used: Use,
+    peers: impl IntoIterator<Item = (&'a Machine, Use)>,
+) -> Option<OffloadOffer> {
+    if !is_loaded(target_used) {
+        return None;
+    }
+    let target_peak = peak_permille(target_used);
+    let suggested = peers
+        .into_iter()
+        .filter(|(peer, _)| *peer != target)
+        .filter(|(_, used)| {
+            let peer_peak = peak_permille(*used);
+            peer_peak < LOADED_PERMILLE && peer_peak + OFFLOAD_HEADROOM_PERMILLE <= target_peak
+        })
+        .min_by_key(|(_, used)| {
+            (
+                peak_permille(*used),
+                u32::from(used.cpu.get()) + u32::from(used.memory.get()),
+            )
+        })
+        .map(|(on, used)| OffloadCandidate {
+            on: on.clone(),
+            used,
+        })?;
+    Some(OffloadOffer {
+        target: target_used,
+        suggested,
+    })
+}
 
 #[derive(Debug, Default)]
 pub struct Poll {
@@ -179,6 +243,19 @@ impl Poll {
             .map(|gauge| gauge.samples.iter().copied().collect())
             .unwrap_or_default()
     }
+
+    #[must_use]
+    pub fn suggest_offload<'a>(
+        &self,
+        target: &Machine,
+        peers: impl IntoIterator<Item = &'a Machine>,
+    ) -> Option<OffloadOffer> {
+        let target_used = self.used(target)?;
+        let readings = peers
+            .into_iter()
+            .filter_map(|peer| self.used(peer).map(|used| (peer, used)));
+        suggest_offload(target, target_used, readings)
+    }
 }
 
 pub fn fetch(folder: &Path, on: &Machine, events: &Events) -> Result<(), jobs::Busy> {
@@ -334,5 +411,108 @@ mod tests {
         assert!(poll.heard(&far(), Err("lost".to_owned()), start + EVERY * 3));
         let rev5 = poll.revision();
         assert_ne!(rev5, rev4, "losing a previous reading invalidates caches");
+    }
+
+    fn peer(name: &str) -> Machine {
+        Machine::Remote(name.parse().unwrap())
+    }
+
+    #[test]
+    fn pressure_threshold_triggers_at_eight_hundred_permille_on_cpu_or_memory() {
+        assert!(!is_loaded(used(0, 0)));
+        assert!(!is_loaded(used(799, 799)));
+        assert!(is_loaded(used(800, 100)));
+        assert!(is_loaded(used(100, 800)));
+        assert!(is_loaded(used(950, 920)));
+        assert_eq!(peak_permille(used(420, 810)), 810);
+        assert_eq!(peak_permille(used(850, 300)), 850);
+    }
+
+    #[test]
+    fn offload_picks_lowest_peak_peer_below_threshold_with_sufficient_headroom() {
+        let alpha = peer("me@alpha");
+        let beta = peer("me@beta");
+        let gamma = peer("me@gamma");
+
+        let offer = suggest_offload(
+            &Machine::Local,
+            used(860, 400),
+            [
+                (&Machine::Local, used(100, 100)),
+                (&alpha, used(500, 200)),
+                (&beta, used(300, 450)),
+                (&gamma, used(450, 200)),
+            ],
+        );
+        assert_eq!(
+            offer,
+            Some(OffloadOffer {
+                target: used(860, 400),
+                suggested: OffloadCandidate {
+                    on: gamma,
+                    used: used(450, 200),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn offload_suppresses_when_target_is_unloaded_or_peers_lack_headroom() {
+        let alpha = peer("me@alpha");
+        let beta = peer("me@beta");
+
+        assert_eq!(
+            suggest_offload(&Machine::Local, used(799, 799), [(&alpha, used(100, 100))]),
+            None
+        );
+
+        assert_eq!(
+            suggest_offload(
+                &Machine::Local,
+                used(800, 300),
+                [(&alpha, used(701, 100)), (&beta, used(200, 750))],
+            ),
+            None
+        );
+
+        let exact_headroom =
+            suggest_offload(&Machine::Local, used(800, 300), [(&alpha, used(700, 100))]);
+        assert_eq!(
+            exact_headroom.map(|offer| offer.suggested.on),
+            Some(alpha.clone())
+        );
+
+        assert_eq!(
+            suggest_offload(&Machine::Local, used(950, 400), [(&alpha, used(800, 100))]),
+            None
+        );
+    }
+
+    #[test]
+    fn poll_suggest_offload_uses_only_fresh_cached_readings() {
+        let start = Instant::now();
+        let mut poll = Poll::default();
+        let alpha = peer("me@alpha");
+        let beta = peer("me@beta");
+        let machines = [Machine::Local, alpha.clone(), beta.clone()];
+
+        assert_eq!(poll.suggest_offload(&Machine::Local, &machines), None);
+
+        let _ = poll.ask(&machines, start);
+        let _ = poll.heard(&Machine::Local, Ok(used(850, 400)), start);
+        let _ = poll.heard(&alpha, Err("unreachable".to_owned()), start);
+        assert_eq!(poll.suggest_offload(&Machine::Local, &machines), None);
+
+        let _ = poll.heard(&beta, Ok(used(300, 250)), start);
+        assert_eq!(
+            poll.suggest_offload(&Machine::Local, &machines),
+            Some(OffloadOffer {
+                target: used(850, 400),
+                suggested: OffloadCandidate {
+                    on: beta,
+                    used: used(300, 250),
+                },
+            })
+        );
     }
 }
