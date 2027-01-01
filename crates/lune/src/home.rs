@@ -2755,6 +2755,7 @@ mod tests {
     #[test]
     fn docked_ask_keeps_primary_actions_as_the_footer_narrows() {
         let mut home = home();
+        home.listed(Ok(listed()), Instant::now());
         let ask = home.ask_numbered(ask::AskId::of(1)).unwrap();
         let turn = ask.in_a_turn(Harness::ClaudeCode, None);
         let reply = "A line of the reply.\n".repeat(12);
