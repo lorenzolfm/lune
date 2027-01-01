@@ -7,11 +7,8 @@ import UIKit
 @Suite(.serialized)
 @MainActor
 struct TouchTargetAccessibilityTests {
-    private static let waitsMax = 200
-    private static let visitedNodesMax = 1_024
-
     @Test func plainCaptionTouchTargetButtonMeetsMinimumHitTarget() async throws {
-        let nodes = try await mountedAccessibilityNodes(
+        let nodes = try await MountedAccessibility.nodes(
             TouchTargetButton("Open Settings") {}
                 .font(.caption.weight(.semibold))
                 .buttonStyle(.borderless)
@@ -22,7 +19,7 @@ struct TouchTargetAccessibilityTests {
     }
 
     @Test func systemImageDestructiveTouchTargetButtonMeetsMinimumHitTarget() async throws {
-        let nodes = try await mountedAccessibilityNodes(
+        let nodes = try await MountedAccessibility.nodes(
             TouchTargetButton(
                 "Escape",
                 systemImage: "escape",
@@ -38,7 +35,7 @@ struct TouchTargetAccessibilityTests {
     }
 
     @Test func prominentTouchTargetButtonMeetsMinimumHitTarget() async throws {
-        let nodes = try await mountedAccessibilityNodes(
+        let nodes = try await MountedAccessibility.nodes(
             TouchTargetButton("Open Settings") {}
                 .prominentAction()
         )
@@ -48,7 +45,7 @@ struct TouchTargetAccessibilityTests {
     }
 
     @Test func customLabelTouchTargetButtonMeetsMinimumHitTarget() async throws {
-        let nodes = try await mountedAccessibilityNodes(
+        let nodes = try await MountedAccessibility.nodes(
             TouchTargetButton(
                 action: {},
                 label: {
@@ -68,7 +65,7 @@ struct TouchTargetAccessibilityTests {
             message: "Allow microphone access in Settings to dictate.",
             opensSettings: true
         )
-        let nodes = try await mountedAccessibilityNodes(
+        let nodes = try await MountedAccessibility.nodes(
             DictationNoticeRow(notice: notice, dismiss: {})
                 .padding()
         )
@@ -79,7 +76,7 @@ struct TouchTargetAccessibilityTests {
     }
 
     @Test func workUnavailableNoticeRefreshButtonMeetsMinimumHitTarget() async throws {
-        let nodes = try await mountedAccessibilityNodes(
+        let nodes = try await MountedAccessibility.nodes(
             WorkUnavailableNotice(machine: "studio", state: .removed, refresh: {})
         )
         let refresh = try #require(nodes.first { $0.accessibilityLabel == "Refresh" })
@@ -87,7 +84,7 @@ struct TouchTargetAccessibilityTests {
     }
 
     @Test func workUnavailableNoticeRefreshingButtonMeetsMinimumHitTarget() async throws {
-        let nodes = try await mountedAccessibilityNodes(
+        let nodes = try await MountedAccessibility.nodes(
             WorkUnavailableNotice(
                 machine: "studio", state: .removed, isRefreshing: true, refresh: {}
             )
@@ -96,15 +93,33 @@ struct TouchTargetAccessibilityTests {
         expectMinimumButtonHitTarget(refreshing)
     }
 
-    private func expectMinimumButtonHitTarget(_ node: NSObject) {
+    private func expectMinimumButtonHitTarget(_ node: MountedAccessibility.Node) {
         #expect(node.accessibilityTraits.contains(.button))
         #expect(node.accessibilityFrame.width >= Palette.Spacing.touchTarget)
         #expect(node.accessibilityFrame.height >= Palette.Spacing.touchTarget)
     }
+}
 
-    private func mountedAccessibilityNodes<Content: View>(
+@MainActor
+enum MountedAccessibility {
+    struct Node {
+        let accessibilityLabel: String?
+        let accessibilityFrame: CGRect
+        let accessibilityTraits: UIAccessibilityTraits
+
+        init(_ element: NSObject) {
+            accessibilityLabel = element.accessibilityLabel
+            accessibilityFrame = element.accessibilityFrame
+            accessibilityTraits = element.accessibilityTraits
+        }
+    }
+
+    private static let waitsMax = 200
+    private static let visitedNodesMax = 1_024
+
+    static func nodes<Content: View>(
         _ content: Content
-    ) async throws -> [NSObject] {
+    ) async throws -> [Node] {
         let scene = try #require(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -141,9 +156,9 @@ struct TouchTargetAccessibilityTests {
         return nodes
     }
 
-    private func accessibilityNodes(in root: NSObject) -> [NSObject] {
+    private static func accessibilityNodes(in root: NSObject) -> [Node] {
         var stack: [NSObject] = [root]
-        var nodes: [NSObject] = []
+        var nodes: [Node] = []
         var visitedCount = 0
 
         while let object = stack.popLast() {
@@ -154,7 +169,7 @@ struct TouchTargetAccessibilityTests {
             visitedCount += 1
 
             if object.isAccessibilityElement {
-                nodes.append(object)
+                nodes.append(Node(object))
             }
             if let children = object.accessibilityElements, !children.isEmpty {
                 for case let element as NSObject in children.reversed() {
