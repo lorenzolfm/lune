@@ -8,14 +8,16 @@ import Testing
 struct InboxMachineFilterTests {
     @Test func retainsSelectionWhenMultipleMachinesRemainAvailable() {
         var filter = InboxMachineFilter()
-        #expect(filter.select("mac", availableMachines: ["mac", "linux"]))
+        let selectsMac = filter.select("mac", availableMachines: ["mac", "linux"])
+        #expect(selectsMac)
         #expect(filter.selection == "mac")
         #expect(filter.shown(in: ["mac", "linux"]) == "mac")
     }
 
     @Test func clearsSelectionWhenMachineIsRemovedAndDoesNotResurrectOnReturn() {
         var filter = InboxMachineFilter()
-        #expect(filter.select("mac", availableMachines: ["mac", "linux"]))
+        let selectsMac = filter.select("mac", availableMachines: ["mac", "linux"])
+        #expect(selectsMac)
 
         filter.reconcile(availableMachines: ["linux", "workstation"])
         #expect(filter.selection == nil)
@@ -28,7 +30,8 @@ struct InboxMachineFilterTests {
 
     @Test func clearsSelectionWhenMachineCountDropsToOneAndDoesNotResurrect() {
         var filter = InboxMachineFilter()
-        #expect(filter.select("mac", availableMachines: ["mac", "linux"]))
+        let selectsMac = filter.select("mac", availableMachines: ["mac", "linux"])
+        #expect(selectsMac)
         #expect(filter.shown(in: ["mac"]) == nil)
 
         filter.reconcile(availableMachines: ["mac"])
@@ -52,32 +55,40 @@ struct InboxMachineFilterTests {
         var filter = InboxMachineFilter()
         let machines = ["mac", "linux"]
 
-        #expect(!filter.select(nil, availableMachines: machines))
-        #expect(filter.select("mac", availableMachines: machines))
-        #expect(!filter.select("mac", availableMachines: machines))
-        #expect(filter.select("linux", availableMachines: machines))
-        #expect(filter.select(nil, availableMachines: machines))
-        #expect(!filter.select(nil, availableMachines: machines))
+        let changes = [nil, "mac", "mac", "linux", nil, nil].map {
+            filter.select($0, availableMachines: machines)
+        }
+        #expect(changes == [false, true, false, true, true, false])
     }
 
     @Test func selectRejectsUnavailableEmptyAndSingleMachineTargetsWithoutClearingValidSelection() {
         var filter = InboxMachineFilter()
-        #expect(!filter.select("mac", availableMachines: []))
-        #expect(!filter.select("mac", availableMachines: ["mac"]))
-        #expect(!filter.select("", availableMachines: ["", "mac", "linux"]))
+        let selectsWithNoMachines = filter.select("mac", availableMachines: [])
+        let selectsOnlyMachine = filter.select("mac", availableMachines: ["mac"])
+        let selectsEmptyName = filter.select("", availableMachines: ["", "mac", "linux"])
+        #expect(!selectsWithNoMachines)
+        #expect(!selectsOnlyMachine)
+        #expect(!selectsEmptyName)
         #expect(filter.selection == nil)
 
-        #expect(filter.select("mac", availableMachines: ["mac", "workstation"]))
-        #expect(!filter.select("linux", availableMachines: ["mac", "workstation"]))
+        let machines = ["mac", "workstation"]
+        let selectsMac = filter.select("mac", availableMachines: machines)
+        let selectsUnavailable = filter.select("linux", availableMachines: machines)
+        #expect(selectsMac)
+        #expect(!selectsUnavailable)
         #expect(filter.selection == "mac")
-        #expect(!filter.select("", availableMachines: ["mac", "workstation"]))
+        let clearsWithEmptyName = filter.select("", availableMachines: machines)
+        #expect(!clearsWithEmptyName)
         #expect(filter.selection == "mac")
     }
 
     @Test func selectReconcilesStaleStoredSelectionWhenRejectingUnavailableTarget() {
         var filter = InboxMachineFilter()
-        #expect(filter.select("mac", availableMachines: ["mac", "linux"]))
-        #expect(!filter.select("missing", availableMachines: ["linux", "workstation"]))
+        let selectsMac = filter.select("mac", availableMachines: ["mac", "linux"])
+        let selectsMissing = filter.select(
+            "missing", availableMachines: ["linux", "workstation"])
+        #expect(selectsMac)
+        #expect(!selectsMissing)
         #expect(filter.selection == nil)
     }
 

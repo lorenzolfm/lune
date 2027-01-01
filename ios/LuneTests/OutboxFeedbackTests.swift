@@ -97,6 +97,7 @@ private final class OutboxSendGate {
 @MainActor
 struct OutboxFeedbackTests {
     private static let waitsMax = 200
+    private static let soonestTapAfterFailure = Duration.milliseconds(50)
 
     private func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<Self.waitsMax where !condition() {
@@ -208,6 +209,7 @@ struct OutboxFeedbackTests {
                 Outgoing.failed(words: "retry", why: reason(OutboxSendFailureError())).spoken)
             try await waitUntil { delivered == [Spoken("Sending", .low), expectedFailure] }
 
+            try await Task.sleep(for: Self.soonestTapAfterFailure)
             let retried = try await runGatedSend(on: stage.outbox) {
                 try await waitUntil { delivered.count == 3 }
                 #expect(delivered.last == Spoken("Sending", .low))

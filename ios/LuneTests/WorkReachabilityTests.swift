@@ -1,3 +1,4 @@
+import Accessibility
 import Foundation
 import LunePhone
 import Testing
@@ -75,11 +76,11 @@ struct WorkReachabilityTests {
 
     @Test func reconnectReloadRetainsExistingSelectionAndReenablesTackle() throws {
         let issues = [
-            LunePhone.Issue(number: FakeIssueNumber(12), title: "Close sheet", labels: ["ios"])
+            LunePhone.Issue(number: sampleIssueNumber(12), title: "Close sheet", labels: ["ios"])
         ]
         let pulls = [
             LunePhone.Pull(
-                number: FakePullNumber(88),
+                number: samplePullNumber(88),
                 title: "Rebase stack",
                 draft: false,
                 branch: "fix/rebase",

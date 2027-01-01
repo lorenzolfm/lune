@@ -57,7 +57,7 @@ struct InboxTerminalRoutingTests {
     }
 
     @Test func seatedAgentTerminalActionOpensAgentSessionInTerminalMode() {
-        let terminal = FakeTerminalKey(machine: "mac", visitKey: "2-200")
+        let terminal = sampleTerminalKey(machine: "mac", id: 2, made: 200)
         let agent = sampleAgent(terminal: terminal, name: "claude", seated: true)
 
         let destination = InboxTerminalDestination.forAgent(agent)
@@ -70,7 +70,7 @@ struct InboxTerminalRoutingTests {
     }
 
     @Test func unseatedAgentTerminalActionFallsBackToTerminalPage() {
-        let terminal = FakeTerminalKey(machine: "mac", visitKey: "3-300")
+        let terminal = sampleTerminalKey(machine: "mac", id: 3, made: 300)
         let agent = sampleAgent(terminal: terminal, name: "codex", seated: false)
 
         let destination = InboxTerminalDestination.forAgent(agent)
@@ -89,7 +89,7 @@ struct InboxTerminalRoutingTests {
     }
 
     @Test func agentRowLinkRoutesSeatedAgentToSummary() {
-        let terminal = FakeTerminalKey(machine: "mac", visitKey: "7-700")
+        let terminal = sampleTerminalKey(machine: "mac", id: 7, made: 700)
         let agent = sampleAgent(terminal: terminal, name: "claude", seated: true)
         let link = AgentRowLink(agent: agent) { EmptyView() }
 
@@ -106,7 +106,7 @@ struct InboxTerminalRoutingTests {
     }
 
     @Test func agentRowLinkPushesTerminalPlaceForUnseatedAgent() {
-        let terminal = FakeTerminalKey(machine: "mac", visitKey: "8-800")
+        let terminal = sampleTerminalKey(machine: "mac", id: 8, made: 800)
         let agent = sampleAgent(
             terminal: terminal, name: "codex", flowTitle: "Fix routing", seated: false)
         let link = AgentRowLink(agent: agent) { EmptyView() }
@@ -133,8 +133,8 @@ struct InboxTerminalRoutingTests {
     }
 
     @Test func needRowRoutesSeatedAgentTerminalsToAgentSessionInTerminalMode() {
-        let terminal = FakeTerminalKey(machine: "mac", visitKey: "4-400")
-        let owner = FakeTerminalKey(machine: "mac", visitKey: "4-400")
+        let terminal = sampleTerminalKey(machine: "mac", id: 4, made: 400)
+        let owner = sampleTerminalKey(machine: "mac", id: 4, made: 400)
         let agent = sampleAgent(terminal: owner, name: "orchestrator", seated: true)
         let model = Model(
             machines: [], inbox: [agent], flows: [], needs: [], subscriptions: [])
@@ -152,7 +152,7 @@ struct InboxTerminalRoutingTests {
     }
 
     @Test func needRowFallsBackToTerminalPageWithoutSeatedAgent() {
-        let terminal = FakeTerminalKey(machine: "mac", visitKey: "5-500")
+        let terminal = sampleTerminalKey(machine: "mac", id: 5, made: 500)
         let unseated = sampleAgent(terminal: terminal, name: "orchestrator", seated: false)
         let model = Model(
             machines: [], inbox: [unseated], flows: [], needs: [], subscriptions: [])
@@ -171,9 +171,9 @@ struct InboxTerminalRoutingTests {
     }
 
     @Test func needRequiresBothMachineAndVisitToMatch() {
-        let terminal = FakeTerminalKey(machine: "mac", visitKey: "6-600")
-        let otherMachine = FakeTerminalKey(machine: "linux", visitKey: "6-600")
-        let otherVisit = FakeTerminalKey(machine: "mac", visitKey: "6-601")
+        let terminal = sampleTerminalKey(machine: "mac", id: 6, made: 600)
+        let otherMachine = sampleTerminalKey(machine: "linux", id: 6, made: 600)
+        let otherVisit = sampleTerminalKey(machine: "mac", id: 6, made: 601)
         let agents = [
             sampleAgent(machine: "linux", terminal: otherMachine),
             sampleAgent(terminal: otherVisit),
@@ -198,8 +198,8 @@ struct InboxTerminalRoutingTests {
 
     @Test func pushRouterOpensInboxTerminalAndGuardsDuplicatePushes() {
         let router = PushRouter()
-        let firstKey = FakeTerminalKey(machine: "mac", visitKey: "9-900")
-        let secondKey = FakeTerminalKey(machine: "mac", visitKey: "10-1000")
+        let firstKey = sampleTerminalKey(machine: "mac", id: 9, made: 900)
+        let secondKey = sampleTerminalKey(machine: "mac", id: 10, made: 1000)
         let first = InboxTerminalDestination.session(firstKey)
         let second = InboxTerminalDestination.terminal(
             TerminalPlace(terminal: secondKey, title: "codex"))

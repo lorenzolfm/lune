@@ -42,6 +42,7 @@ pub use crate::unanswered::{Explained, Refusals, Unanswered};
 pub use crate::verbs::{
     Answer, Asks, Issue, IssueNumber, Issues, Landed, Listed, Marked, Mergeability,
     OvernightAdmission, OvernightOrder, OvernightOrderState, OvernightQueue, OvernightQueueLimits,
-    Pull, PullNumber, Screen, Step, TalkBrief, Waiting,
+    Pull, PullNumber, Screen, Step, TalkBrief, Waiting, issue_number_from_raw,
+    pull_number_from_raw,
 };
 pub use crate::waits::NonZeroDuration;

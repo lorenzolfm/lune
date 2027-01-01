@@ -66,7 +66,7 @@ struct AnnouncementsTests {
 
     @Test func settledLoadingCancelsBeforeBusySettleCompletes() async {
         var posted: [Spoken] = []
-        let sleeps = PendingSleeps()
+        let sleeps = TestSleeps()
         let bus = AnnouncementBus(
             deliver: { posted.append($0) }, sleep: { try await sleeps.wait(for: $0) })
         let loading = AgentScreenStatus.loading.settledSpoken
@@ -74,7 +74,7 @@ struct AnnouncementsTests {
         await Task.yield()
         #expect(posted.isEmpty)
         bus.cancel(pending)
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted.isEmpty)
     }
@@ -101,7 +101,7 @@ struct AnnouncementBusTests {
 
     @Test func busSpeaksSettledBusyUpdateWhenSlowAndCancelsItWhenCompletedFast() async {
         var posted: [Spoken] = []
-        let sleeps = PendingSleeps()
+        let sleeps = TestSleeps()
         let bus = AnnouncementBus(
             deliver: { posted.append($0) },
             sleep: { try await sleeps.wait(for: $0) }
@@ -112,7 +112,7 @@ struct AnnouncementBusTests {
         #expect(sleeps.durations == [AnnouncementBus.busySettle])
         #expect(posted.isEmpty)
 
-        sleeps.resumeNext()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [Spoken.markingNeedDone])
 
@@ -142,7 +142,7 @@ struct AnnouncementBusTests {
 
     @Test func busScopedCancelDoesNotCancelNewerPendingAnnouncement() async {
         var posted: [Spoken] = []
-        let sleeps = PendingSleeps()
+        let sleeps = TestSleeps()
         let bus = AnnouncementBus(
             deliver: { posted.append($0) },
             sleep: { try await sleeps.wait(for: $0) }
@@ -157,7 +157,7 @@ struct AnnouncementBusTests {
 
         bus.cancel(immediate)
         bus.cancel(first)
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [Spoken.markedNeedDone, Spoken.closingWorktree("feat")])
 
@@ -323,7 +323,7 @@ struct AnnouncementBusTests {
 
     @Test func busDebouncesRapidSearchUpdatesUntilSearchSettleCompletes() async {
         var posted: [Spoken] = []
-        let sleeps = PendingSleeps()
+        let sleeps = TestSleeps()
         let bus = AnnouncementBus(
             deliver: { posted.append($0) },
             sleep: { try await sleeps.wait(for: $0) }
@@ -336,60 +336,8 @@ struct AnnouncementBusTests {
         #expect(sleeps.durations == [AnnouncementBus.searchSettle, AnnouncementBus.searchSettle])
         #expect(posted.isEmpty)
 
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [Spoken("1 issue matching da")])
-    }
-}
-
-@MainActor
-private final class PendingSleeps {
-    private typealias Waiter = CheckedContinuation<Void, Error>
-
-    private struct Entry {
-        let id: UInt64
-        let continuation: Waiter
-    }
-
-    private var entries: [Entry] = []
-    private var nextID: UInt64 = 0
-    private(set) var durations: [Duration] = []
-
-    func wait(for duration: Duration) async throws {
-        durations.append(duration)
-        try Task.checkCancellation()
-        nextID &+= 1
-        let id = nextID
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: Waiter) in
-                if Task.isCancelled {
-                    continuation.resume(throwing: CancellationError())
-                } else {
-                    entries.append(Entry(id: id, continuation: continuation))
-                }
-            }
-        } onCancel: {
-            Task { @MainActor in
-                self.cancel(id: id)
-            }
-        }
-    }
-
-    func resumeNext() {
-        guard !entries.isEmpty else { return }
-        entries.removeFirst().continuation.resume()
-    }
-
-    func resumeAll() {
-        let pending = entries
-        entries.removeAll()
-        for entry in pending {
-            entry.continuation.resume()
-        }
-    }
-
-    private func cancel(id: UInt64) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries.remove(at: index).continuation.resume(throwing: CancellationError())
     }
 }

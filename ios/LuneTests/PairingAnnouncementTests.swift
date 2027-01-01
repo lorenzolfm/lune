@@ -9,8 +9,6 @@ import UIKit
 
 @MainActor
 struct PairingAnnouncementTests {
-    private static let yieldsMax = 100
-
     @Test func fastPairingSuppressesBusyAnnouncement() async throws {
         try await withPairingLuned { luned in
             var posted: [Spoken] = []
@@ -24,7 +22,7 @@ struct PairingAnnouncementTests {
 
             let result = await coordinator.pair(
                 link, luned: luned, sensory: SensoryBus(), announcements: announcements)
-            sleeps.resumeAll()
+            await sleeps.resumeAll()
             await Task.yield()
 
             #expect(result == .success("desktop.tail1.ts.net"))
@@ -59,7 +57,7 @@ struct PairingAnnouncementTests {
             #expect(settleDurations == [AnnouncementBus.busySettle])
             #expect(posted.isEmpty)
 
-            sleeps.resumeAll()
+            await sleeps.resumeAll()
             await waitUntil { !posted.isEmpty }
             #expect(posted == [Spoken.pairingMachine])
 
@@ -89,7 +87,7 @@ struct PairingAnnouncementTests {
 
             let result = await coordinator.pair(
                 link, luned: luned, sensory: SensoryBus(), announcements: announcements)
-            sleeps.resumeAll()
+            await sleeps.resumeAll()
             await Task.yield()
 
             guard case .failure(let failure) = result else {
@@ -126,7 +124,7 @@ struct PairingAnnouncementTests {
             #expect(gate.isWaiting)
             #expect(settleDurations == [AnnouncementBus.busySettle])
 
-            sleeps.resumeAll()
+            await sleeps.resumeAll()
             await waitUntil { !posted.isEmpty }
             #expect(posted == [Spoken.pairingMachine])
 
@@ -178,7 +176,7 @@ struct PairingAnnouncementTests {
                 duplicate == .failure(PairingFailure(message: "Pairing is already in progress.")))
             #expect(posted.isEmpty)
 
-            sleeps.resumeAll()
+            await sleeps.resumeAll()
             await waitUntil { !posted.isEmpty }
             #expect(posted == [Spoken.pairingMachine])
 
@@ -213,12 +211,6 @@ struct PairingAnnouncementTests {
         #expect(narrowAccessibilitySize.height > accessibilitySize.height)
     }
 
-    private func waitUntil(_ condition: @MainActor () -> Bool) async {
-        for _ in 0..<Self.yieldsMax where !condition() {
-            await Task.yield()
-        }
-    }
-
     private func withPairingLuned(_ body: (Luned) async throws -> Void) async throws {
         let suiteName = "lune-pairing-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -227,7 +219,7 @@ struct PairingAnnouncementTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { _ in nil },
             startWatch: { _, _ in }
         )
@@ -305,7 +297,8 @@ struct QRScannerAnnouncementTests {
             ]
         )
 
-        #expect(state.markUnavailable(startFailed))
+        let marksFailedStart = state.markUnavailable(startFailed)
+        #expect(marksFailedStart)
         sync(state, tracker: tracker, surface: scanner, in: bus)
         #expect(posted.last == Spoken.cameraUnavailable(startFailed))
 
@@ -313,7 +306,8 @@ struct QRScannerAnnouncementTests {
         sync(state, tracker: tracker, surface: scanner, in: bus)
         let link = try #require(PairingLink(code: "lune://pair?host=desktop&token=tok"))
         #expect(state.receive(payload: "lune://pair?host=desktop&token=tok") == .accepted(link))
-        #expect(!state.markUnavailable(.cameraRestricted))
+        let marksAfterAccepting = state.markUnavailable(.cameraRestricted)
+        #expect(!marksAfterAccepting)
         sync(state, tracker: tracker, surface: scanner, in: bus)
         #expect(posted.count == 3)
     }

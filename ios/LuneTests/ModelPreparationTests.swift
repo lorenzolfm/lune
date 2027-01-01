@@ -78,7 +78,7 @@ struct ModelPreparationTests {
     }
 
     @Test func preparedModelReusesIndicesAndInboxSliceSupportsNeedLookups() throws {
-        let terminal = FakeTerminalKey(machine: "mac", visitKey: "7-700")
+        let terminal = CountingTerminalKey(machine: "mac", id: 7, made: 700)
         let agent = sampleAgent(machine: "mac", terminal: terminal, status: .busy, mark: .busy)
         let base = Model(
             machines: [
@@ -86,7 +86,7 @@ struct ModelPreparationTests {
                 emptyMachine("linux", reached: .unreached(why: Explained("offline"), since: nil)),
             ],
             inbox: [agent],
-            flows: [sampleFlowEntry(detail: "step 1", state: .running)],
+            flows: [sampleFlowEntry(state: .running, detail: "step 1")],
             needs: [sampleNeed(terminal: terminal)],
             subscriptions: [])
 
@@ -97,7 +97,7 @@ struct ModelPreparationTests {
         let flowUpdated = Model(
             machines: base.machines,
             inbox: base.inbox,
-            flows: [sampleFlowEntry(detail: "step 2", state: .waitingInteractive)],
+            flows: [sampleFlowEntry(state: .waitingInteractive, detail: "step 2")],
             needs: base.needs,
             subscriptions: base.subscriptions)
         let second = try #require(PreparedModel.prepare(previous: first.indexed, next: flowUpdated))

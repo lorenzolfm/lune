@@ -291,8 +291,8 @@ extension PushDeepLinkTests {
 
     @Test func pushDeepLinkResetsExistingInboxTerminalPathAndAllowsSubsequentPush() throws {
         let router = PushRouter()
-        let firstKey = FakeTerminalKey(machine: "mac-mini", visitKey: "1-100")
-        let secondKey = FakeTerminalKey(machine: "mac-mini", visitKey: "2-200")
+        let firstKey = sampleTerminalKey(machine: "mac-mini", id: 1, made: 100)
+        let secondKey = sampleTerminalKey(machine: "mac-mini", id: 2, made: 200)
         let first = InboxTerminalDestination.session(firstKey)
         let second = InboxTerminalDestination.session(secondKey)
 
@@ -333,7 +333,7 @@ extension PushDeepLinkTests {
     @Test func resetNavigationClearsInboxAndFlowsPathsWithoutDroppingPendingDeepLink() throws {
         let router = PushRouter()
         let destination = InboxTerminalDestination.session(
-            FakeTerminalKey(machine: "mac-mini", visitKey: "3-300"))
+            sampleTerminalKey(machine: "mac-mini", id: 3, made: 300))
         let pending = try #require(
             PushDeepLink.terminal(machine: "mac-mini", terminalId: 8, terminalMade: 800))
 

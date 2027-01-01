@@ -85,7 +85,7 @@ struct TabSliceWakeupTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: gatherWindow,
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { _ in
                 gatherCount?.withLock { $0 += 1 }
                 return modelBox.withLock { $0 }
@@ -112,7 +112,7 @@ struct TabSliceWakeupTests {
                     machine: "linux", pid: 2,
                     status: .waiting(why: .input, message: "Reply"), mark: .waiting),
             ],
-            flows: [sampleFlowEntry(detail: "step 1", state: .running)],
+            flows: [sampleFlowEntry(state: .running, detail: "step 1")],
             needs: [sampleNeed()],
             subscriptions: [
                 Subscription(
@@ -141,7 +141,7 @@ struct TabSliceWakeupTests {
         return Model(
             machines: fixture.model.machines,
             inbox: mixedInbox,
-            flows: [sampleFlowEntry(machine: "host-0", detail: "tick-0", state: .running)],
+            flows: [sampleFlowEntry(machine: "host-0", state: .running, detail: "tick-0")],
             needs: [],
             subscriptions: [])
     }
@@ -154,7 +154,7 @@ struct TabSliceWakeupTests {
                 defaults: defaults,
                 visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
                 gatherWindow: .milliseconds(20),
-                initialVisits: FakeVisits(),
+                initialVisits: Visits.kept(visits: []),
                 gatherCompute: { input in
                     gatherCount.withLock { $0 += 1 }
                     return Model(
@@ -200,7 +200,7 @@ struct TabSliceWakeupTests {
                 defaults: defaults,
                 visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
                 gatherWindow: .milliseconds(20),
-                initialVisits: FakeVisits(),
+                initialVisits: Visits.kept(visits: []),
                 gatherCompute: { input in
                     Model(
                         machines: input.watched.map { emptyMachine($0.luned, reached: $0.reached) },
@@ -240,7 +240,7 @@ struct TabSliceWakeupTests {
             modelBox.withLock { current in
                 current = Model(
                     machines: current.machines, inbox: current.inbox,
-                    flows: [sampleFlowEntry(detail: "step 2", state: .waitingInteractive)],
+                    flows: [sampleFlowEntry(state: .waitingInteractive, detail: "step 2")],
                     needs: current.needs, subscriptions: current.subscriptions)
             }
             observers.value[0].changed(telling: SliceFakeTelling(id: 1))
@@ -334,7 +334,7 @@ extension TabSliceWakeupTests {
                 defaults: defaults,
                 visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
                 gatherWindow: .milliseconds(20),
-                initialVisits: FakeVisits(),
+                initialVisits: Visits.kept(visits: []),
                 gatherCompute: { _ in
                     gatherCount.withLock { $0 += 1 }
                     return modelBox.withLock { $0 }
@@ -361,7 +361,7 @@ extension TabSliceWakeupTests {
             let tickCount = 20
             for tick in 1...tickCount {
                 let flow = sampleFlowEntry(
-                    machine: "host-0", detail: "tick-\(tick)", state: .running)
+                    machine: "host-0", state: .running, detail: "tick-\(tick)")
                 modelBox.withLock { current in
                     current = Model(
                         machines: current.machines, inbox: current.inbox, flows: [flow],

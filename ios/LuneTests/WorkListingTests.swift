@@ -3,64 +3,6 @@ import Testing
 
 @testable import Lune
 
-nonisolated final class FakeIssueNumber: IssueNumber, @unchecked Sendable {
-    private let value: UInt32
-    private let rawCallCount = LockedBox<Int>(0)
-    private let labelCallCount = LockedBox<Int>(0)
-
-    var rawCalls: Int { rawCallCount.withLock { $0 } }
-    var labelCalls: Int { labelCallCount.withLock { $0 } }
-
-    init(_ value: UInt32) {
-        self.value = value
-        super.init(noHandle: .init())
-    }
-
-    required init(unsafeFromHandle handle: UInt64) {
-        self.value = 0
-        super.init(unsafeFromHandle: handle)
-    }
-
-    override func raw() -> UInt32 {
-        rawCallCount.withLock { $0 += 1 }
-        return value
-    }
-
-    override func label() -> String {
-        labelCallCount.withLock { $0 += 1 }
-        return "#\(value)"
-    }
-}
-
-nonisolated final class FakePullNumber: PullNumber, @unchecked Sendable {
-    private let value: UInt32
-    private let rawCallCount = LockedBox<Int>(0)
-    private let labelCallCount = LockedBox<Int>(0)
-
-    var rawCalls: Int { rawCallCount.withLock { $0 } }
-    var labelCalls: Int { labelCallCount.withLock { $0 } }
-
-    init(_ value: UInt32) {
-        self.value = value
-        super.init(noHandle: .init())
-    }
-
-    required init(unsafeFromHandle handle: UInt64) {
-        self.value = 0
-        super.init(unsafeFromHandle: handle)
-    }
-
-    override func raw() -> UInt32 {
-        rawCallCount.withLock { $0 += 1 }
-        return value
-    }
-
-    override func label() -> String {
-        labelCallCount.withLock { $0 += 1 }
-        return "!\(value)"
-    }
-}
-
 @MainActor
 struct WorkListingTests {
     @Test func unhostedAndEmptyRepositoriesHaveNoSelectableItems() {
@@ -314,12 +256,12 @@ struct WorkListingTests {
     private func sampleIssues() -> [LunePhone.Issue] {
         [
             LunePhone.Issue(
-                number: FakeIssueNumber(12),
+                number: sampleIssueNumber(12),
                 title: "Close tackle sheet in one tap",
                 labels: ["ios", "ux"]
             ),
             LunePhone.Issue(
-                number: FakeIssueNumber(45),
+                number: sampleIssueNumber(45),
                 title: "Adjust dark mode contrast",
                 labels: ["accessibility"]
             ),
@@ -329,7 +271,7 @@ struct WorkListingTests {
     private func samplePulls() -> [LunePhone.Pull] {
         [
             LunePhone.Pull(
-                number: FakePullNumber(7),
+                number: samplePullNumber(7),
                 title: "Add searchable picker to WorkView",
                 draft: true,
                 branch: "feat/searchable-work",
@@ -337,7 +279,7 @@ struct WorkListingTests {
                 mergeability: .mergeable
             ),
             LunePhone.Pull(
-                number: FakePullNumber(88),
+                number: samplePullNumber(88),
                 title: "Rebase navigation stack",
                 draft: false,
                 branch: "fix/rebase-nav",

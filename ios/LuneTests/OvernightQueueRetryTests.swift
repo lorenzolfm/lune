@@ -56,7 +56,7 @@ struct OvernightQueueRetryTests {
 
         fetcher.resume("nixos", with: .success(recovered))
         await task.value
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
 
         #expect(posted == [.loadedOvernightQueue(on: "nixos")])
@@ -95,7 +95,7 @@ struct OvernightQueueRetryTests {
         )
         await waitUntil { fetcher.pendingCount(for: "nixos") == 1 }
         await Task.yield()
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [Spoken("Retrying overnight queue on nixos…", .low)])
 
@@ -271,7 +271,7 @@ extension OvernightQueueRetryTests {
         cancelled.cancel()
         fetcher.resume("nixos", with: .success(nil))
         await cancelled.value
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
 
         #expect(posted.isEmpty)
@@ -344,12 +344,5 @@ extension OvernightQueueRetryTests {
         await waitUntil { fetcher.pendingCount(for: "nixos") == 1 }
         fetcher.resume("nixos", with: result)
         await task.value
-    }
-
-    private func waitUntil(_ condition: () -> Bool) async {
-        for _ in 0..<100 where !condition() {
-            await Task.yield()
-        }
-        #expect(condition())
     }
 }

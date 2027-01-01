@@ -35,12 +35,13 @@ struct HostRefreshTests {
             name: "vps", at: At(via: "hub", on: "vps"), reached: refused,
             mainOrchestrator: nil, held: .untold, tally: Tally(waiting: 0, dots: 0, busy: 0))
         try await withLuned(watching: "hub", machines: [direct, relayed]) { luned in
-            let mac = FakeTerminalKey(machine: "mac", visitKey: "1")
-            let vps = FakeTerminalKey(machine: "vps", visitKey: "2")
+            let mac = sampleTerminalKey(machine: "mac", id: 1, made: 100)
+            let vps = sampleTerminalKey(machine: "vps", id: 2, made: 100)
             try luned.add("mac")
             #expect(luned.watchedHost(for: mac) == "mac")
             #expect(luned.watchedHost(for: vps) == "hub")
-            #expect(luned.watchedHost(for: FakeTerminalKey(machine: "box", visitKey: "3")) == nil)
+            #expect(
+                luned.watchedHost(for: sampleTerminalKey(machine: "box", id: 3, made: 100)) == nil)
             luned.remove("hub")
             #expect(luned.watchedHost(for: vps) == nil)
             #expect(luned.watchedHost(for: mac) == "mac")
@@ -61,7 +62,7 @@ struct HostRefreshTests {
             }
             await luned.waitForGather()
 
-            let mac = FakeTerminalKey(machine: "mac", visitKey: "1")
+            let mac = sampleTerminalKey(machine: "mac", id: 1, made: 100)
             let targeted = Task { await luned.refreshForRetry(of: mac) }
             await waitUntil { observers.value.count == 3 }
             try #require(observers.value.count == 3)
@@ -70,7 +71,7 @@ struct HostRefreshTests {
             #expect(luned.reachedRoute(to: mac) == At(via: "mac", on: nil))
             #expect(!luned.isMachineReached("linux"))
 
-            let missing = FakeTerminalKey(machine: "box", visitKey: "2")
+            let missing = sampleTerminalKey(machine: "box", id: 2, made: 100)
             let fallback = Task { await luned.refreshForRetry(of: missing) }
             await waitUntil { observers.value.count == 4 }
             try #require(observers.value.count == 4)
@@ -261,7 +262,7 @@ struct HostRefreshTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { input in
                 Model(
                     machines: input.watched.map { emptyMachine($0.luned, reached: $0.reached) },
@@ -273,12 +274,5 @@ struct HostRefreshTests {
         defer { luned.unwatch() }
         await waitUntil { observers.value.count == 1 }
         try await body(luned, observers)
-    }
-
-    private func waitUntil(_ condition: () -> Bool) async {
-        for _ in 0..<100 where !condition() {
-            await Task.yield()
-        }
-        #expect(condition())
     }
 }

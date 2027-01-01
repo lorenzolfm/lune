@@ -136,11 +136,10 @@ impl IssueNumber {
     }
 }
 
-impl IssueNumber {
-    #[must_use]
-    pub fn of(number: u32) -> Option<Arc<IssueNumber>> {
-        WireIssueNumber::of(number).map(|number| Arc::new(IssueNumber(number)))
-    }
+#[uniffi::export]
+#[must_use]
+pub fn issue_number_from_raw(raw: u32) -> Option<Arc<IssueNumber>> {
+    WireIssueNumber::of(raw).map(|number| Arc::new(IssueNumber(number)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Object)]
@@ -160,11 +159,10 @@ impl PullNumber {
     }
 }
 
-impl PullNumber {
-    #[must_use]
-    pub fn of(number: u32) -> Option<Arc<PullNumber>> {
-        WirePullNumber::of(number).map(|number| Arc::new(PullNumber(number)))
-    }
+#[uniffi::export]
+#[must_use]
+pub fn pull_number_from_raw(raw: u32) -> Option<Arc<PullNumber>> {
+    WirePullNumber::of(raw).map(|number| Arc::new(PullNumber(number)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
@@ -561,7 +559,7 @@ mod tests {
                 issues: Issues::Off,
                 pulls: vec![
                     Pull {
-                        number: PullNumber::of(12).unwrap(),
+                        number: pull_number_from_raw(12).unwrap(),
                         title: "Fix".to_owned(),
                         draft: false,
                         branch: "a".to_owned(),
@@ -569,7 +567,7 @@ mod tests {
                         mergeability: Mergeability::Conflicting,
                     },
                     Pull {
-                        number: PullNumber::of(13).unwrap(),
+                        number: pull_number_from_raw(13).unwrap(),
                         title: "Fix".to_owned(),
                         draft: false,
                         branch: "b".to_owned(),
@@ -577,7 +575,7 @@ mod tests {
                         mergeability: Mergeability::Mergeable,
                     },
                     Pull {
-                        number: PullNumber::of(14).unwrap(),
+                        number: pull_number_from_raw(14).unwrap(),
                         title: "Fix".to_owned(),
                         draft: false,
                         branch: "c".to_owned(),
@@ -585,7 +583,7 @@ mod tests {
                         mergeability: Mergeability::Unknown,
                     },
                     Pull {
-                        number: PullNumber::of(15).unwrap(),
+                        number: pull_number_from_raw(15).unwrap(),
                         title: "Fix".to_owned(),
                         draft: false,
                         branch: "d".to_owned(),
@@ -613,12 +611,15 @@ mod tests {
 
     #[test]
     fn phone_formats_typed_pull_and_issue_numbers_and_rejects_zero() {
-        assert_eq!(PullNumber::of(42).unwrap().label(), "!42");
-        assert_eq!(IssueNumber::of(42).unwrap().label(), "#42");
-        assert_eq!(PullNumber::of(0), None);
-        assert_eq!(IssueNumber::of(0), None);
+        assert_eq!(pull_number_from_raw(42).unwrap().label(), "!42");
+        assert_eq!(issue_number_from_raw(42).unwrap().label(), "#42");
+        assert_eq!(pull_number_from_raw(0), None);
+        assert_eq!(issue_number_from_raw(0), None);
         let dup = Marked {
-            issues: vec![IssueNumber::of(5).unwrap(), IssueNumber::of(5).unwrap()],
+            issues: vec![
+                issue_number_from_raw(5).unwrap(),
+                issue_number_from_raw(5).unwrap(),
+            ],
             pulls: Vec::new(),
         };
         assert!(matches!(dup.validate(), Err(Unanswered::Refused { .. })));
