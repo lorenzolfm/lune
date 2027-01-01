@@ -100,6 +100,8 @@ struct WorkListingTests {
         #expect(!unfiltered.isFiltering)
         #expect(unfiltered.query == nil)
         #expect(unfiltered.hasMatches)
+        #expect(unfiltered.showsIssuesSection)
+        #expect(unfiltered.showsPullsSection)
         #expect(issueNumbers(in: unfiltered) == [12, 45])
         #expect(hasMoreIssues(in: unfiltered))
         #expect(unfiltered.pulls.map(\.rawID) == [7, 88])
@@ -117,6 +119,9 @@ struct WorkListingTests {
         #expect(!hasMoreIssues(in: byNumber))
         #expect(!byNumber.morePulls)
         #expect(byNumber.pulls.isEmpty)
+        #expect(byNumber.hasMatches)
+        #expect(byNumber.showsIssuesSection)
+        #expect(!byNumber.showsPullsSection)
 
         let byRawNumber = try #require(listing.filtered(by: "12"))
         #expect(issueNumbers(in: byRawNumber) == [12])
@@ -134,6 +139,9 @@ struct WorkListingTests {
         let byLabel = try #require(listing.filtered(by: "!88"))
         #expect(byLabel.pulls.map(\.rawID) == [88])
         #expect(issueNumbers(in: byLabel).isEmpty)
+        #expect(byLabel.hasMatches)
+        #expect(!byLabel.showsIssuesSection)
+        #expect(byLabel.showsPullsSection)
 
         let byNumber = try #require(listing.filtered(by: "88"))
         #expect(byNumber.pulls.map(\.rawID) == [88])
@@ -166,6 +174,8 @@ struct WorkListingTests {
         #expect(unmatched.mode == .filtered(query: "maria conflicts"))
         #expect(unmatched.isFiltering)
         #expect(!unmatched.hasMatches)
+        #expect(!unmatched.showsIssuesSection)
+        #expect(!unmatched.showsPullsSection)
         #expect(issueNumbers(in: unmatched).isEmpty)
         #expect(unmatched.pulls.isEmpty)
     }
@@ -345,5 +355,45 @@ struct WorkListingTests {
     private func hasMoreIssues(in filtered: FilteredWork) -> Bool {
         guard case .open(_, let more) = filtered.issues else { return false }
         return more
+    }
+}
+
+extension WorkListingTests {
+    @Test func matchingIssuesAndPullsShowBothSections() throws {
+        let matches = try #require(sampleListing().filtered(by: "a"))
+        #expect(matches.hasMatches)
+        #expect(matches.showsIssuesSection)
+        #expect(matches.showsPullsSection)
+    }
+
+    @Test func unfilteredListingKeepsEmptyPullsSection() throws {
+        let issues = Issues.open(issues: sampleIssues(), more: false)
+        let listing = Listing(.work(issues: issues, pulls: [], morePulls: false), keeping: nil)
+        let unfiltered = try #require(listing.shown)
+        #expect(unfiltered.showsIssuesSection)
+        #expect(unfiltered.showsPullsSection)
+    }
+
+    @Test(arguments: [Issues.off, .open(issues: [], more: false)])
+    func emptyIssuesSectionOnlyAppearsOutsideSearch(_ issues: Issues) throws {
+        var listing = Listing(
+            .work(issues: issues, pulls: samplePulls(), morePulls: false), keeping: nil)
+
+        listing.query = "rebase"
+        let matching = try #require(listing.shown)
+        #expect(matching.hasMatches)
+        #expect(!matching.showsIssuesSection)
+        #expect(matching.showsPullsSection)
+
+        listing.query = "nonexistent"
+        let unmatched = try #require(listing.shown)
+        #expect(!unmatched.hasMatches)
+        #expect(!unmatched.showsIssuesSection)
+        #expect(!unmatched.showsPullsSection)
+
+        listing.query = ""
+        let unfiltered = try #require(listing.shown)
+        #expect(unfiltered.showsIssuesSection)
+        #expect(unfiltered.showsPullsSection)
     }
 }

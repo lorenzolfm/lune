@@ -98,14 +98,24 @@ struct FilteredWork {
         if case .filtered(let query) = mode { query } else { nil }
     }
 
+    private var hasMatchingIssues: Bool {
+        if case .open(let shown, _) = issues {
+            !shown.isEmpty
+        } else {
+            false
+        }
+    }
+
     var hasMatches: Bool {
-        let hasMatchingIssues =
-            if case .open(let shown, _) = issues {
-                !shown.isEmpty
-            } else {
-                false
-            }
-        return hasMatchingIssues || !pulls.isEmpty
+        hasMatchingIssues || !pulls.isEmpty
+    }
+
+    var showsIssuesSection: Bool {
+        !isFiltering || hasMatchingIssues
+    }
+
+    var showsPullsSection: Bool {
+        !isFiltering || !pulls.isEmpty
     }
 }
 

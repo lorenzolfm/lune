@@ -47,7 +47,11 @@ struct WorkView: View {
                 }
                 if (listing?.selectedCount ?? 0) > 0 {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("Clear") { listing?.clear() }
+                        Button("Clear") {
+                            guard let count = listing?.selectedCount, count > 0 else { return }
+                            listing?.clear()
+                            sensory.fire(.selection)
+                        }
                     }
                 }
             }
@@ -74,6 +78,7 @@ struct WorkView: View {
                         guard hostReachability.canTackle(selectedCount: selectedCount),
                             let marked = listing?.marked
                         else { return }
+                        sensory.fire(.impact(weight: .light))
                         tackling = marked
                     }
                 }
@@ -156,11 +161,13 @@ struct WorkView: View {
                             ContentUnavailableView.search(text: query)
                         }
                     } else {
-                        issuesSection(
-                            filtered.issues, isFiltering: filtered.isFiltering, current: current)
-                        pullsSection(
-                            filtered.pulls, morePulls: filtered.morePulls,
-                            isFiltering: filtered.isFiltering, current: current)
+                        if filtered.showsIssuesSection {
+                            issuesSection(filtered.issues, current: current)
+                        }
+                        if filtered.showsPullsSection {
+                            pullsSection(
+                                filtered.pulls, morePulls: filtered.morePulls, current: current)
+                        }
                     }
                 }
             } else if request.isLoading, hostReachability.isReached, visibleError == nil {
@@ -169,11 +176,7 @@ struct WorkView: View {
         }
     }
 
-    private func issuesSection(
-        _ open: PreparedIssues,
-        isFiltering: Bool,
-        current: Listing
-    ) -> some View {
+    private func issuesSection(_ open: PreparedIssues, current: Listing) -> some View {
         Section("Issues") {
             switch open {
             case .open(let shown, let more):
@@ -184,11 +187,14 @@ struct WorkView: View {
                         subtitle: nil,
                         badges: item.badges,
                         isMarked: current.isSelected(issueID: item.rawID),
-                        toggle: { _ = listing?.toggle(issueID: item.rawID) }
+                        toggle: {
+                            guard listing?.toggle(issueID: item.rawID) == true else { return }
+                            sensory.fire(.selection)
+                        }
                     )
                 }
                 if shown.isEmpty {
-                    Text(isFiltering ? "No matching issues" : "No open issues")
+                    Text("No open issues")
                         .foregroundStyle(Palette.mute)
                 }
                 if more {
@@ -209,7 +215,6 @@ struct WorkView: View {
     private func pullsSection(
         _ shownPulls: [PreparedPull],
         morePulls: Bool,
-        isFiltering: Bool,
         current: Listing
     ) -> some View {
         Section("Pull requests") {
@@ -220,11 +225,14 @@ struct WorkView: View {
                     subtitle: item.subtitle,
                     badges: item.badges,
                     isMarked: current.isSelected(pullID: item.rawID),
-                    toggle: { _ = listing?.toggle(pullID: item.rawID) }
+                    toggle: {
+                        guard listing?.toggle(pullID: item.rawID) == true else { return }
+                        sensory.fire(.selection)
+                    }
                 )
             }
             if shownPulls.isEmpty {
-                Text(isFiltering ? "No matching pull requests" : "No open pull requests")
+                Text("No open pull requests")
                     .foregroundStyle(Palette.mute)
             }
             if morePulls {
@@ -382,6 +390,5 @@ private struct Marking: View {
         }
         .accessibilitySelected(isMarked)
         .foregroundStyle(.primary)
-        .sensoryFeedback(.selection, trigger: isMarked)
     }
 }
