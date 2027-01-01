@@ -5,7 +5,7 @@ use std::thread;
 
 use luned::log;
 
-use crate::aloud::Speed;
+use crate::aloud::{Snippet, Speed};
 use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events, ToLoop};
@@ -96,10 +96,9 @@ impl Voice {
                     ended,
                 } = job;
                 let speaking = |segment: &str| {
-                    let _ = events.send(Event::VoiceSpeaking {
-                        number,
-                        text: segment.to_owned(),
-                    });
+                    if let Some(text) = Snippet::new(segment) {
+                        events.deliver(Event::VoiceSpeaking { number, text });
+                    }
                 };
                 let read = match &mut mouth {
                     Some(mouth) => mouth.read(&text, &quiet, || speed.factor(), speaking),

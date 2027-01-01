@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use libsonic::SonicStream;
 use ptts::checkpoint::read_config;
-use ptts::preprocess::Lang;
+use ptts::preprocess::{Lang, Normalize};
 use ptts::synth::{DeviceKind, Quant, Synth};
 use xn::threadpool::{PoolConfig, start_pool_with};
 
@@ -22,7 +22,7 @@ const AHEAD: Duration = Duration::from_millis(60);
 
 const TAIL: Duration = Duration::from_millis(200);
 
-const SEGMENT_CHARS_MAX: usize = 120;
+const SEGMENT_CHARS_TARGET: usize = 120;
 
 const CLOSING_DELIMITERS: [char; 6] = ['"', '\'', ')', ']', '”', '’'];
 
@@ -30,7 +30,7 @@ const SENTENCE_STOPS: [char; 3] = ['.', '!', '?'];
 
 const CLAUSE_STOPS: [char; 5] = [';', ':', ',', '—', '–'];
 
-const _: () = assert!(SEGMENT_CHARS_MAX > 0);
+const _: () = assert!(SEGMENT_CHARS_TARGET > 0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoiceFiles {
@@ -112,8 +112,8 @@ fn read(
     if quiet.cut.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let segments = segments(text);
-    if segments.is_empty() {
+    let mut prompts = prompts(text).peekable();
+    if prompts.peek().is_none() {
         return Ok(());
     }
     let synth = if let Some(synth) = loaded {
@@ -128,15 +128,12 @@ fn read(
         return Ok(());
     }
     let mut speaker = Speaker::open(rate, quiet.clone(), echo)?;
-    for segment in segments {
-        if quiet.cut.load(Ordering::Relaxed) || !quiet.ready() {
-            return Ok(());
-        }
+    for (segment, prompt) in prompts {
         if !speaker.wait(AHEAD)? {
             return Ok(());
         }
-        speaking(segment);
-        for samples in synth.stream(segment).map_err(failed)? {
+        let mut pending = Some(|| speaking(segment));
+        for samples in synth.stream(&prompt).map_err(failed)? {
             for block in samples
                 .map_err(failed)?
                 .chunks((rate / BLOCKS_PER_SECOND) as usize)
@@ -144,7 +141,9 @@ fn read(
                 if !speaker.wait(AHEAD)? {
                     return Ok(());
                 }
-                if !tempo.push(block, speed(), |pcm| speaker.play(pcm))? {
+                if !tempo.push(block, speed(), |pcm| {
+                    play_block(pcm, &mut pending, |samples| speaker.play(samples))
+                })? {
                     return Ok(());
                 }
             }
@@ -156,94 +155,77 @@ fn read(
     Ok(())
 }
 
-fn segments(text: &str) -> Vec<&str> {
-    segments_within(text, SEGMENT_CHARS_MAX)
+fn play_block(
+    samples: &[f32],
+    pending: &mut Option<impl FnOnce()>,
+    play: impl FnOnce(&[f32]) -> Result<bool, String>,
+) -> Result<bool, String> {
+    if samples.is_empty() {
+        return Ok(true);
+    }
+    if !play(samples)? {
+        return Ok(false);
+    }
+    if let Some(speaking) = pending.take() {
+        speaking();
+    }
+    Ok(true)
 }
 
-fn segments_within(text: &str, max_chars: usize) -> Vec<&str> {
-    assert!(max_chars > 0);
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let mut start = None;
-        let mut chars = line.char_indices().peekable();
-        while let Some((index, ch)) = chars.next() {
-            if ch.is_whitespace() {
-                continue;
-            }
-            let seg_start = *start.get_or_insert(index);
-            let mut end = index + ch.len_utf8();
-            if SENTENCE_STOPS.contains(&ch) {
-                while let Some(&(next_index, next_ch)) = chars.peek() {
-                    if SENTENCE_STOPS.contains(&next_ch) || CLOSING_DELIMITERS.contains(&next_ch) {
-                        end = next_index + next_ch.len_utf8();
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let boundary = chars
-                    .peek()
-                    .is_none_or(|&(_, next_ch)| next_ch.is_whitespace());
-                if boundary {
-                    let piece = line[seg_start..end].trim();
-                    if !piece.is_empty() {
-                        split_long_segment(piece, max_chars, &mut out);
-                    }
-                    start = None;
-                }
-            }
-        }
-        if let Some(seg_start) = start {
-            let piece = line[seg_start..].trim();
-            if !piece.is_empty() {
-                split_long_segment(piece, max_chars, &mut out);
-            }
-        }
-    }
-    out
+fn prompts(text: &str) -> impl Iterator<Item = (&str, String)> {
+    let normalize = Normalize::for_lang(Lang::En);
+    segments_within(text, SEGMENT_CHARS_TARGET).filter_map(move |segment| {
+        let prompt = normalize.apply(segment);
+        (!prompt.trim().is_empty()).then(|| (segment, prompt.into_owned()))
+    })
 }
 
-fn split_long_segment<'a>(mut rest: &'a str, max_chars: usize, out: &mut Vec<&'a str>) {
-    while !rest.is_empty() {
-        if rest.chars().count() <= max_chars {
-            out.push(rest);
-            return;
+fn segments_within(mut text: &str, target_chars: usize) -> impl Iterator<Item = &str> {
+    assert!(target_chars > 0);
+    std::iter::from_fn(move || {
+        text = text.trim_start();
+        if text.is_empty() {
+            return None;
         }
-        let limit = rest
-            .char_indices()
-            .nth(max_chars)
-            .map_or(rest.len(), |(index, _)| index);
-        let mut clause_split = None;
-        let mut word_split = None;
-        let mut chars = rest.char_indices().peekable();
-        while let Some((index, ch)) = chars.next() {
-            if index >= limit {
-                break;
+        let end = segment_end(text, target_chars);
+        assert!(end > 0);
+        let (segment, rest) = text.split_at(end);
+        assert!(rest.is_empty() || rest.starts_with(char::is_whitespace));
+        text = rest;
+        Some(segment)
+    })
+}
+
+fn segment_end(text: &str, target_chars: usize) -> usize {
+    assert_ne!(text, "");
+    assert!(!text.starts_with(char::is_whitespace));
+    let mut offset = 0;
+    let mut chars = 0;
+    let mut word_end = 0;
+    let mut clause_end = None;
+    for part in text.split_inclusive(char::is_whitespace) {
+        let word = part.trim_end();
+        if !word.is_empty() {
+            chars += word.chars().count();
+            if chars > target_chars && word_end > 0 {
+                return clause_end.unwrap_or(word_end);
             }
-            if ch.is_whitespace() {
-                continue;
+            word_end = offset + word.len();
+            let bare = word.trim_end_matches(CLOSING_DELIMITERS);
+            if chars > target_chars || bare.ends_with(SENTENCE_STOPS) {
+                return word_end;
             }
-            let end = index + ch.len_utf8();
-            let next_is_space = chars
-                .peek()
-                .is_none_or(|&(_, next_ch)| next_ch.is_whitespace());
-            if next_is_space && end <= limit {
-                word_split = Some(end);
-                let trimmed = rest[..end].trim_end_matches(CLOSING_DELIMITERS);
-                if trimmed.ends_with(CLAUSE_STOPS) {
-                    clause_split = Some(end);
-                }
+            if bare.ends_with(CLAUSE_STOPS) {
+                clause_end = Some(word_end);
             }
         }
-        let split = clause_split
-            .or(word_split)
-            .unwrap_or_else(|| rest.find(char::is_whitespace).unwrap_or(rest.len()));
-        let piece = rest[..split].trim();
-        if !piece.is_empty() {
-            out.push(piece);
+        if part.ends_with('\n') {
+            return word_end;
         }
-        rest = rest[split..].trim_start();
+        offset += part.len();
+        chars += 1;
     }
+    word_end
 }
 
 struct Tempo {
@@ -291,7 +273,7 @@ fn load(model: &VoiceFiles) -> Result<Synth, String> {
     );
     let unread = |error: ptts::Error| format!("the voice cannot be read in: {error}");
     let config = read_config(&model.config).map_err(unread)?;
-    let synth = Synth::builder(config, &model.weights, Lang::En)
+    let synth = Synth::builder(config, &model.weights, Normalize::OFF)
         .device(DeviceKind::Cpu)
         .quant(Quant::Q80)
         .tokenizer_file(&model.tokenizer)
@@ -394,6 +376,71 @@ mod tests {
         assert_eq!(spoken, Vec::<String>::new());
     }
 
+    fn segments(text: &str) -> Vec<&str> {
+        segments_within(text, SEGMENT_CHARS_TARGET).collect()
+    }
+
+    #[test]
+    fn only_the_first_accepted_audio_block_announces_a_segment() {
+        let calls = std::cell::Cell::new(0);
+        let mut pending = Some(|| calls.set(calls.get() + 1));
+        let block = &[0.5; 16];
+        assert!(play_block(&[], &mut pending, |_| panic!("no audio")).unwrap());
+        assert!(!play_block(block, &mut pending, |_| Ok(false)).unwrap());
+        let failed = Err("speaker failed".to_owned());
+        assert_eq!(play_block(block, &mut pending, |_| failed.clone()), failed);
+        assert_eq!(calls.get(), 0);
+        assert!(
+            play_block(block, &mut pending, |samples| {
+                assert_eq!(samples, block);
+                assert_eq!(calls.get(), 0);
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(play_block(block, &mut pending, |_| Ok(true)).unwrap());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn silent_segments_do_not_interrupt_the_reading() {
+        let text = "First.\n—\n[]\nNext.";
+        let spoken: Vec<_> = prompts(text).map(|(segment, _)| segment).collect();
+        assert_eq!(spoken, ["First.", "Next."]);
+        let mut mouth = Mouth::new(sample_files(), Echo::new());
+        assert_eq!(
+            mouth.read("  \n—\n[]", &Quiet::default(), || 1.0, |_| panic!("silent")),
+            Ok(())
+        );
+        assert!(mouth.loaded.is_none());
+    }
+
+    #[test]
+    fn splitting_a_long_reading_needs_no_segment_buffer() {
+        let text = "one two three four ".repeat(4096);
+        let (count, allocations) = crate::count_allocations(|| {
+            segments_within(&text, 18)
+                .inspect(|part| {
+                    assert_eq!(*part, "one two three four");
+                })
+                .count()
+        });
+        assert_eq!(count, 4096);
+        assert_eq!(allocations, 0);
+    }
+
+    #[test]
+    fn segment_boundaries_count_unicode_spaces_and_keep_attached_punctuation() {
+        let text = "  é,\u{2003}abc d\r\n“Why?!”   end.  ";
+        let parts: Vec<_> = segments_within(text, 6).collect();
+        assert_eq!(parts, ["é,", "abc d", "“Why?!”", "end."]);
+        assert_eq!(
+            segments("first  \r\n   second!\tlast"),
+            ["first", "second!", "last"]
+        );
+    }
+
     #[test]
     fn segments_splits_sentences_and_preserves_inline_dots() {
         let text = "First sentence. Second sentence! Third question? It took 1.5 hours to read lune.log. She said \"really?\" Yes.";
@@ -416,7 +463,7 @@ mod tests {
     fn segments_splits_long_sentences_on_clauses_then_words() {
         let clause_text = "First clause has several words, second clause continues on; third clause wraps up the thought";
         assert_eq!(
-            segments_within(clause_text, 40),
+            segments_within(clause_text, 40).collect::<Vec<_>>(),
             vec![
                 "First clause has several words,",
                 "second clause continues on;",
@@ -425,7 +472,7 @@ mod tests {
         );
 
         let unpunctuated = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
-        let chunks = segments_within(unpunctuated, 20);
+        let chunks: Vec<_> = segments_within(unpunctuated, 20).collect();
         assert!(chunks.len() >= 3);
         assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 20));
         assert_eq!(chunks.join(" "), unpunctuated);
@@ -433,11 +480,11 @@ mod tests {
 
     #[test]
     fn segments_handles_overlong_words_and_multibyte_chars() {
-        let long_word = "a".repeat(SEGMENT_CHARS_MAX + 25);
+        let long_word = "a".repeat(SEGMENT_CHARS_TARGET + 25);
         assert_eq!(segments(&long_word), vec![long_word.as_str()]);
 
         let utf8 = "café ".repeat(30);
-        let chunks = segments_within(utf8.trim(), 24);
+        let chunks: Vec<_> = segments_within(utf8.trim(), 24).collect();
         assert!(chunks.len() > 1);
         assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 24));
         assert_eq!(chunks.join(" "), utf8.trim());

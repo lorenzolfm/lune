@@ -546,7 +546,7 @@ pub enum Event {
     },
     VoiceSpeaking {
         number: u64,
-        text: String,
+        text: aloud::Snippet,
     },
     Voiced {
         number: u64,
@@ -10570,7 +10570,7 @@ impl App {
             Event::VoiceSpeaking { number, text } => self
                 .aloud
                 .as_mut()
-                .is_some_and(|aloud| aloud.speaking(number, &text)),
+                .is_some_and(|aloud| aloud.speaking(number, text)),
             Event::Voiced { number, ended } => {
                 if let Some(why) = self
                     .aloud
@@ -24495,6 +24495,36 @@ mod tests {
         let painted = painted_at(&app);
         app.draw_due(&mut terminal, painted + FRAME_INTERVAL)
             .unwrap();
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn aloud_progress_cannot_replace_or_revive_another_reading() {
+        let (mut app, _inbox, _state) = test_app(80, 20);
+        let quiet = app.aloud(voiced::VOICE.unwrap()).test_reading();
+        let now = Moment::now();
+        let progress = |number, text| Event::VoiceSpeaking {
+            number,
+            text: aloud::Snippet::new(text).unwrap(),
+        };
+        app.handle_at(progress(1, "First."), now);
+        app.handle_at(progress(1, "Second."), now);
+        app.handle_at(progress(2, "Other."), now);
+        assert!(matches!(
+            app.aloud_shown(),
+            Some(aloud::Shown::Reading { text, .. }) if text == "Second."
+        ));
+        assert!(!app.sync_aloud(), "the sidebar already has the segment");
+        app.handle_at(
+            Event::Voiced {
+                number: 1,
+                ended: Ok(()),
+            },
+            now,
+        );
+        assert!(quiet.cut.load(Ordering::Relaxed));
+        app.handle_at(progress(1, "Late."), now);
+        assert!(app.aloud_shown().is_none());
     }
 
     #[test]
