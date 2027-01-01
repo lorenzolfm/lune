@@ -150,7 +150,7 @@ struct NewAgentStateTests {
     }
 
     @Test func handoffStatusIsReadyWithItsDestinationAlsoWhileOffline() {
-        let key = FakeTerminalKey(machine: "vps", visitKey: "1-100")
+        let key = sampleTerminalKey(machine: "vps", id: 1, made: 100)
         let readyAgent = NewAgentHandoffStatus(
             destination: .agent(key),
             machine: "vps",
@@ -180,7 +180,7 @@ struct NewAgentStateTests {
     }
 
     @Test func handoffStatusSpeaksWaitingRefreshAndReadyWithoutDuplicatingReachability() {
-        let key = FakeTerminalKey(machine: "vps", visitKey: "1-200")
+        let key = sampleTerminalKey(machine: "vps", id: 1, made: 200)
         let agent = NewAgentHandoffStatus.ready(.agent(key))
         let terminal = NewAgentHandoffStatus.ready(
             .terminal(TerminalPlace(terminal: key, title: "shell")))
@@ -259,13 +259,13 @@ struct NewAgentLaunchOptionAndObservationTests {
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let terminal = FakeTerminalKey(machine: "vps", visitKey: "4-999")
+        let terminal = sampleTerminalKey(machine: "vps", id: 4, made: 999)
         let reachState = LockedBox<Reached>(.reached)
         let luned = Luned(
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(20),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { input in
                 let seen = !input.visits.listed().isEmpty
                 let agent = sampleAgent(
@@ -300,7 +300,7 @@ struct NewAgentLaunchOptionAndObservationTests {
         #expect(wakes.withLock { $0 } == 0)
 
         reachState.withLock { $0 = .unreached(why: Explained("offline"), since: nil) }
-        luned.saw(FakeTerminalKey(machine: "vps", visitKey: "4-1000"))
+        luned.saw(sampleTerminalKey(machine: "vps", id: 4, made: 1000))
         await luned.waitForGather()
         #expect(wakes.withLock { $0 } == 1)
         #expect(luned.machineReaches.first { $0.name == "vps" }?.isReached == false)
@@ -313,8 +313,8 @@ struct NewAgentLaunchOptionAndObservationTests {
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let finishedTerminal = FakeTerminalKey(machine: "vps", visitKey: "4-999")
-        let busyTerminal = FakeTerminalKey(machine: "vps", visitKey: "4-998")
+        let finishedTerminal = sampleTerminalKey(machine: "vps", id: 4, made: 999)
+        let busyTerminal = sampleTerminalKey(machine: "vps", id: 4, made: 998)
         let endedAt = Date(timeIntervalSince1970: 100)
         let persisted = LockedBox<[Visit]>([])
         let luned = Luned(
@@ -323,7 +323,7 @@ struct NewAgentLaunchOptionAndObservationTests {
                 delay: .milliseconds(400),
                 write: { visits in persisted.withLock { $0 = visits.listed() } }),
             gatherWindow: .milliseconds(20),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { input in
                 let seen = input.visits.listed().contains { $0.terminal == "4-999" }
                 return Model(

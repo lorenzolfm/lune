@@ -123,7 +123,9 @@ enum MountedAccessibility {
         let scene = try #require(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        let controller = UIHostingController(rootView: content)
+        let quarterPixel = 1 / (4 * window.traitCollection.displayScale)
+        let controller = UIHostingController(
+            rootView: content.offset(x: quarterPixel, y: quarterPixel))
         window.rootViewController = controller
         window.isHidden = false
         window.layoutIfNeeded()

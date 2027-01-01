@@ -55,7 +55,7 @@ struct PairingTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { _ in nil },
             startWatch: { _, _ in }
         )
@@ -89,7 +89,7 @@ struct PairingTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { _ in nil },
             startWatch: { _, _ in }
         )
@@ -116,7 +116,7 @@ struct PairingTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { _ in nil },
             startWatch: { _, _ in }
         )
@@ -145,7 +145,7 @@ struct PairingTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { _ in nil },
             startWatch: { _, _ in }
         )

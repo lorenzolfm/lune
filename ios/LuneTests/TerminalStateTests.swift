@@ -240,7 +240,8 @@ extension TerminalStateTests {
             #expect(
                 retry.run(viewing: viewing, seeing: ended, isShowing: false, hasRoute: true)
                     == .scheduled(attempt: index, opens: opens, delay: delay))
-            #expect(retry.recordAttempt())
+            let isRecorded = retry.recordAttempt()
+            #expect(isRecorded)
         }
 
         #expect(retry.attempts == retry.maxAttempts)
@@ -249,14 +250,16 @@ extension TerminalStateTests {
             retry.run(
                 viewing: .running(opens: 99), seeing: ended, isShowing: false, hasRoute: true)
                 == .idle)
-        #expect(!retry.recordAttempt())
+        let isRecordedPastLimit = retry.recordAttempt()
+        #expect(!isRecordedPastLimit)
     }
 
     @Test func autoRetryResumesAfterResetAndRespectsActivityRouteAndInFlightShow() {
         var retry = TerminalAutoRetry()
         let ended = Seeing.ended("timeout", last: nil)
         for _ in 0..<retry.maxAttempts {
-            #expect(retry.recordAttempt())
+            let isRecorded = retry.recordAttempt()
+            #expect(isRecorded)
         }
         #expect(!retry.canRetry)
         #expect(

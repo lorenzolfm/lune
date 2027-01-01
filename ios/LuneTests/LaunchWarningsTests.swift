@@ -36,8 +36,10 @@ struct LaunchWarningsTests {
             machine: "mac", pid: 20, number: 1, text: "mcp skipped")
         var dismissals = LaunchWarningDismissals()
 
-        #expect(dismissals.dismiss(warning.identity))
-        #expect(!dismissals.dismiss(warning.identity))
+        let dismissesOnce = dismissals.dismiss(warning.identity)
+        let dismissesTwice = dismissals.dismiss(warning.identity)
+        #expect(dismissesOnce)
+        #expect(!dismissesTwice)
     }
 
     @Test func reconcilePrunesExpiredWarningsOnlyWhenMachineIsReached() {

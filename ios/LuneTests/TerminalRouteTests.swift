@@ -29,9 +29,9 @@ struct TerminalRouteTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(write: { _ in }),
             gatherWindow: .milliseconds(1),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { _ in next.withLock { $0 } })
-        let terminal = FakeTerminalKey(machine: "vps", visitKey: "4-999")
+        let terminal = sampleTerminalKey(machine: "vps", id: 4, made: 999)
         func gather(_ told: Model) async {
             next.withLock { $0 = told }
             luned.saw(terminal)

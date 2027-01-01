@@ -71,8 +71,8 @@ private func unvariedFields<Value>(of base: Value, across variants: [Value]) -> 
 
 private func foundVariants(of base: LuneView) -> [LuneView] {
     let founds: [Found] = [
-        .key(key: FakeTerminalKey(machine: "mac", visitKey: "1-200")),
-        .key(key: FakeTerminalKey(machine: "linux", visitKey: "1-100")),
+        .key(key: sampleTerminalKey(machine: "mac", id: 1, made: 200)),
+        .key(key: sampleTerminalKey(machine: "linux", id: 1, made: 100)),
         .lost,
         .looking,
         .sleeping(harness: .claudeCode),
@@ -132,7 +132,7 @@ private func modelWithoutOrchestrators(from base: ViewEqualityBase) -> Model {
 
 func makeViewEqualityDiffFixtures() -> ViewEqualityDiffFixtures {
     let view = sampleView(
-        id: 1, found: .key(key: FakeTerminalKey(machine: "mac", visitKey: "1-100")))
+        id: 1, found: .key(key: sampleTerminalKey(machine: "mac", id: 1, made: 100)))
     let base = ViewEqualityBase(
         view: view,
         worktree: sampleWorktree(id: 10, name: "wt", views: [view]),

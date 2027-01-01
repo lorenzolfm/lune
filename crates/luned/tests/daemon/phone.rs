@@ -885,8 +885,8 @@ fn the_phone_asks_in_turns_and_tackles_what_it_marked() {
     );
 
     let these = Marked {
-        issues: vec![lune_phone::IssueNumber::of(7).unwrap()],
-        pulls: vec![lune_phone::PullNumber::of(12).unwrap()],
+        issues: vec![lune_phone::issue_number_from_raw(7).unwrap()],
+        pulls: vec![lune_phone::pull_number_from_raw(12).unwrap()],
     };
     let tackled = phone
         .core

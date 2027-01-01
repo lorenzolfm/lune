@@ -227,7 +227,7 @@ struct PairingAnnouncementTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { _ in nil },
             startWatch: { _, _ in }
         )
@@ -305,7 +305,8 @@ struct QRScannerAnnouncementTests {
             ]
         )
 
-        #expect(state.markUnavailable(startFailed))
+        let marksFailedStart = state.markUnavailable(startFailed)
+        #expect(marksFailedStart)
         sync(state, tracker: tracker, surface: scanner, in: bus)
         #expect(posted.last == Spoken.cameraUnavailable(startFailed))
 
@@ -313,7 +314,8 @@ struct QRScannerAnnouncementTests {
         sync(state, tracker: tracker, surface: scanner, in: bus)
         let link = try #require(PairingLink(code: "lune://pair?host=desktop&token=tok"))
         #expect(state.receive(payload: "lune://pair?host=desktop&token=tok") == .accepted(link))
-        #expect(!state.markUnavailable(.cameraRestricted))
+        let marksAfterAccepting = state.markUnavailable(.cameraRestricted)
+        #expect(!marksAfterAccepting)
         sync(state, tracker: tracker, surface: scanner, in: bus)
         #expect(posted.count == 3)
     }

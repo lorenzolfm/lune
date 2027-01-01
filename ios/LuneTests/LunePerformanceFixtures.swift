@@ -3,59 +3,37 @@ import LunePhone
 
 @testable import Lune
 
-nonisolated final class FakeTerminalKey: TerminalKey, @unchecked Sendable {
-    private let hostName: String
-    private let keyValue: String
+nonisolated func sampleTerminalKey(machine: String, id: UInt32, made: UInt64) -> TerminalKey {
+    guard let key = terminalKeyFromParts(machine: machine, id: id, madeNanos: made) else {
+        preconditionFailure("a terminal key needs a machine name and a nonzero id")
+    }
+    return key
+}
+
+nonisolated final class CountingTerminalKey: TerminalKey, @unchecked Sendable {
     private let machineCallCount = LockedBox<Int>(0)
     private let visitKeyCallCount = LockedBox<Int>(0)
 
     var machineCalls: Int { machineCallCount.withLock { $0 } }
     var visitKeyCalls: Int { visitKeyCallCount.withLock { $0 } }
 
-    init(machine: String, visitKey: String) {
-        self.hostName = machine
-        self.keyValue = visitKey
-        super.init(noHandle: .init())
+    init(machine: String, id: UInt32, made: UInt64) {
+        let key = sampleTerminalKey(machine: machine, id: id, made: made)
+        super.init(unsafeFromHandle: key.uniffiCloneHandle())
     }
 
     required init(unsafeFromHandle handle: UInt64) {
-        self.hostName = ""
-        self.keyValue = ""
         super.init(unsafeFromHandle: handle)
     }
 
     override func machine() -> String {
         machineCallCount.withLock { $0 += 1 }
-        return hostName
+        return super.machine()
     }
 
     override func visitKey() -> String {
         visitKeyCallCount.withLock { $0 += 1 }
-        return keyValue
-    }
-}
-
-nonisolated final class FakeVisits: Visits, @unchecked Sendable {
-    private let items: [Visit]
-
-    init(items: [Visit] = []) {
-        self.items = items
-        super.init(noHandle: .init())
-    }
-
-    required init(unsafeFromHandle handle: UInt64) {
-        self.items = []
-        super.init(unsafeFromHandle: handle)
-    }
-
-    override func listed() -> [Visit] { items }
-
-    override func noted(terminal: TerminalKey, at seenAt: Date) -> Visits {
-        var next = items.filter {
-            $0.machine != terminal.machine() || $0.terminal != terminal.visitKey()
-        }
-        next.append(Visit(machine: terminal.machine(), terminal: terminal.visitKey(), at: seenAt))
-        return FakeVisits(items: next)
+        return super.visitKey()
     }
 }
 
@@ -244,19 +222,19 @@ nonisolated func sampleMachine(
 
 nonisolated struct LookupParityFixture: Sendable {
     let model: Model
-    let dupKeyA: FakeTerminalKey
-    let dupKeyB: FakeTerminalKey
-    let unseatedKey: FakeTerminalKey
-    let otherKey: FakeTerminalKey
-    let missingKey: FakeTerminalKey
+    let dupKeyA: TerminalKey
+    let dupKeyB: TerminalKey
+    let unseatedKey: TerminalKey
+    let otherKey: TerminalKey
+    let missingKey: TerminalKey
 }
 
 nonisolated func makeLookupParityFixture() -> LookupParityFixture {
-    let dupKeyA = FakeTerminalKey(machine: "mac", visitKey: "1-10")
-    let dupKeyB = FakeTerminalKey(machine: "mac", visitKey: "1-10")
-    let unseatedKey = FakeTerminalKey(machine: "mac", visitKey: "2-20")
-    let otherKey = FakeTerminalKey(machine: "mac", visitKey: "3-30")
-    let missingKey = FakeTerminalKey(machine: "mac", visitKey: "9-99")
+    let dupKeyA = sampleTerminalKey(machine: "mac", id: 1, made: 10)
+    let dupKeyB = sampleTerminalKey(machine: "mac", id: 1, made: 10)
+    let unseatedKey = sampleTerminalKey(machine: "mac", id: 2, made: 20)
+    let otherKey = sampleTerminalKey(machine: "mac", id: 3, made: 30)
+    let missingKey = sampleTerminalKey(machine: "mac", id: 9, made: 99)
     let model = Model(
         machines: [
             sampleMachine(
@@ -300,16 +278,16 @@ nonisolated func makeLookupParityFixture() -> LookupParityFixture {
 
 nonisolated struct MultiWorktreeFixture: Sendable {
     let model: Model
-    let terminals: [FakeTerminalKey]
-    let orchestratorTerminals: [FakeTerminalKey]
+    let terminals: [CountingTerminalKey]
+    let orchestratorTerminals: [CountingTerminalKey]
     let worktreeTargets: [(machine: String, id: UInt64)]
 }
 
 nonisolated private struct BuiltMultiWorktreeProject {
     let project: Project
     let inbox: [Agent]
-    let terminals: [FakeTerminalKey]
-    let orchestrator: FakeTerminalKey
+    let terminals: [CountingTerminalKey]
+    let orchestrator: CountingTerminalKey
     let targets: [(machine: String, id: UInt64)]
 }
 
@@ -321,12 +299,13 @@ nonisolated private func makeMultiWorktreeProject(
 ) -> BuiltMultiWorktreeProject {
     var worktrees: [Worktree] = []
     var inbox: [Agent] = []
-    var terminals: [FakeTerminalKey] = []
+    var terminals: [CountingTerminalKey] = []
     var targets: [(machine: String, id: UInt64)] = []
     for worktreeIndex in 0..<worktreesPerProject {
         let worktreeID = nextID
         nextID += 1
-        let terminal = FakeTerminalKey(machine: machineName, visitKey: "\(worktreeID)-1000")
+        let terminal = CountingTerminalKey(
+            machine: machineName, id: UInt32(worktreeID), made: 1000)
         terminals.append(terminal)
         targets.append((machineName, worktreeID))
         let view = sampleView(id: worktreeID, found: .key(key: terminal))
@@ -338,7 +317,8 @@ nonisolated private func makeMultiWorktreeProject(
                 machine: machineName, pid: UInt32(worktreeID), terminal: terminal,
                 name: "agent-\(worktreeID)"))
     }
-    let orchKey = FakeTerminalKey(machine: machineName, visitKey: "po-\(projectIndex)")
+    let orchKey = CountingTerminalKey(
+        machine: machineName, id: UInt32(projectIndex + 1), made: 2000)
     let projectOrch = samplePinnedOrchestrator(
         projectID: UInt64(projectIndex + 1),
         worktree: UInt64(projectIndex + 1),
@@ -360,8 +340,8 @@ nonisolated func makeMultiWorktreeFixture(
 ) -> MultiWorktreeFixture {
     var machines: [Machine] = []
     var inbox: [Agent] = []
-    var terminals: [FakeTerminalKey] = []
-    var orchestratorTerminals: [FakeTerminalKey] = []
+    var terminals: [CountingTerminalKey] = []
+    var orchestratorTerminals: [CountingTerminalKey] = []
     var worktreeTargets: [(machine: String, id: UInt64)] = []
     var nextID: UInt64 = 1
 
@@ -380,7 +360,8 @@ nonisolated func makeMultiWorktreeFixture(
             orchestratorTerminals.append(built.orchestrator)
             worktreeTargets.append(contentsOf: built.targets)
         }
-        let mainOrchKey = FakeTerminalKey(machine: machineName, visitKey: "mo-\(machineIndex)")
+        let mainOrchKey = CountingTerminalKey(
+            machine: machineName, id: UInt32(machineIndex + 1), made: 3000)
         orchestratorTerminals.append(mainOrchKey)
         let mainOrch = samplePinnedOrchestrator(
             projectID: 1,

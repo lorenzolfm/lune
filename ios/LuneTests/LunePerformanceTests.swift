@@ -96,7 +96,7 @@ struct LunePerformanceTests {
     }
 
     @Test func inboxRowIdentitiesAndModelEqualityHandleVolatileMutations() {
-        let terminalA = FakeTerminalKey(machine: "mac", visitKey: "7-12345")
+        let terminalA = sampleTerminalKey(machine: "mac", id: 7, made: 12345)
         let agentA = sampleAgent(
             pid: 100,
             sessionCostMicroUsd: 1000,
@@ -152,7 +152,7 @@ struct LunePerformanceTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(30),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { input in
                 let seen = !input.visits.listed().isEmpty
                 let agent = sampleAgent(
@@ -173,7 +173,7 @@ struct LunePerformanceTests {
 
     @Test func sawDoesNotChangeAgentScreenRequestOrTriggerDuplicateWaitingRPC() async {
         await withIsolatedDefaults { defaults in
-            let terminal = FakeTerminalKey(machine: "mac", visitKey: "4-999")
+            let terminal = sampleTerminalKey(machine: "mac", id: 4, made: 999)
             let luned = makeSawTestLuned(defaults: defaults, terminal: terminal)
 
             _ = try? luned.add("mac")
@@ -215,7 +215,7 @@ struct LunePerformanceTests {
 
     @Test func sawDebouncesVisitsWritesAndUnwatchFlushesPendingWrites() async {
         await withIsolatedDefaults { defaults in
-            let terminal = FakeTerminalKey(machine: "mac", visitKey: "4-999")
+            let terminal = sampleTerminalKey(machine: "mac", id: 4, made: 999)
             let writeCount = LockedBox<Int>(0)
             let persistedKeys = LockedBox<[String]>([])
             let persistence = VisitsPersistence(
@@ -228,7 +228,7 @@ struct LunePerformanceTests {
                 defaults: defaults,
                 visitsPersistence: persistence,
                 gatherWindow: .milliseconds(30),
-                initialVisits: FakeVisits(),
+                initialVisits: Visits.kept(visits: []),
                 gatherCompute: { _ in
                     Model(machines: [], inbox: [], flows: [], needs: [], subscriptions: [])
                 })
@@ -253,7 +253,7 @@ extension LunePerformanceTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(20),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { _ in model })
         _ = try? luned.add("mac")
         await luned.waitForGather()
@@ -261,7 +261,7 @@ extension LunePerformanceTests {
     }
 
     @Test func aTerminalIsReadOnceAndNotAtAllAgainstItself() {
-        let terminal = FakeTerminalKey(machine: "mac", visitKey: "1-100")
+        let terminal = CountingTerminalKey(machine: "mac", id: 1, made: 100)
         let view = sampleView(id: 1, found: .key(key: terminal))
         let orch = samplePinnedOrchestrator(view: view)
         let folderProject = sampleProject(
@@ -284,7 +284,7 @@ extension LunePerformanceTests {
         #expect(terminal.machineCalls == 0)
         #expect(terminal.visitKeyCalls == 0)
 
-        let named = TerminalID(FakeTerminalKey(machine: "mac", visitKey: "1-100"))
+        let named = TerminalID(sampleTerminalKey(machine: "mac", id: 1, made: 100))
         #expect(terminal.terminalID == named)
         #expect(terminal.terminalID == named)
         #expect(terminal.machineCalls == 1)
@@ -312,16 +312,16 @@ extension LunePerformanceTests {
     }
 
     @Test func terminalsInDifferentObjectsCompareByWhatTheyName() {
-        func model(_ visitKey: String?) -> Model {
-            let terminal = visitKey.map { FakeTerminalKey(machine: "mac", visitKey: $0) }
+        func model(made: UInt64?) -> Model {
+            let terminal = made.map { sampleTerminalKey(machine: "mac", id: 1, made: $0) }
             return Model(
                 machines: [], inbox: [sampleAgent(terminal: terminal)], flows: [], needs: [],
                 subscriptions: [])
         }
-        #expect(sameModel(model("1-100"), model("1-100")))
-        #expect(!sameModel(model("1-100"), model("1-200")))
-        #expect(!sameModel(model("1-100"), model(nil)))
-        #expect(sameModel(model(nil), model(nil)))
+        #expect(sameModel(model(made: 100), model(made: 100)))
+        #expect(!sameModel(model(made: 100), model(made: 200)))
+        #expect(!sameModel(model(made: 100), model(made: nil)))
+        #expect(sameModel(model(made: nil), model(made: nil)))
     }
 
     @Test func lookupsFindTheFirstMatchAndNothingOnceTheModelIsGone() async {
@@ -374,7 +374,7 @@ extension LunePerformanceTests {
 
     @Test func aNewModelWakesWhoeverLookedUpAnAgent() async {
         await withIsolatedDefaults { defaults in
-            let terminal = FakeTerminalKey(machine: "mac", visitKey: "4-999")
+            let terminal = sampleTerminalKey(machine: "mac", id: 4, made: 999)
             let luned = makeSawTestLuned(defaults: defaults, terminal: terminal)
             _ = try? luned.add("mac")
             await luned.waitForGather()

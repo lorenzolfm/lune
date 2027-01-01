@@ -187,7 +187,7 @@ struct MachineViewPresentationTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { input in
                 Model(
                     machines: input.watched.map { emptyMachine($0.luned, reached: $0.reached) },
