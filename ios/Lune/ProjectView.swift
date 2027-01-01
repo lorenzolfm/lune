@@ -103,15 +103,7 @@ struct ProjectView: View {
                     }
                 }
             } else {
-                Section {
-                    let unavailable = copyText(key: .projectUnavailable)
-                    ContentUnavailableView(
-                        unavailable.summary,
-                        systemImage: "folder.badge.questionmark",
-                        description: Text(
-                            "Lune can’t find this project on \(seat.machine). \(unavailable.hint)")
-                    )
-                }
+                unavailableSection(machine: machine)
             }
         }
         .refreshable { await luned.refresh() }
@@ -176,12 +168,35 @@ struct ProjectView: View {
         }
         .actionFailureAlert($failed)
         .sensoryCue(sensory)
-        .announce(Self.statusAnnouncement(for: project), surface: surface)
+        .announce(Self.statusAnnouncement(for: project, machine: machine), surface: surface)
         .announceOfflineMachines(machine.map { [$0] } ?? [], surface: surface)
     }
 }
 
 extension ProjectView {
+    @ViewBuilder
+    private func unavailableSection(machine: Machine?) -> some View {
+        let state = ProjectUnavailableState.resolve(machine: machine)
+        switch state {
+        case .listingFailed(let why):
+            if let machine {
+                Section {
+                    ListingRetryNotice(why: why, machine: machine, kind: .projects)
+                }
+            }
+        case .offline:
+            EmptyView()
+        case .projectListUnavailable, .projectUnavailable, .machineUnavailable:
+            if let content = state.noticeContent(machineName: seat.machine),
+                let target = state.refreshTarget(machine: machine)
+            {
+                Section {
+                    ProjectUnavailableNotice(content: content, target: target)
+                }
+            }
+        }
+    }
+
     private func ask(in worktree: Worktree) {
         assert(!seat.machine.isEmpty, "project seat machine must not be empty")
         assert(!worktree.folder.isEmpty, "worktree folder must not be empty")
@@ -319,11 +334,11 @@ extension ProjectView {
         !project.missing
     }
 
-    static func statusAnnouncement(for project: Project?) -> Spoken? {
-        guard let project else {
-            return Spoken(copyText(key: .projectUnavailable).summary, .high)
+    static func statusAnnouncement(for project: Project?, machine: Machine?) -> Spoken? {
+        if let project {
+            return project.holds.unlisted.map(Spoken.error)
         }
-        return project.holds.unlisted.map(Spoken.error)
+        return ProjectUnavailableState.resolve(machine: machine).statusAnnouncement
     }
 
     static func emptyState(for project: Project, reached: Bool) -> ProjectEmptyState? {

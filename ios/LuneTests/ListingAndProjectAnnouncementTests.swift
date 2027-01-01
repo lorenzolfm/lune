@@ -135,6 +135,23 @@ struct ListingAndProjectAnnouncementTests {
 
     @Test func projectViewStatusMapsUnavailableUnlistedAndHealthyProjects() {
         let unavailable = copyText(key: .projectUnavailable)
+        let reachedKept = makeMachine("mac", held: .kept(projects: []))
+        let reachedUntold = makeMachine("mac", held: .untold)
+        let reachedUnkept = makeMachine("mac", held: .unkept(why: "connection refused"))
+        let offlineUnkept = makeMachine(
+            "mac",
+            reached: .unreached(why: Explained("offline"), since: nil),
+            held: .unkept(why: "connection refused"))
+        let offlineUntold = makeMachine(
+            "mac",
+            reached: .unreached(why: Explained("offline"), since: nil),
+            held: .untold)
+        let offlineKept = makeMachine(
+            "mac",
+            reached: .unreached(why: Explained("offline"), since: nil),
+            held: .kept(projects: []))
+        let reachingUntold = makeMachine("mac", reached: .reaching, held: .untold)
+        let reachingKept = makeMachine("mac", reached: .reaching, held: .kept(projects: []))
         let unlistedProject = makeProject(
             id: 1, name: "lune",
             holds: .clone(worktrees: [], unopened: .unlisted(why: "git worktree list failed")))
@@ -145,16 +162,32 @@ struct ListingAndProjectAnnouncementTests {
             folderWorktree: sampleWorktree(id: 10, name: "notes", views: []))
 
         #expect(
-            ProjectView.statusAnnouncement(for: nil)
+            ProjectView.statusAnnouncement(for: nil, machine: nil)
                 == Spoken(unavailable.summary, .high))
         #expect(
-            ProjectView.statusAnnouncement(for: unlistedProject)
+            ProjectView.statusAnnouncement(for: nil, machine: reachedKept)
+                == Spoken(unavailable.summary, .high))
+        #expect(
+            ProjectView.statusAnnouncement(for: nil, machine: reachedUntold)
+                == Spoken("Project list unavailable", .high))
+        #expect(
+            ProjectView.statusAnnouncement(for: nil, machine: reachedUnkept)
+                == Spoken.error("connection refused"))
+        #expect(
+            ProjectView.statusAnnouncement(for: nil, machine: offlineUnkept)
+                == Spoken.error("connection refused"))
+        #expect(ProjectView.statusAnnouncement(for: nil, machine: offlineUntold) == nil)
+        #expect(ProjectView.statusAnnouncement(for: nil, machine: offlineKept) == nil)
+        #expect(ProjectView.statusAnnouncement(for: nil, machine: reachingUntold) == nil)
+        #expect(ProjectView.statusAnnouncement(for: nil, machine: reachingKept) == nil)
+        #expect(
+            ProjectView.statusAnnouncement(for: unlistedProject, machine: reachedKept)
                 == Spoken.error("git worktree list failed"))
         #expect(
-            ProjectView.statusAnnouncement(for: untoldProject)
+            ProjectView.statusAnnouncement(for: untoldProject, machine: reachedKept)
                 == Spoken.error(copyText(key: .worktreesUnavailable).message))
-        #expect(ProjectView.statusAnnouncement(for: listedProject) == nil)
-        #expect(ProjectView.statusAnnouncement(for: folderProject) == nil)
+        #expect(ProjectView.statusAnnouncement(for: listedProject, machine: reachedKept) == nil)
+        #expect(ProjectView.statusAnnouncement(for: folderProject, machine: reachedKept) == nil)
     }
 
     @Test func repeatedRetryFailureOutcomesDeliverEveryTimeThroughAnnouncementBus() throws {
