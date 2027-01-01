@@ -2753,6 +2753,62 @@ mod tests {
     }
 
     #[test]
+    fn docked_ask_keeps_primary_actions_as_the_footer_narrows() {
+        let mut home = home();
+        home.listed(Ok(listed()), Instant::now());
+        let ask = home.ask_numbered(ask::AskId::of(1)).unwrap();
+        let turn = ask.in_a_turn(Harness::ClaudeCode, None);
+        let reply = "A line of the reply.\n".repeat(12);
+        assert_eq!(
+            ask.heard(turn, ask::Heard::Step(luned::asks::Step::Said(reply))),
+            None
+        );
+        let footer = |home: &mut Home, width, focus| {
+            let area = Rect::new(0, 0, width, 16);
+            let mut buffer = Buffer::empty(area);
+            home.draw(&mut buffer, area, focus, SystemTime::UNIX_EPOCH, true);
+            let row: String = (0..width)
+                .map(|x| buffer[(x, area.bottom() - 2)].symbol())
+                .collect();
+            assert!(!row.contains('/'), "{row}");
+            row
+        };
+
+        for width in [48, 88, 168] {
+            let row = footer(&mut home, width, Focus::Insert);
+            assert!(row.contains("Queue"), "{row}");
+            assert!(row.contains("Stop"), "{row}");
+            assert!(row.contains("Mark"), "{row}");
+            assert_eq!(row.contains("Copy"), width >= 88, "{row}");
+            assert_eq!(row.contains("Read aloud"), width >= 88, "{row}");
+            assert_eq!(row.contains("Move"), width >= 88, "{row}");
+            assert_eq!(row.contains("Scroll"), width == 168, "{row}");
+        }
+
+        let ask = home.ask_numbered(ask::AskId::of(1)).unwrap();
+        assert_eq!(ask.heard(turn, ask::Heard::Ended(Ok(()))), None);
+        for width in [48, 88, 168] {
+            let row = footer(&mut home, width, Focus::Insert);
+            assert!(row.contains("Send"), "{row}");
+            assert!(row.contains("Copy"), "{row}");
+            assert!(!row.contains("Stop"), "{row}");
+            assert!(!row.contains("Queue"), "{row}");
+        }
+        for (shortcuts, binding) in [
+            (SingleKeyShortcuts::Enabled, "<i>"),
+            (SingleKeyShortcuts::Alt, "<Alt i>"),
+            (SingleKeyShortcuts::Disabled, "<ENTER>"),
+        ] {
+            let row = footer(&mut home, 48, Focus::Normal(shortcuts));
+            assert!(row.contains(binding), "{row}");
+            assert!(row.contains("Insert"), "{row}");
+            assert!(row.contains("Menu"), "{row}");
+            assert!(row.contains("Copy"), "{row}");
+            assert!(!row.contains("Read aloud"), "{row}");
+        }
+    }
+
+    #[test]
     fn docked_ask_offers_read_aloud_when_focused_and_readable_and_clicks_it() {
         use crossterm::event::{MouseButton, MouseEventKind};
 
