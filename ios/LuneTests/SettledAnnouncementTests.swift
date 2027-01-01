@@ -22,7 +22,7 @@ struct SettledAnnouncementTests {
         await Task.yield()
         #expect(posted.isEmpty)
 
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [loading.spoken])
     }
@@ -41,14 +41,14 @@ struct SettledAnnouncementTests {
         tracker.sync(loading, isActive: true, surface: agent, in: bus)
         await Task.yield()
         bus.uncover(sheet)
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted.isEmpty)
 
         bus.close(sheet)
         tracker.sync(loading, isActive: true, surface: agent, in: bus)
         await Task.yield()
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [loading.spoken])
     }
@@ -66,13 +66,13 @@ struct SettledAnnouncementTests {
         tracker.sync(loading, isActive: true, surface: surface, in: bus)
         await Task.yield()
         tracker.reset(in: bus)
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted.isEmpty)
 
         tracker.sync(loading, isActive: true, surface: surface, in: bus)
         await Task.yield()
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [loading.spoken])
     }
@@ -96,7 +96,7 @@ struct SettledAnnouncementTests {
             isActive: true, surface: surface, in: bus)
         #expect(posted == [spoken])
 
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [spoken])
     }
@@ -113,7 +113,7 @@ struct SettledAnnouncementTests {
         bus.uncover(surface)
         tracker.sync(loading, isActive: true, surface: surface, in: bus)
         await Task.yield()
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [loading.spoken])
 
@@ -123,7 +123,7 @@ struct SettledAnnouncementTests {
         tracker.sync(nil, isActive: true, surface: surface, in: bus)
         tracker.sync(loading, isActive: true, surface: surface, in: bus)
         await Task.yield()
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [loading.spoken, loading.spoken])
     }
@@ -142,7 +142,7 @@ struct SettledAnnouncementTests {
         bus.post(frontSpoken, settles: AnnouncementBus.busySettle, on: front)
         await Task.yield()
         bus.post(Spoken("Hidden error", .high), on: back)
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [frontSpoken])
     }
@@ -214,7 +214,7 @@ struct SettledAnnouncementTests {
         let reachabilityAlert = try #require(
             AwayMachine.transition(from: nil, to: offlineAway, activeHost: "mac"))
         bus.post(reachabilityAlert, on: surface)
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [reachabilityAlert])
         #expect(bus.cue.spoken == reachabilityAlert)
@@ -236,7 +236,7 @@ struct SettledAnnouncementTests {
         for spoken in pairedNews {
             bus.post(spoken, on: surface)
         }
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
 
         let linuxOffline = Spoken("linux is offline", .high)
@@ -265,14 +265,14 @@ struct SettledAnnouncementTests {
 
         bus.uncover(sheet)
         statusTracker.sync(closedStatus, isActive: true, surface: terminal, in: bus)
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted.isEmpty)
 
         bus.close(sheet)
         scrollbackTracker.sync(scrollbackNotice, isActive: true, surface: terminal, in: bus)
         await Task.yield()
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         statusTracker.sync(closedStatus, isActive: true, surface: terminal, in: bus)
         #expect(posted == [scrolled, closedStatus.spoken])
@@ -302,50 +302,5 @@ private final class ImmediateOvernightFetcher: OvernightQueueFetching {
 
     func overnightQueue(on _: String) async throws -> OvernightQueue? {
         try nextResult.get()
-    }
-}
-
-@MainActor
-final class TestSleeps {
-    private typealias Waiter = CheckedContinuation<Void, Error>
-
-    private struct Entry {
-        let id: UInt64
-        let continuation: Waiter
-    }
-
-    private var entries: [Entry] = []
-    private var nextID: UInt64 = 0
-
-    func wait(for _: Duration) async throws {
-        try Task.checkCancellation()
-        nextID &+= 1
-        let id = nextID
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: Waiter) in
-                if Task.isCancelled {
-                    continuation.resume(throwing: CancellationError())
-                } else {
-                    entries.append(Entry(id: id, continuation: continuation))
-                }
-            }
-        } onCancel: {
-            Task { @MainActor in
-                self.cancel(id: id)
-            }
-        }
-    }
-
-    func resumeAll() {
-        let pending = entries
-        entries.removeAll()
-        for entry in pending {
-            entry.continuation.resume()
-        }
-    }
-
-    private func cancel(id: UInt64) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries.remove(at: index).continuation.resume(throwing: CancellationError())
     }
 }

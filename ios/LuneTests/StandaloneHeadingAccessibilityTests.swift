@@ -162,7 +162,7 @@ struct StandaloneHeadingAccessibilityTests {
             defaults: defaults,
             visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
             gatherWindow: .milliseconds(10),
-            initialVisits: FakeVisits(),
+            initialVisits: Visits.kept(visits: []),
             gatherCompute: { _ in nil })
         assert(luned.reaches.isEmpty)
         assert(!luned.hasModel)

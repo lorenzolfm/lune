@@ -44,6 +44,24 @@ let
     '';
   };
 
+  findRuntime = ''
+    runtime() {
+      local sdk id
+      sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+      id="$(xcrun simctl list runtimes --json | jq --raw-output \
+        --arg version "$sdk" --arg type ${deviceType} '
+          [.runtimes[]
+            | select(.platform == "iOS" and .version == $version and .isAvailable)
+            | select(any(.supportedDeviceTypes[]; .identifier == $type))
+          ][0].identifier // empty')"
+      if [ -z "$id" ]; then
+        echo "dev ios: no iOS $sdk simulator runtime runs ${deviceType}: install one with xcodebuild -downloadPlatform iOS" >&2
+        exit 2
+      fi
+      printf '%s\n' "$id"
+    }
+  '';
+
   checkoutSimulator = pkgs.writeShellApplication {
     name = "checkout-simulator";
     runtimeInputs = [
@@ -54,21 +72,7 @@ let
     text = ''
       name="lune $(basename "$PWD") $(printf '%s' "$PWD" | cksum | cut -d ' ' -f 1)"
 
-      runtime() {
-        local sdk id
-        sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
-        id="$(xcrun simctl list runtimes --json | jq --raw-output \
-          --arg version "$sdk" --arg type ${deviceType} '
-            [.runtimes[]
-              | select(.platform == "iOS" and .version == $version and .isAvailable)
-              | select(any(.supportedDeviceTypes[]; .identifier == $type))
-            ][0].identifier // empty')"
-        if [ -z "$id" ]; then
-          echo "dev ios: no iOS $sdk simulator runtime runs ${deviceType}: install one with xcodebuild -downloadPlatform iOS" >&2
-          exit 2
-        fi
-        printf '%s\n' "$id"
-      }
+      ${findRuntime}
 
       found() {
         xcrun simctl list devices --json | jq --raw-output --arg runtime "$1" --arg name "$name" '
@@ -102,6 +106,56 @@ let
           ;;
         *)
           echo "usage: checkout-simulator name | ensure | delete" >&2
+          exit 2
+          ;;
+      esac
+    '';
+  };
+
+  testSimulator = pkgs.writeShellApplication {
+    name = "test-simulator";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.jq
+      xcrun
+    ];
+    text = ''
+      prefix="lune-tests "
+
+      ${findRuntime}
+
+      sweep() {
+        xcrun simctl list devices --json |
+          jq --raw-output --arg prefix "$prefix" \
+            '.devices[][] | select(.name | startswith($prefix)) | "\(.udid) \(.name | ltrimstr($prefix))"' |
+          while read -r udid owner; do
+            if [[ "$owner" =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null; then
+              if xcrun simctl delete "$udid"; then
+                echo "dev ios: deleted the simulator of a test run that was killed ($udid)" >&2
+              else
+                echo "dev ios: could not delete the simulator of a test run that was killed ($udid)" >&2
+              fi
+            fi
+          done
+      }
+
+      case "$#:''${1:-}" in
+        2:create)
+          sweep
+          id="$(runtime)"
+          xcrun simctl create "$prefix$2" ${deviceType} "$id"
+          ;;
+        2:boot)
+          xcrun simctl bootstatus "$2" -b >/dev/null
+          for key in AccessibilityEnabled ApplicationAccessibilityEnabled; do
+            xcrun simctl spawn "$2" defaults write com.apple.Accessibility "$key" -bool true
+          done
+          ;;
+        2:delete)
+          xcrun simctl delete "$2"
+          ;;
+        *)
+          echo "usage: test-simulator create <owner pid> | boot <udid> | delete <udid>" >&2
           exit 2
           ;;
       esac
@@ -142,6 +196,7 @@ let
 
   runTools = [
     checkoutSimulator
+    testSimulator
     xcrun
   ];
 in

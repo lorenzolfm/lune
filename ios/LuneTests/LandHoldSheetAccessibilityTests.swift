@@ -51,6 +51,7 @@ struct LandHoldSheetAccessibilityTests {
             visited += 1
             if object.isAccessibilityElement {
                 nodes.append(object)
+                continue
             }
             if let children = object.accessibilityElements, !children.isEmpty {
                 for child in children.reversed() {

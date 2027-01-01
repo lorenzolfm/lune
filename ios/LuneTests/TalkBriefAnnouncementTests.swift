@@ -46,7 +46,7 @@ struct TalkBriefAnnouncementTests {
         tracker.sync(ready, isActive: true, surface: surface, in: bus)
         #expect(posted == [Spoken("Brief ready")])
 
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [Spoken("Brief ready")])
     }
@@ -67,7 +67,7 @@ struct TalkBriefAnnouncementTests {
         await Task.yield()
         #expect(posted.isEmpty)
 
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [Spoken("Preparing brief…", .low)])
 
@@ -92,7 +92,7 @@ struct TalkBriefAnnouncementTests {
         bus.uncover(sheet)
         tracker.sync(preparing, isActive: true, surface: talk, in: bus)
         await Task.yield()
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         tracker.sync(ready, isActive: true, surface: talk, in: bus)
         tracker.sync(failed, isActive: true, surface: talk, in: bus)

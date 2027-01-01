@@ -5,6 +5,58 @@ import UIKit
 
 @testable import Lune
 
+nonisolated private final class CountingIssueNumber: IssueNumber, @unchecked Sendable {
+    private let rawCallCount = LockedBox<Int>(0)
+    private let labelCallCount = LockedBox<Int>(0)
+
+    var rawCalls: Int { rawCallCount.withLock { $0 } }
+    var labelCalls: Int { labelCallCount.withLock { $0 } }
+
+    init(_ raw: UInt32) {
+        super.init(unsafeFromHandle: sampleIssueNumber(raw).uniffiCloneHandle())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(unsafeFromHandle: handle)
+    }
+
+    override func raw() -> UInt32 {
+        rawCallCount.withLock { $0 += 1 }
+        return super.raw()
+    }
+
+    override func label() -> String {
+        labelCallCount.withLock { $0 += 1 }
+        return super.label()
+    }
+}
+
+nonisolated private final class CountingPullNumber: PullNumber, @unchecked Sendable {
+    private let rawCallCount = LockedBox<Int>(0)
+    private let labelCallCount = LockedBox<Int>(0)
+
+    var rawCalls: Int { rawCallCount.withLock { $0 } }
+    var labelCalls: Int { labelCallCount.withLock { $0 } }
+
+    init(_ raw: UInt32) {
+        super.init(unsafeFromHandle: samplePullNumber(raw).uniffiCloneHandle())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(unsafeFromHandle: handle)
+    }
+
+    override func raw() -> UInt32 {
+        rawCallCount.withLock { $0 += 1 }
+        return super.raw()
+    }
+
+    override func label() -> String {
+        labelCallCount.withLock { $0 += 1 }
+        return super.label()
+    }
+}
+
 @MainActor
 struct WorkCachingTests {
     @Test func hundredItemListingReadsUniFFIOncePerItemAcrossTogglesAndSearches() throws {
@@ -136,8 +188,8 @@ struct WorkCachingTests {
 
     private struct HundredItemFixture {
         let listing: Listing
-        let issueNumbers: [FakeIssueNumber]
-        let pullNumbers: [FakePullNumber]
+        let issueNumbers: [CountingIssueNumber]
+        let pullNumbers: [CountingPullNumber]
 
         func rawCalls() -> Int {
             issueNumbers.reduce(0) { $0 + $1.rawCalls }
@@ -151,8 +203,8 @@ struct WorkCachingTests {
     }
 
     private func makeHundredItemFixture() -> HundredItemFixture {
-        let issueNumbers = (1...50).map { FakeIssueNumber(UInt32($0)) }
-        let pullNumbers = (1...50).map { FakePullNumber(UInt32($0)) }
+        let issueNumbers = (1...50).map { CountingIssueNumber(UInt32($0)) }
+        let pullNumbers = (1...50).map { CountingPullNumber(UInt32($0)) }
         let issues = issueNumbers.enumerated().map { index, number in
             LunePhone.Issue(
                 number: number,

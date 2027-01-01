@@ -181,7 +181,7 @@ struct ReachabilityAnnouncementsTests {
             bus.post(spoken, on: background)
         }
 
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(delivered == [sheetPending])
 
@@ -328,7 +328,7 @@ struct LaunchWarningAnnouncementsTests {
             bus.post(spoken, on: inbox)
         }
 
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(delivered == [sheetPending])
     }

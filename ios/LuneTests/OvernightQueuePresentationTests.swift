@@ -100,10 +100,7 @@ struct OvernightQueuePresentationTests {
             await coordinator.loadAll(
                 on: ["nixos"], keeping: ["nixos"], in: fetcher, announcements: announcements)
         }
-        for _ in 0..<100 where fetcher.pendingCount(for: "nixos") == 0 {
-            await Task.yield()
-        }
-        #expect(fetcher.pendingCount(for: "nixos") == 1)
+        await waitUntil { fetcher.pendingCount(for: "nixos") == 1 }
 
         #expect(coordinator.isLoading(for: [emptyMachine("nixos", reached: .reached)]))
         #expect(!coordinator.isLoading(for: [emptyMachine("nixos", reached: offline)]))
@@ -151,10 +148,7 @@ struct OvernightQueuePresentationTests {
             onSensory: { _ in })
         #expect(duplicate == nil)
 
-        for _ in 0..<100 where fetcher.pendingCount(for: "nixos") == 0 {
-            await Task.yield()
-        }
-        #expect(fetcher.pendingCount(for: "nixos") == 1)
+        await waitUntil { fetcher.pendingCount(for: "nixos") == 1 }
         fetcher.resume("nixos", with: .success(emptyQueue))
         await first.value
 

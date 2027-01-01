@@ -99,3 +99,11 @@ schemes:
       targets:
         - LuneTests
         - ChatTests
+  LuneTests:
+    build:
+      targets:
+        Lune: [test]
+        LuneTests: [test]
+    test:
+      targets:
+        - LuneTests

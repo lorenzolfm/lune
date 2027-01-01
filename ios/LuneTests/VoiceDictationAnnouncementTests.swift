@@ -56,7 +56,7 @@ struct VoiceDictationAnnouncementTests {
 
         dictation.toggle(into: outbox, announcements: bus, surface: surface)
         await waitUntil { dictation.isListening }
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
 
         #expect(posted == [Spoken("Dictation listening")])

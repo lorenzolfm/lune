@@ -7,42 +7,6 @@ import Testing
 
 private struct SendFailureError: Error {}
 
-private nonisolated final class StubIssueNumber: IssueNumber, @unchecked Sendable {
-    private let value: UInt32
-
-    init(_ value: UInt32) {
-        self.value = value
-        super.init(noHandle: .init())
-    }
-
-    required init(unsafeFromHandle handle: UInt64) {
-        self.value = 0
-        super.init(unsafeFromHandle: handle)
-    }
-
-    override func raw() -> UInt32 { value }
-
-    override func label() -> String { "#\(value)" }
-}
-
-private nonisolated final class StubPullNumber: PullNumber, @unchecked Sendable {
-    private let value: UInt32
-
-    init(_ value: UInt32) {
-        self.value = value
-        super.init(noHandle: .init())
-    }
-
-    required init(unsafeFromHandle handle: UInt64) {
-        self.value = 0
-        super.init(unsafeFromHandle: handle)
-    }
-
-    override func raw() -> UInt32 { value }
-
-    override func label() -> String { "!\(value)" }
-}
-
 @MainActor
 struct SurfaceAnnouncementsTests {
     @Test func awayMachineSpeaksReachabilityTransitionsAndSuppressesDuplicates() {
@@ -200,13 +164,13 @@ struct SurfaceAnnouncementsTests {
     }
 
     @Test func filteredWorkSpeaksSearchCountsAndZeroResults() throws {
-        let issue1 = LunePhone.Issue(number: StubIssueNumber(1), title: "Dark mode", labels: [])
-        let issue2 = LunePhone.Issue(number: StubIssueNumber(2), title: "Dark theme", labels: [])
+        let issue1 = LunePhone.Issue(number: sampleIssueNumber(1), title: "Dark mode", labels: [])
+        let issue2 = LunePhone.Issue(number: sampleIssueNumber(2), title: "Dark theme", labels: [])
         let pull1 = LunePhone.Pull(
-            number: StubPullNumber(10), title: "Fix dark", draft: false, branch: "fix",
+            number: samplePullNumber(10), title: "Fix dark", draft: false, branch: "fix",
             author: nil, mergeability: .mergeable)
         let pull2 = LunePhone.Pull(
-            number: StubPullNumber(11), title: "More dark", draft: true, branch: "more",
+            number: samplePullNumber(11), title: "More dark", draft: true, branch: "more",
             author: nil, mergeability: .mergeable)
 
         func spoken(_ query: String, issues: Issues, pulls: [LunePhone.Pull]) throws -> Spoken? {

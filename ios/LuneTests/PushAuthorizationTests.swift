@@ -36,7 +36,7 @@ struct PushAuthorizationTests {
     @Test func deferredAuthorizationRequestsOnceRecoversFromErrorAndDetectsSettingsEnable() async {
         var promptCount = 0
         var registerCount = 0
-        var settingsStatus: UNAuthorizationStatus = .denied
+        let settingsStatus = LockedBox<UNAuthorizationStatus>(.denied)
         var outcomes: [Result<Bool, Error>] = [
             .failure(StubAuthorizationError()),
             .success(false),
@@ -48,7 +48,7 @@ struct PushAuthorizationTests {
                 return try outcomes.removeFirst().get()
             },
             currentAuthorizationStatus: {
-                settingsStatus
+                settingsStatus.withLock { $0 }
             },
             registerRemoteNotifications: {
                 registerCount += 1
@@ -79,7 +79,7 @@ struct PushAuthorizationTests {
         #expect(registerCount == 0)
         #expect(delegate.authorizationState == .denied)
 
-        settingsStatus = .authorized
+        settingsStatus.withLock { $0 = .authorized }
         let enabledTask = delegate.syncAuthorizationWhenActive()
         await enabledTask?.value
         #expect(promptCount == 2)
@@ -105,7 +105,7 @@ struct PushAuthorizationTests {
 
         #expect(
             router.openInboxTerminal(
-                .session(FakeTerminalKey(machine: "mac-mini", visitKey: "5-500"))))
+                .session(sampleTerminalKey(machine: "mac-mini", id: 5, made: 500))))
         let deepLink = try #require(
             PushDeepLink.terminal(machine: "mac-mini", terminalId: 6, terminalMade: 600))
         router.route(deepLink, hasModel: false)

@@ -7,7 +7,7 @@ struct RefreshGateTests {
     @Test func completesWhenAllHostsReport() async {
         let gate = RefreshGate()
         let task = Task { await gate.wait(for: [1, 2], timeout: .seconds(10)) }
-        await waitUntil(gate, isPending: true)
+        await waitUntil { gate.isPending }
 
         gate.complete(99)
         #expect(gate.isPending)
@@ -23,10 +23,10 @@ struct RefreshGateTests {
     @Test func cancellationEndsTheWaitAndAllowsFollowUpRefresh() async {
         let gate = RefreshGate()
         let first = Task { await gate.wait(for: [1], timeout: .seconds(10)) }
-        await waitUntil(gate, isPending: true)
+        await waitUntil { gate.isPending }
 
         first.cancel()
-        await waitUntil(gate, isPending: false)
+        await waitUntil { !gate.isPending }
         await first.value
 
         await expectARefreshWaits(on: gate)
@@ -35,7 +35,7 @@ struct RefreshGateTests {
     @Test func aLateCancellationLeavesTheNextRefreshWaiting() async {
         let gate = RefreshGate()
         let first = Task { await gate.wait(for: [1], timeout: .seconds(10)) }
-        await waitUntil(gate, isPending: true)
+        await waitUntil { gate.isPending }
 
         first.cancel()
         gate.complete(1)
@@ -65,7 +65,7 @@ struct RefreshGateTests {
     @Test func finishResumesOnceAndIgnoresDuplicateCalls() async {
         let gate = RefreshGate()
         let task = Task { await gate.wait(for: [1, 2], timeout: .seconds(10)) }
-        await waitUntil(gate, isPending: true)
+        await waitUntil { gate.isPending }
 
         gate.finish()
         #expect(!gate.isPending)
@@ -79,7 +79,7 @@ struct RefreshGateTests {
     @Test func reentrantWaitReturnsImmediatelyWithoutDisplacingActiveRefresh() async {
         let gate = RefreshGate()
         let first = Task { await gate.wait(for: [1], timeout: .seconds(10)) }
-        await waitUntil(gate, isPending: true)
+        await waitUntil { gate.isPending }
 
         await gate.wait(for: [2], timeout: .seconds(10))
         #expect(gate.isPending)
@@ -103,16 +103,9 @@ struct RefreshGateTests {
 
     private func expectARefreshWaits(on gate: RefreshGate) async {
         let refresh = Task { await gate.wait(for: [7], timeout: .seconds(10)) }
-        await waitUntil(gate, isPending: true)
+        await waitUntil { gate.isPending }
         gate.complete(7)
         #expect(!gate.isPending)
         await refresh.value
-    }
-
-    private func waitUntil(_ gate: RefreshGate, isPending: Bool) async {
-        for _ in 0..<100 where gate.isPending != isPending {
-            await Task.yield()
-        }
-        #expect(gate.isPending == isPending)
     }
 }

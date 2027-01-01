@@ -162,7 +162,7 @@ struct WaitingAndCancelAnnouncementTests {
         await Task.yield()
         #expect(posted == [Spoken("Sent")])
 
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [Spoken("Sent"), Spoken("Waiting for Claude", .low)])
     }
@@ -211,7 +211,7 @@ struct WaitingAndCancelAnnouncementTests {
 
         tracker.cancelIfChanged(thread.waitingAnnouncement, in: bus)
         tracker.sync(thread.waitingAnnouncement, isActive: true, surface: surface, in: bus)
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [Spoken("Sent")])
     }
@@ -292,7 +292,7 @@ struct WaitingAndCancelAnnouncementTests {
         try await waitUntil { !thread.busy }
         #expect(posted.isEmpty)
 
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [sheetNotice])
     }
@@ -347,7 +347,7 @@ struct WaitingAndCancelAnnouncementTests {
         bus.post(.cancelled, on: askSurface)
         #expect(posted.isEmpty)
 
-        sleeps.resumeAll()
+        await sleeps.resumeAll()
         await Task.yield()
         #expect(posted == [underlyingNotice])
     }
