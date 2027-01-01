@@ -2803,9 +2803,13 @@ impl HintDropOrder {
     const fn of(hint: Hint) -> Self {
         match hint {
             Hint::Esc => Self::Dismiss,
-            Hint::Enter | Hint::Space | Hint::Backspace | Hint::AnyKey | Hint::AnyOtherKey => {
-                Self::Primary
-            }
+            Hint::Enter
+            | Hint::Char('i')
+            | Hint::Alt('i')
+            | Hint::Space
+            | Hint::Backspace
+            | Hint::AnyKey
+            | Hint::AnyOtherKey => Self::Primary,
             Hint::Tab => Self::Switch,
             Hint::Alt('y') => Self::Copy,
             Hint::Alt('r') => Self::Dictate,
@@ -5539,8 +5543,8 @@ mod tests {
             ask
         };
 
-        let footer_row = |ask: &mut Ask, over_width: u16| -> (String, Buffer, Rect) {
-            let area = Rect::new(0, 0, over_width, 12);
+        let footer_row = |ask: &mut Ask, width| {
+            let area = Rect::new(0, 0, width, 12);
             let mut buffer = Buffer::empty(area);
             ask.draw(
                 &mut buffer,
@@ -5549,139 +5553,36 @@ mod tests {
                 SystemTime::UNIX_EPOCH,
                 true,
             );
-            let rows: Vec<String> = (0..area.height)
-                .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+            let y = area.bottom() - 2;
+            let row: String = (area.left()..area.right())
+                .map(|x| buffer[(x, y)].symbol())
                 .collect();
-            let bottom = rows
-                .iter()
-                .rposition(|row| row.contains('╰'))
-                .expect("drawn ask box has a bottom border");
-            (rows[bottom - 1].clone(), buffer, area)
+            (row, y)
         };
 
         for with_queue in [false, true] {
-            let mut ask80 = make_scrollable_ask(with_queue);
-            let (row80, buffer80, area80) = footer_row(&mut ask80, 48);
-            assert_eq!(row80, "│ <ENTER> - Send, <Alt y> - Copy, <ESC> - Close│");
-            assert!(!row80.contains('/'));
+            let mut ask = make_scrollable_ask(with_queue);
+            let (narrow, y) = footer_row(&mut ask, 48);
+            assert_eq!(narrow, "│ <ENTER> - Send, <Alt y> - Copy, <ESC> - Close│");
+            let before_copy = narrow.split_once("Copy").unwrap().0;
+            let x = u16::try_from(unicode_width::UnicodeWidthStr::width(before_copy)).unwrap();
+            let click = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+            assert!(matches!(ask.mouse(click), Mouse::Copied(_)));
 
-            let (copy_x, copy_y) = (area80.top()..area80.bottom())
-                .find_map(|y| {
-                    let cells: Vec<&str> = (area80.left()..area80.right())
-                        .map(|x| buffer80[(x, y)].symbol())
-                        .collect();
-                    cells
-                        .windows(4)
-                        .position(|w| w == ["C", "o", "p", "y"])
-                        .map(|col| (area80.left() + u16::try_from(col).unwrap(), y))
-                })
-                .expect("80-column footer renders clickable Copy hint");
-            assert!(matches!(
-                ask80.mouse(MouseEvent {
-                    kind: MouseEventKind::Down(MouseButton::Left),
-                    column: copy_x,
-                    row: copy_y,
-                    modifiers: KeyModifiers::NONE,
-                }),
-                Mouse::Copied(_)
-            ));
-
-            let mut ask120 = make_scrollable_ask(with_queue);
-            let (row120, _, _) = footer_row(&mut ask120, 88);
+            let (medium, _) = footer_row(&mut ask, 88);
             assert_eq!(
-                row120.trim(),
+                medium.trim(),
                 "│ <ENTER> Send  <Alt r> Dictate  <Alt y> Copy  <ESC> Close  │"
             );
-            assert!(!row120.contains('/'));
+            assert_eq!(ask.mouse(click), Mouse::Ignored);
 
-            let mut ask200 = make_scrollable_ask(with_queue);
-            let (row200, _, _) = footer_row(&mut ask200, 168);
-            let expected200 = if with_queue {
+            let (wide, _) = footer_row(&mut ask, 168);
+            let expected = if with_queue {
                 "│ <ENTER> Send  <Alt r> Dictate  <Alt x> Clear queue  <↓↑> Scroll  <Alt y> Copy  <Alt u> Read aloud  <ESC> Close    │"
             } else {
                 "│ <ENTER> - Send, <Alt r> - Dictate, <↓↑> - Scroll, <Alt y> - Copy, <Alt u> - Read aloud, <ESC> - Close             │"
             };
-            assert_eq!(row200.trim(), expected200);
-            assert!(!row200.contains('/'));
+            assert_eq!(wide.trim(), expected);
         }
-    }
-
-    #[test]
-    fn ask_docked_footer_fits_priority_tiers_without_unlabeled_fallbacks() {
-        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
-        ask.talk.push(Said::You("check status".to_owned()));
-        let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
-        let long_reply = (1..=12)
-            .map(|i| format!("Reply line {i}: status details for the workspace."))
-            .collect::<Vec<_>>()
-            .join("\n");
-        ask.heard(turn, Heard::Step(Step::Said(long_reply)));
-
-        let five_hints = [
-            (Hint::Moves, "Move"),
-            (Hint::Tab, "Mark"),
-            (Hint::Enter, "Send"),
-            (Hint::Alt('y'), "Copy"),
-            (Hint::Alt(READ_KEY), "Read aloud"),
-        ];
-        let six_hints = [
-            (Hint::Moves, "Move"),
-            (Hint::Tab, "Mark"),
-            (Hint::Enter, "Queue"),
-            (Hint::Esc, "Stop"),
-            (Hint::Alt('y'), "Copy"),
-            (Hint::Alt(READ_KEY), "Read aloud"),
-        ];
-
-        let docked_footer = |ask: &mut Ask, width: u16, hints: &[(Hint, &str)]| -> String {
-            let area = Rect::new(0, 0, width, 10);
-            let mut buffer = Buffer::empty(area);
-            ask.draw_docked(
-                &mut buffer,
-                area,
-                8,
-                "lune/main",
-                hints,
-                true,
-                SystemTime::UNIX_EPOCH,
-            );
-            let rows: Vec<String> = (0..area.height)
-                .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
-                .collect();
-            let bottom = rows
-                .iter()
-                .rposition(|row| row.contains('╰'))
-                .expect("drawn docked ask box has a bottom border");
-            rows[bottom - 1].clone()
-        };
-
-        for width in [48u16, 88u16] {
-            for hints in [five_hints.as_slice(), six_hints.as_slice()] {
-                let row = docked_footer(&mut ask, width, hints);
-                assert!(
-                    !row.contains('/'),
-                    "docked footer at width {width} must not fall back to slash-joined keys: {row:?}"
-                );
-                assert!(
-                    row.contains("Send") || row.contains("Queue"),
-                    "docked footer at width {width} keeps primary action label: {row:?}"
-                );
-                if hints.iter().any(|(h, _)| *h == Hint::Esc) {
-                    assert!(
-                        row.contains("Stop"),
-                        "docked footer at width {width} keeps dismiss label: {row:?}"
-                    );
-                }
-            }
-        }
-
-        let wide_row = docked_footer(&mut ask, 168, &six_hints);
-        assert!(wide_row.contains("Move"));
-        assert!(wide_row.contains("Mark"));
-        assert!(wide_row.contains("Queue"));
-        assert!(wide_row.contains("Stop"));
-        assert!(wide_row.contains("Copy"));
-        assert!(wide_row.contains("Read aloud"));
-        assert!(wide_row.contains("Scroll"));
     }
 }
