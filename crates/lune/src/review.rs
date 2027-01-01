@@ -18,8 +18,8 @@ use lune_diff::ribbon::{
 use lune_diff::tree::TreeNode;
 use lune_diff::viewer::{
     ActiveLayout, COMMENT_BATCH_BYTES_MAX, CommentBatch, CommentBuffer, CommentId, CommentSide,
-    InlineComment, LINE_NUMBER_COLS, LOCAL_COMMENTS_MAX, SPLIT_HARD_MIN_WIDTH, SearchMatcher,
-    SearchMatches, SelectionExcerpt, Viewer, ViewerFocus,
+    CommittedSearch, InlineComment, LINE_NUMBER_COLS, LOCAL_COMMENTS_MAX, SPLIT_HARD_MIN_WIDTH,
+    SearchMatcher, SearchMatches, SelectionExcerpt, Viewer, ViewerFocus,
 };
 use lune_diff::words::ByteSpan;
 use lune_domain::flows::GitOid;
@@ -345,16 +345,43 @@ pub struct RibbonOverlay {
 }
 
 #[derive(Debug)]
+struct DiffFailure(String);
+
+impl DiffFailure {
+    const BYTES_MAX: usize = 2048;
+
+    fn new(raw: &str) -> Self {
+        let truncated = raw.len() > Self::BYTES_MAX;
+        let end = if truncated {
+            raw.floor_char_boundary(Self::BYTES_MAX - '…'.len_utf8())
+        } else {
+            raw.len()
+        };
+        let mut text = raw[..end]
+            .trim_matches(|ch: char| ch.is_whitespace() || ch.is_control())
+            .to_owned();
+        if text.is_empty() {
+            text.push_str("Could not read changes");
+        } else if truncated {
+            text.push('…');
+        }
+        assert_ne!(text, "");
+        assert!(text.len() <= Self::BYTES_MAX);
+        Self(text)
+    }
+}
+
+#[derive(Debug)]
 enum PaneState {
     Loading,
     Failed {
-        why: String,
+        why: DiffFailure,
         revision: NonZeroU64,
     },
     Loaded {
         viewer: Box<Viewer>,
         revision: NonZeroU64,
-        stale: Option<String>,
+        stale: Option<DiffFailure>,
     },
 }
 
@@ -569,7 +596,7 @@ impl ReviewPane {
         if current_revision.is_some_and(|current| revision < current) {
             return false;
         }
-        match response {
+        match response.map_err(|why| DiffFailure::new(&why)) {
             Ok(diff) => {
                 self.invalidate_diff();
                 let head_changed = self.head_oid != diff.head_oid;
@@ -2317,7 +2344,7 @@ impl ReviewPane {
         };
         let banner = (area.height >= 3).then(|| self.findings_banner()).flatten();
         let has_selected_strip = self.selected_non_box_finding().is_some() && area.height >= 4;
-        let (tree_area, diff_area, _) = self.sync_geometry(area);
+        let (tree_area, diff_area, can_show_tree) = self.sync_geometry(area);
         let needs_scroll_update = self.cached_plan.as_ref().map_or_else(
             || !self.local_comments.is_empty(),
             |(key, _)| key.diff_width != diff_area.width,
@@ -2364,7 +2391,7 @@ impl ReviewPane {
                     " review · failed to read changes",
                     moonlight::RED,
                 );
-                draw_message(buffer, diff_area, why, moonlight::RED);
+                draw_message(buffer, diff_area, why);
                 None
             }
             PaneState::Loaded {
@@ -2378,7 +2405,7 @@ impl ReviewPane {
                     buffer,
                     header,
                     viewer,
-                    stale.as_deref(),
+                    stale.as_ref(),
                     &self.findings,
                     self.local_comments.len(),
                     shortcuts,
@@ -2483,7 +2510,7 @@ impl ReviewPane {
             draw_hints(
                 buffer,
                 footer,
-                HintMode::of(&self.state, findings_context),
+                HintMode::of(&self.state, findings_context, can_show_tree),
                 shortcuts,
             )
         } else {
@@ -2919,31 +2946,26 @@ fn draw_banner(buffer: &mut Buffer, area: Rect, text: &str, color: Color) {
     buffer.set_stringn(area.x, area.y, &clean, usize::from(area.width), style);
 }
 
-fn draw_message(buffer: &mut Buffer, body: Rect, text: &str, fg: Color) {
+fn draw_message(buffer: &mut Buffer, body: Rect, failure: &DiffFailure) {
     if body.is_empty() {
         return;
     }
-    let top_pad = 1.min(body.height.saturating_sub(1));
-    let lines_max = usize::from(body.height.saturating_sub(top_pad));
-    if lines_max == 0 {
-        return;
-    }
-    let width = usize::from(body.width).saturating_sub(2).max(1);
-    let style = Style::new().fg(fg);
-    let wrapped = wrap_box_text(text, width);
-    for (offset, line) in wrapped.into_iter().take(lines_max).enumerate() {
-        let offset_u16 = u16::try_from(offset).expect("offset fits in u16 body height");
-        let y = body.y.saturating_add(top_pad).saturating_add(offset_u16);
-        assert!(y < body.bottom(), "message line lies inside body");
-        let x = body.x.saturating_add(1).min(body.right());
-        let available = usize::from(body.right().saturating_sub(x));
-        buffer.set_stringn(x, y, &line, available, style);
+    let padding = u16::from(body.width > 2);
+    let x = body.x + padding;
+    let width = usize::from(body.width - 2 * padding);
+    assert!(width > 0);
+    let wrapped = wrap_box_text(&failure.0, width);
+    let top = body.y + u16::from(wrapped.len() < usize::from(body.height));
+    assert!(body.contains(Position::new(x, top)));
+    let style = Style::new().fg(moonlight::RED);
+    for (y, line) in (top..body.bottom()).zip(wrapped) {
+        buffer.set_stringn(x, y, line, width, style);
     }
 }
 
 fn header_alerts(
     viewer: &Viewer,
-    stale: Option<&str>,
+    stale: Option<&DiffFailure>,
     findings: &FindingsState,
     bg: Color,
 ) -> Vec<Span<'static>> {
@@ -2965,7 +2987,7 @@ fn header_alerts(
     }
     if let Some(why) = stale {
         alerts.push(Span::styled(
-            format!(" · stale: {}", sanitize_display(why)),
+            format!(" · stale: {}", sanitize_display(&why.0)),
             Style::new().fg(moonlight::RED).bg(bg),
         ));
     }
@@ -2985,11 +3007,12 @@ fn draw_header(
     buffer: &mut Buffer,
     area: Rect,
     viewer: &Viewer,
-    stale: Option<&str>,
+    stale: Option<&DiffFailure>,
     findings: &FindingsState,
     local_comment_count: usize,
     shortcuts: SingleKeyShortcuts,
 ) {
+    assert_eq!(area.height, 1, "review header occupies one row");
     let bg = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(bg));
     let max_width = usize::from(area.width);
@@ -2998,124 +3021,87 @@ fn draw_header(
     let alerts_width: usize = alerts.iter().map(|span| sweep::cells(&span.content)).sum();
     let mut remaining = max_width.saturating_sub(sweep::cells(title) + alerts_width);
 
-    let branch_raw = format!("{} → {}", viewer.base(), viewer.head());
-    let branch_prefix = " · ";
-    let branch_prefix_width = sweep::cells(branch_prefix);
-    let branch_text = if remaining > branch_prefix_width {
-        let fitted = sidebar::cut(&branch_raw, remaining - branch_prefix_width);
-        let full = format!("{branch_prefix}{fitted}");
-        remaining = remaining.saturating_sub(sweep::cells(&full));
-        Some(full)
-    } else {
-        None
-    };
+    let notes = (local_comment_count > 0)
+        .then(|| {
+            let word = if local_comment_count == 1 {
+                "note"
+            } else {
+                "notes"
+            };
+            format!(" · {local_comment_count} {word}")
+        })
+        .filter(|text| take_budget(&mut remaining, sweep::cells(text)));
 
-    let notes_base = (local_comment_count > 0).then(|| {
-        let word = if local_comment_count == 1 {
-            "note"
-        } else {
-            "notes"
-        };
-        format!(" · {local_comment_count} {word}")
-    });
-    let show_notes = notes_base
-        .as_ref()
-        .is_some_and(|text| take_budget(&mut remaining, sweep::cells(text)));
-
-    let findings_counts = match findings {
+    let mut findings_text = match findings {
         FindingsState::Loaded(findings_state) => {
-            let counts = findings_state.loaded.counts();
             let total = findings_state.loaded.report.findings().len();
-            Some((counts.picked, total))
+            let picked = findings_state.loaded.counts().picked;
+            assert!(picked <= total);
+            Some(format!(" · findings {picked}/{total}"))
         }
         FindingsState::Failed { .. } | FindingsState::Unavailable(_) | FindingsState::Absent => {
             None
         }
-    };
-    let findings_short =
-        findings_counts.map(|(picked, total)| format!(" · findings {picked}/{total}"));
-    let show_findings = findings_short
-        .as_ref()
-        .is_some_and(|text| take_budget(&mut remaining, sweep::cells(text)));
-
-    let diff_stats = (viewer.patch().added > 0 || viewer.patch().deleted > 0).then(|| {
-        (
-            format!("+{}", viewer.patch().added),
-            format!("-{}", viewer.patch().deleted),
-        )
-    });
-    let show_diff_stats = diff_stats.as_ref().is_some_and(|(add, del)| {
-        take_budget(
-            &mut remaining,
-            2 + sweep::cells(add) + 1 + sweep::cells(del),
-        )
-    });
-
-    let findings_picked_suffix = " picked";
-    let show_findings_picked =
-        show_findings && take_budget(&mut remaining, sweep::cells(findings_picked_suffix));
-
-    let files = viewer.patch().files.len();
-    let seen = viewer.viewed_count();
-    let mode = match viewer.active_layout() {
-        ActiveLayout::Split => "split",
-        ActiveLayout::Unified => "unified",
-    };
-    let files_text = format!("  · {files} files");
-    let viewed_text = format!(" · {seen}/{files} ✓");
-    let mode_text = format!(" · [{mode}]");
-    let show_files = take_budget(&mut remaining, sweep::cells(&files_text));
-    let show_viewed = show_files && take_budget(&mut remaining, sweep::cells(&viewed_text));
-    let show_mode = show_viewed && take_budget(&mut remaining, sweep::cells(&mode_text));
-
-    let notes_hints = menu::pane_hints("C list · S send", shortcuts);
-    let notes_suffix = (!notes_hints.is_empty()).then(|| format!(" ({notes_hints})"));
-    let show_notes_suffix = show_notes
-        && notes_suffix
-            .as_ref()
-            .is_some_and(|text| take_budget(&mut remaining, sweep::cells(text)));
+    }
+    .filter(|text| take_budget(&mut remaining, sweep::cells(text)));
 
     let mut spans = vec![Span::styled(
         title,
         Style::new().fg(ACCENT).bg(bg).add_modifier(Modifier::BOLD),
     )];
-    if let Some(branch) = branch_text {
-        spans.push(Span::styled(
-            branch,
-            Style::new().fg(moonlight::TEXT).bg(bg),
-        ));
+    let branch_prefix = " · ";
+    let branch_prefix_width = sweep::cells(branch_prefix);
+    if remaining > branch_prefix_width {
+        let branch = format!("{} → {}", viewer.base(), viewer.head());
+        let fitted = sidebar::cut(&branch, remaining - branch_prefix_width);
+        let text = format!("{branch_prefix}{fitted}");
+        let width = sweep::cells(&text);
+        assert!(width <= remaining);
+        remaining -= width;
+        spans.push(Span::styled(text, Style::new().fg(moonlight::TEXT).bg(bg)));
     }
-    if show_diff_stats && let Some((add, del)) = diff_stats {
-        spans.push(Span::styled("  ", Style::new().bg(bg)));
-        spans.push(Span::styled(
-            add,
-            Style::new()
-                .fg(moonlight::GREEN)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(" ", Style::new().bg(bg)));
-        spans.push(Span::styled(
-            del,
-            Style::new()
-                .fg(moonlight::RED)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    if show_files {
-        let mut meta = files_text;
-        if show_viewed {
-            meta.push_str(&viewed_text);
+    if viewer.patch().added > 0 || viewer.patch().deleted > 0 {
+        let added = format!("  +{}", viewer.patch().added);
+        let deleted = format!(" -{}", viewer.patch().deleted);
+        if take_budget(
+            &mut remaining,
+            sweep::cells(&added) + sweep::cells(&deleted),
+        ) {
+            let bold = Style::new().bg(bg).add_modifier(Modifier::BOLD);
+            spans.push(Span::styled(added, bold.fg(moonlight::GREEN)));
+            spans.push(Span::styled(deleted, bold.fg(moonlight::RED)));
         }
-        if show_mode {
-            meta.push_str(&mode_text);
+    }
+
+    if let Some(text) = &mut findings_text {
+        let suffix = " picked";
+        if take_budget(&mut remaining, sweep::cells(suffix)) {
+            text.push_str(suffix);
+        }
+    }
+    let files = viewer.patch().files.len();
+    let mut meta = format!("  · {files} files");
+    if take_budget(&mut remaining, sweep::cells(&meta)) {
+        let progress = format!(" · {}/{files} ✓", viewer.viewed_count());
+        if take_budget(&mut remaining, sweep::cells(&progress)) {
+            meta.push_str(&progress);
+            let mode = match viewer.active_layout() {
+                ActiveLayout::Split => " · [split]",
+                ActiveLayout::Unified => " · [unified]",
+            };
+            if take_budget(&mut remaining, sweep::cells(mode)) {
+                meta.push_str(mode);
+            }
         }
         spans.push(Span::styled(meta, Style::new().fg(moonlight::MUTE).bg(bg)));
     }
-    if show_notes && let Some(mut text) = notes_base {
-        if show_notes_suffix && let Some(suffix) = notes_suffix {
-            text.push_str(&suffix);
+    if let Some(mut text) = notes {
+        let hints = menu::pane_hints("C list · S send", shortcuts);
+        if !hints.is_empty() {
+            let suffix = format!(" ({hints})");
+            if take_budget(&mut remaining, sweep::cells(&suffix)) {
+                text.push_str(&suffix);
+            }
         }
         spans.push(Span::styled(
             text,
@@ -3125,10 +3111,7 @@ fn draw_header(
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if show_findings && let Some(mut text) = findings_short {
-        if show_findings_picked {
-            text.push_str(findings_picked_suffix);
-        }
+    if let Some(text) = findings_text {
         spans.push(Span::styled(
             text,
             Style::new().fg(ACCENT).bg(bg).add_modifier(Modifier::BOLD),
@@ -3226,15 +3209,19 @@ enum HintMode<'a> {
     },
     Tree,
     Visual,
-    SearchCommitted {
-        query: &'a str,
-        found: Option<&'a SearchMatches>,
+    SearchCommitted(&'a CommittedSearch),
+    Normal {
+        context: ReviewFindingsContext,
+        can_show_tree: bool,
     },
-    Normal(ReviewFindingsContext),
 }
 
 impl<'a> HintMode<'a> {
-    fn of(state: &'a PaneState, findings_context: ReviewFindingsContext) -> HintMode<'a> {
+    fn of(
+        state: &'a PaneState,
+        findings_context: ReviewFindingsContext,
+        can_show_tree: bool,
+    ) -> HintMode<'a> {
         match state {
             PaneState::Loading => HintMode::Loading,
             PaneState::Failed { .. } => HintMode::Failed,
@@ -3250,107 +3237,53 @@ impl<'a> HintMode<'a> {
                 ViewerFocus::Diff {
                     selection_anchor: None,
                 } => match viewer.committed_search() {
-                    Some(committed) => HintMode::SearchCommitted {
-                        query: committed.query(),
-                        found: committed.found(),
+                    Some(committed) => HintMode::SearchCommitted(committed),
+                    None => HintMode::Normal {
+                        context: findings_context,
+                        can_show_tree,
                     },
-                    None => HintMode::Normal(findings_context),
                 },
             },
         }
     }
 }
 
-const NORMAL_FALLBACK_HINTS: &[&str] = &[
-    " Space menu · ↑/↓ move · Tab pane",
-    " Space menu · ↑/↓ move",
-    " Space menu",
-];
-const LOADING_FALLBACK_HINTS: &[&str] = &[" Space menu"];
-const TREE_FALLBACK_HINTS: &[&str] = &[" FILES · Esc", " FILES"];
-const VISUAL_FALLBACK_HINTS: &[&str] = &[" VISUAL · Esc", " VISUAL"];
-
-fn hint_tiers(mode: HintMode<'_>) -> (&'static [&'static str], &'static [&'static str], Color) {
-    match mode {
-        HintMode::Loading | HintMode::Failed => (
-            &[" r reload · dd close", " dd close"],
-            LOADING_FALLBACK_HINTS,
-            moonlight::MUTE,
-        ),
-        HintMode::Tree => (
-            &[
-                " FILES · j/k move · Enter open/fold · m viewed · Tab diff · Esc back",
-                " FILES · j/k move · Enter open/fold · Tab diff · Esc back",
-                " FILES · Enter open/fold · Tab diff · Esc",
-                " FILES · Tab diff · Esc",
-                " FILES · Esc",
-            ],
-            TREE_FALLBACK_HINTS,
-            ACCENT,
-        ),
-        HintMode::Visual => (
-            &[
-                " VISUAL · j/k extend · c comment · e explain · ? ask · Esc clear",
-                " VISUAL · j/k extend · c comment · Esc clear",
-                " VISUAL · c comment · Esc",
-                " VISUAL · Esc",
-            ],
-            VISUAL_FALLBACK_HINTS,
-            moonlight::MAUVE,
-        ),
-        HintMode::Normal(ReviewFindingsContext::OnFinding) => (
-            &[
-                " )/( finding · F findings · x pick · i edit · a act · c comment · S send · ]/[ hunk · }/{ file · e explain · ? ask · dd close",
-                " )/( finding · F findings · x pick · i edit · a act · c comment · S send · ]/[ hunk · dd close",
-                " )/( finding · F findings · x pick · a act · c comment · S send · dd close",
-                " )/( finding · x pick · a act · c comment · dd close",
-                " )/( finding · x pick · dd close",
-                " dd close",
-            ],
-            NORMAL_FALLBACK_HINTS,
-            moonlight::MUTE,
-        ),
-        HintMode::Normal(ReviewFindingsContext::Findings) => (
-            &[
-                " )/( finding · F findings · a act · c comment · S send · j/k move · ]/[ hunk · }/{ file · v select · e explain · ? ask · dd close",
-                " )/( finding · F findings · a act · c comment · S send · j/k move · ]/[ hunk · dd close",
-                " )/( finding · F findings · a act · c comment · S send · dd close",
-                " )/( finding · a act · c comment · S send · dd close",
-                " )/( finding · a act · dd close",
-                " dd close",
-            ],
-            NORMAL_FALLBACK_HINTS,
-            moonlight::MUTE,
-        ),
-        HintMode::Normal(ReviewFindingsContext::SummaryOnly) => (
-            &[
-                " F findings · c comment · S send · j/k move · ]/[ hunk · }/{ file · v select · e explain · ? ask · s split · f files · m viewed · dd close",
-                " F findings · c comment · S send · j/k move · ]/[ hunk · }/{ file · s split · f files · dd close",
-                " F findings · c comment · S send · j/k move · ]/[ hunk · dd close",
-                " F findings · c comment · S send · j/k move · dd close",
-                " F findings · c comment · dd close",
-                " dd close",
-            ],
-            NORMAL_FALLBACK_HINTS,
-            moonlight::MUTE,
-        ),
-        HintMode::Normal(ReviewFindingsContext::None) => (
-            &[
-                " c comment · i edit · Del delete · C list · S send · v select · j/k move · ]/[ hunk · }/{ file · e explain · ? ask · s split · f files · / search · dd close",
-                " c comment · i edit · Del delete · C list · S send · v select · j/k move · ]/[ hunk · }/{ file · s split · f files · / search · dd close",
-                " c comment · i edit · C list · S send · j/k move · ]/[ hunk · }/{ file · s split · f files · / search · dd close",
-                " c comment · S send · j/k move · ]/[ hunk · f files · / search · dd close",
-                " c comment · j/k move · / search · dd close",
-                " j/k move · / search · dd close",
-                " / search · dd close",
-                " dd close",
-            ],
-            NORMAL_FALLBACK_HINTS,
-            moonlight::MUTE,
-        ),
-        HintMode::SearchEditing { .. } | HintMode::SearchCommitted { .. } => {
-            unreachable!("search modes are drawn by draw_search_hint")
-        }
+fn normal_hint_tiers(context: ReviewFindingsContext) -> &'static [&'static str] {
+    match context {
+        ReviewFindingsContext::OnFinding => &[
+            " )/( finding · F findings · x pick · i edit · a act · c comment · S send · ]/[ hunk · }/{ file · e explain · ? ask · dd close",
+            " )/( finding · F findings · x pick · i edit · a act · c comment · S send · ]/[ hunk · dd close",
+            " )/( finding · F findings · x pick · a act · c comment · S send · dd close",
+            " )/( finding · x pick · a act · c comment · dd close",
+            " )/( finding · x pick · dd close",
+            " dd close",
+        ],
+        ReviewFindingsContext::Findings => &[
+            " )/( finding · F findings · a act · c comment · S send · j/k move · ]/[ hunk · }/{ file · v select · e explain · ? ask · dd close",
+            " )/( finding · F findings · a act · c comment · S send · j/k move · ]/[ hunk · dd close",
+            " )/( finding · F findings · a act · c comment · S send · dd close",
+            " )/( finding · a act · c comment · S send · dd close",
+            " )/( finding · a act · dd close",
+            " dd close",
+        ],
+        ReviewFindingsContext::SummaryOnly => &[
+            " F findings · c comment · S send · j/k move · ]/[ hunk · }/{ file · v select · e explain · ? ask · s split · f files · m viewed · dd close",
+            " F findings · c comment · S send · j/k move · ]/[ hunk · }/{ file · s split · f files · dd close",
+            " F findings · c comment · S send · j/k move · ]/[ hunk · dd close",
+            " F findings · c comment · S send · j/k move · dd close",
+            " F findings · c comment · dd close",
+            " dd close",
+        ],
+        ReviewFindingsContext::None => &[
+            " c comment · i edit · Del delete · C list · S send · v select · j/k move · ]/[ hunk · }/{ file · e explain · ? ask · s split · f files · / search · dd close",
+            " c comment · i edit · Del delete · C list · S send · v select · j/k move · ]/[ hunk · }/{ file · s split · f files · / search · dd close",
+            " c comment · i edit · C list · S send · j/k move · ]/[ hunk · }/{ file · s split · f files · / search · dd close",
+            " c comment · S send · j/k move · ]/[ hunk · f files · / search · dd close",
+            " c comment · j/k move · / search · dd close",
+            " j/k move · / search · dd close",
+            " / search · dd close",
+            " dd close",
+        ],
     }
 }
 
@@ -3363,17 +3296,70 @@ fn draw_hints(
     assert_eq!(area.height, 1, "review hints bar occupies one row");
     let bg = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(bg));
-    match mode {
+    let width = usize::from(area.width);
+    let (tiers, fallbacks, fg): (&[&'static str], &[&str], Color) = match mode {
         HintMode::SearchEditing { query, found } => {
             return draw_search_hint(buffer, area, bg, query, true, found, shortcuts);
         }
-        HintMode::SearchCommitted { query, found } => {
-            return draw_search_hint(buffer, area, bg, query, false, found, shortcuts);
+        HintMode::SearchCommitted(search) => {
+            return draw_search_hint(
+                buffer,
+                area,
+                bg,
+                search.query(),
+                false,
+                search.found(),
+                shortcuts,
+            );
         }
-        _ => {}
-    }
-    let width = usize::from(area.width);
-    let (tiers, fallbacks, fg) = hint_tiers(mode);
+        HintMode::Loading | HintMode::Failed => (
+            &[" r reload · dd close", " dd close"],
+            &[" Space menu", "Space"],
+            moonlight::MUTE,
+        ),
+        HintMode::Tree => (
+            &[
+                " FILES · j/k move · Enter open/fold · m viewed · Tab diff · Esc back",
+                " FILES · j/k move · Enter open/fold · Tab diff · Esc back",
+                " FILES · Enter open/fold · Tab diff · Esc",
+                " FILES · Tab diff · Esc",
+                " FILES · Esc",
+            ],
+            &[" FILES", "Esc"],
+            ACCENT,
+        ),
+        HintMode::Visual => (
+            &[
+                " VISUAL · j/k extend · c comment · e explain · ? ask · Esc clear",
+                " VISUAL · j/k extend · c comment · Esc clear",
+                " VISUAL · c comment · Esc",
+                " VISUAL · Esc",
+            ],
+            &[" VISUAL", "Esc"],
+            moonlight::MAUVE,
+        ),
+        HintMode::Normal {
+            context,
+            can_show_tree,
+        } => {
+            let tiers = if shortcuts == SingleKeyShortcuts::Disabled {
+                &[][..]
+            } else {
+                normal_hint_tiers(context)
+            };
+            let fallbacks = &[
+                " Space menu · ↑/↓ move · Tab pane",
+                " Space menu · ↑/↓ move",
+                " Space menu",
+                "Space",
+            ];
+            (
+                tiers,
+                &fallbacks[usize::from(!can_show_tree)..],
+                moonlight::MUTE,
+            )
+        }
+    };
     let text = tiers
         .iter()
         .map(|tier| menu::pane_hints(tier, shortcuts))
@@ -3385,7 +3371,8 @@ fn draw_hints(
                 .find(|tier| sweep::cells(tier) <= width)
                 .map(Cow::Borrowed)
         })
-        .unwrap_or_else(|| Cow::Borrowed(fallbacks.last().copied().unwrap_or("")));
+        .unwrap_or(Cow::Borrowed("…"));
+    assert!(sweep::cells(&text) <= width, "review hint fits its row");
     assert!(!text.is_empty(), "review hints text is non-empty");
     buffer.set_stringn(area.x, area.y, text, width, Style::new().fg(fg).bg(bg));
     None
@@ -3430,12 +3417,10 @@ fn draw_search_hint(
     } else {
         (room, String::new())
     };
-    let query_room = if editing {
-        field_width.saturating_sub(1)
-    } else {
-        field_width
-    };
+    let query_room = field_width.saturating_sub(cursor_cells);
     let fitted = sidebar::tail(query, query_room);
+    let fitted_width = sweep::cells(&fitted);
+    assert!(fitted_width <= query_room);
     let mut spans = vec![
         Span::styled(
             prefix,
@@ -3459,7 +3444,7 @@ fn draw_search_hint(
     buffer.set_line(area.x, area.y, &line, area.width);
     editing
         .then(|| {
-            let col = u16::try_from(prefix.len() + sweep::cells(&fitted)).unwrap_or(u16::MAX);
+            let col = u16::try_from(prefix.len() + fitted_width).expect("query fits the footer");
             crate::cursor::CursorPlacement::text_input(
                 ratatui::layout::Position::new(area.x.saturating_add(col), area.y),
                 area,
@@ -8045,25 +8030,71 @@ diff --git a/src/sample.rs b/src/sample.rs
 
     fn row_string(buffer: &Buffer, area: Rect, y: u16) -> String {
         (area.left()..area.right())
-            .map(|x| {
-                buffer
-                    .cell((x, y))
-                    .map_or(" ", ratatui::buffer::Cell::symbol)
-            })
+            .map(|x| buffer[(x, y)].symbol())
             .collect()
     }
 
     #[test]
+    fn disabled_footer_only_offers_tab_when_the_tree_can_take_focus() {
+        for (patch, width, tab) in [
+            (SAMPLE, 80, true),
+            (SAMPLE, SIDEBAR_PANE_COLS_MIN - 1, false),
+            ("", 80, false),
+        ] {
+            let mut pane = ReviewPane::loading();
+            assert!(pane.loaded(Ok(loaded_diff(patch)), rev(1)));
+            let area = Rect::new(2, 3, width, 6);
+            let mut buffer = Buffer::empty(area);
+            pane.draw_with_shortcuts(&mut buffer, area, true, None, SingleKeyShortcuts::Disabled);
+            let footer = row_string(&buffer, area, area.bottom() - 1);
+            assert!(footer.contains("Space menu"), "{footer:?}");
+            assert_eq!(footer.contains("Tab"), tab, "{footer:?}");
+            pane.key_with_capacity(
+                &KeyEvent::from(KeyCode::Tab),
+                true,
+                SingleKeyShortcuts::Disabled,
+            );
+            let PaneState::Loaded { viewer, .. } = &pane.state else {
+                panic!("loaded pane");
+            };
+            assert_eq!(viewer.is_tree_focused(), tab);
+        }
+    }
+
+    #[test]
+    fn narrow_footers_keep_whole_hints_and_one_column_errors_use_the_body() {
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Err("fatal".to_owned()), rev(1)));
+        for width in 1..=11 {
+            let area = Rect::new(2, 3, width, 3);
+            let mut buffer = Buffer::empty(area);
+            pane.draw_with_shortcuts(&mut buffer, area, true, None, SingleKeyShortcuts::Disabled);
+            let footer = row_string(&buffer, area, 5);
+            assert!(
+                matches!(footer.trim(), "…" | "Space" | "Space menu"),
+                "{footer:?}"
+            );
+            if width == 1 {
+                assert_eq!(row_string(&buffer, area, 4), "f");
+            }
+        }
+    }
+
+    #[test]
     fn review_footer_fits_every_mode_and_shortcut_setting_without_clipping_or_blanking() {
+        let normal = |context| HintMode::Normal {
+            context,
+            can_show_tree: true,
+        };
         let modes = [
             HintMode::Loading,
             HintMode::Failed,
             HintMode::Tree,
             HintMode::Visual,
-            HintMode::Normal(ReviewFindingsContext::None),
-            HintMode::Normal(ReviewFindingsContext::SummaryOnly),
-            HintMode::Normal(ReviewFindingsContext::Findings),
-            HintMode::Normal(ReviewFindingsContext::OnFinding),
+            normal(ReviewFindingsContext::None),
+            normal(ReviewFindingsContext::SummaryOnly),
+            normal(ReviewFindingsContext::Findings),
+            normal(ReviewFindingsContext::OnFinding),
         ];
         for width in [80u16, 120, 200] {
             let area = Rect::new(0, 0, width, 1);
@@ -8082,15 +8113,18 @@ diff --git a/src/sample.rs b/src/sample.rs
                         !trimmed.trim().is_empty(),
                         "footer blank at width={width} shortcuts={shortcuts:?}"
                     );
-                    let (tiers, fallbacks, _) = hint_tiers(mode);
-                    let matches_tier = tiers
-                        .iter()
-                        .map(|tier| menu::pane_hints(tier, shortcuts))
-                        .any(|tier| tier.as_ref() == trimmed)
-                        || fallbacks.contains(&trimmed);
+                    let expected_end = match mode {
+                        HintMode::Tree => "Esc back",
+                        HintMode::Visual => "Esc clear",
+                        HintMode::Normal { .. } if shortcuts == SingleKeyShortcuts::Disabled => {
+                            "Tab pane"
+                        }
+                        _ if shortcuts == SingleKeyShortcuts::Disabled => "Space menu",
+                        _ => "close",
+                    };
                     assert!(
-                        matches_tier,
-                        "footer truncated mid-word at width={width} shortcuts={shortcuts:?}: {trimmed:?}"
+                        trimmed.ends_with(expected_end),
+                        "{width} {shortcuts:?}: {trimmed:?}"
                     );
                     assert!(sweep::cells(trimmed) <= usize::from(width));
                 }
@@ -8107,7 +8141,7 @@ diff --git a/src/sample.rs b/src/sample.rs
             draw_hints(
                 &mut buffer,
                 area,
-                HintMode::Normal(ReviewFindingsContext::None),
+                normal(ReviewFindingsContext::None),
                 shortcuts,
             );
             let rendered = row_string(&buffer, area, 0);
@@ -8120,9 +8154,9 @@ diff --git a/src/sample.rs b/src/sample.rs
         for mode in [
             HintMode::Loading,
             HintMode::Failed,
-            HintMode::Normal(ReviewFindingsContext::OnFinding),
-            HintMode::Normal(ReviewFindingsContext::Findings),
-            HintMode::Normal(ReviewFindingsContext::SummaryOnly),
+            normal(ReviewFindingsContext::OnFinding),
+            normal(ReviewFindingsContext::Findings),
+            normal(ReviewFindingsContext::SummaryOnly),
         ] {
             let area = Rect::new(0, 0, 80, 1);
             let mut buffer = Buffer::empty(area);
@@ -8162,6 +8196,7 @@ diff --git a/src/sample.rs b/src/sample.rs
             panic!("pane should be loaded");
         };
 
+        let stale = DiffFailure::new("worktree changed");
         for width in [80u16, 120, 200] {
             let area = Rect::new(0, 0, width, 1);
             let mut buffer = Buffer::empty(area);
@@ -8169,7 +8204,7 @@ diff --git a/src/sample.rs b/src/sample.rs
                 &mut buffer,
                 area,
                 viewer,
-                Some("worktree changed"),
+                Some(&stale),
                 &pane.findings,
                 2,
                 SingleKeyShortcuts::Enabled,
@@ -8183,6 +8218,30 @@ diff --git a/src/sample.rs b/src/sample.rs
                 rendered.contains("stale: worktree changed"),
                 "header lost stale warning at {width}: {rendered:?}"
             );
+        }
+
+        let long_branch = Viewer::new(
+            Arc::clone(&diff.patch),
+            "main".to_owned(),
+            "feature/".repeat(24),
+        );
+        for width in [80, 120] {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            draw_header(
+                &mut buffer,
+                area,
+                &long_branch,
+                None,
+                &pane.findings,
+                2,
+                SingleKeyShortcuts::Enabled,
+            );
+            let header = row_string(&buffer, area, 0);
+            assert!(header.contains("2 notes"), "{header}");
+            assert!(header.contains("findings 1/1"), "{header}");
+            assert!(header.contains('…'), "{header}");
+            assert!(header.contains("[truncated]"), "{header}");
         }
 
         let bad_dir = tempfile::tempdir().unwrap();
@@ -8203,7 +8262,7 @@ diff --git a/src/sample.rs b/src/sample.rs
                 &mut buffer,
                 area,
                 viewer,
-                Some("worktree changed"),
+                Some(&stale),
                 &bad_pane.findings,
                 2,
                 SingleKeyShortcuts::Enabled,
@@ -8242,7 +8301,7 @@ diff --git a/src/sample.rs b/src/sample.rs
                 &mut buffer,
                 wide,
                 viewer,
-                Some("worktree changed"),
+                Some(&stale),
                 &pane.findings,
                 2,
                 shortcuts,
@@ -8279,7 +8338,7 @@ diff --git a/src/sample.rs b/src/sample.rs
             "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,4 @@\n",
         );
         for idx in 0..4 {
-            let _ = writeln!(patch, "+fn f{idx}() {{ {long_query}(); }}");
+            writeln!(patch, "+fn f{idx}() {{ {long_query}(); }}").unwrap();
         }
         let mut viewer = Viewer::new(
             Arc::new(Patch::parse(patch.as_bytes())),
@@ -8400,8 +8459,53 @@ diff --git a/src/sample.rs b/src/sample.rs
     }
 
     #[test]
+    fn search_cursor_follows_the_visible_graphemes_in_an_offset_pane() {
+        let query = format!("{}界e\u{301}", "a".repeat(40));
+        let area = Rect::new(7, 2, 10, 1);
+        let mut buffer = Buffer::empty(area);
+        let cursor = draw_hints(
+            &mut buffer,
+            area,
+            HintMode::SearchEditing {
+                query: &query,
+                found: None,
+            },
+            SingleKeyShortcuts::Alt,
+        )
+        .expect("editing shows a cursor");
+        assert_eq!(cursor.position, Position::new(area.right() - 1, area.y));
+        assert_eq!(buffer[cursor.position].symbol(), " ");
+        assert_eq!(buffer[(area.x + 2, area.y)].symbol(), "…");
+        assert_eq!(buffer[(area.right() - 4, area.y)].symbol(), "界");
+        assert_eq!(buffer[(area.right() - 2, area.y)].symbol(), "e\u{301}");
+    }
+
+    #[test]
+    fn diff_failure_bounds_diagnostics_before_wrapping_or_showing_a_stale_header() {
+        let mut pane = ReviewPane::loading();
+        let oversized = "界".repeat(DiffFailure::BYTES_MAX);
+        assert!(pane.loaded(Err(oversized.clone()), rev(1)));
+        let PaneState::Failed { why, .. } = &pane.state else {
+            panic!("first load failed");
+        };
+        assert!(why.0.len() <= DiffFailure::BYTES_MAX);
+        assert!(why.0.ends_with("界…"));
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(2)));
+        assert!(pane.loaded(Err(oversized), rev(3)));
+        let PaneState::Loaded {
+            stale: Some(why), ..
+        } = &pane.state
+        else {
+            panic!("failed reload keeps the last diff");
+        };
+        assert!(why.0.len() <= DiffFailure::BYTES_MAX);
+        assert!(why.0.ends_with("界…"));
+        assert_eq!(DiffFailure::new(" \n\t\x1b").0, "Could not read changes");
+    }
+
+    #[test]
     fn review_failed_state_wraps_error_across_diff_area_rows() {
-        let error = "git diff failed: fatal: bad revision 'origin/main...feat/review-pane-layout' (exit status 128)";
+        let error = "read diff failed: fatal: bad revision 'origin/main...feat/review-pane-layout' (exit status 128)";
         assert!(error.len() >= 90);
         let mut pane = ReviewPane::loading();
         assert!(pane.loaded(Err(error.to_owned()), rev(1)));
@@ -8411,7 +8515,7 @@ diff --git a/src/sample.rs b/src/sample.rs
         pane.draw_with_shortcuts(&mut buffer, area, true, None, SingleKeyShortcuts::Enabled);
         let body_rows: Vec<String> = (1..9).map(|y| row_string(&buffer, area, y)).collect();
         assert!(
-            body_rows[1].contains("git diff failed: fatal: bad revision"),
+            body_rows[1].contains("read diff failed: fatal: bad revision"),
             "first wrapped line missing: {body_rows:?}"
         );
         assert!(
@@ -8436,6 +8540,8 @@ diff --git a/src/sample.rs b/src/sample.rs
             None,
             SingleKeyShortcuts::Enabled,
         );
+        assert!(row_string(&short_buf, short, 1).contains("read diff failed"));
+        assert!(row_string(&short_buf, short, 2).contains("(exit status 128)"));
         let footer = row_string(&short_buf, short, 3);
         assert!(
             footer.contains("r reload"),
