@@ -152,8 +152,8 @@ struct LandHoldSheet<Options: View>: View {
 
     @Environment(Luned.self) private var luned
     @State private var kind: LandHoldKind
-    @State private var reason = ""
-    @State private var after: LandAfterChoice = .typed("")
+    @State private var reason: String
+    @State private var after: LandAfterChoice
 
     init(
         title: String,
@@ -161,6 +161,8 @@ struct LandHoldSheet<Options: View>: View {
         submitLabel: String,
         seat: WorktreeSeat,
         initialKind: LandHoldKind = .manual,
+        initialReason: String = "",
+        initialAfter: LandAfterChoice = .typed(""),
         @ViewBuilder options: () -> Options,
         onSubmit: @escaping (LandHold) -> Void,
         onCancel: @escaping () -> Void
@@ -173,6 +175,8 @@ struct LandHoldSheet<Options: View>: View {
         self.onSubmit = onSubmit
         self.onCancel = onCancel
         _kind = State(initialValue: initialKind)
+        _reason = State(initialValue: initialReason)
+        _after = State(initialValue: initialAfter)
     }
 
     private var targetReach: MachineReach? {

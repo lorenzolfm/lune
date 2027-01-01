@@ -243,4 +243,84 @@ struct FlowHoldTests {
             #expect(!coordinator.isBusy(target.seat))
         }
     }
+
+    @Test func landHoldDraftSeedsManualAndUnheldFlows() {
+        let seat = WorktreeSeat(machine: "mac", worktree: 1)
+
+        let heldManual = flow(
+            state: .held(noticeDismissed: false), detail: "wait for migration window")
+        #expect(heldManual.holdEditTitle == "Edit land hold")
+        #expect(
+            heldManual.landHoldDraft(for: seat, flows: [])
+                == LandHoldDraft(
+                    kind: .manual, reason: "wait for migration window", after: .typed("")))
+
+        let heldWithoutDetail = flow(state: .held(noticeDismissed: false), detail: nil)
+        #expect(heldWithoutDetail.holdEditTitle == "Edit land hold")
+        #expect(
+            heldWithoutDetail.landHoldDraft(for: seat, flows: [])
+                == LandHoldDraft(kind: .manual, reason: "", after: .typed("")))
+
+        let pendingManual = flow(state: .running, pendingLandHold: "wait for deploy")
+        #expect(pendingManual.holdEditTitle == "Edit land hold")
+        #expect(
+            pendingManual.landHoldDraft(for: seat, flows: [])
+                == LandHoldDraft(kind: .manual, reason: "wait for deploy", after: .typed("")))
+
+        let unheld = flow(state: .running)
+        #expect(unheld.holdEditTitle == "Hold before land")
+        #expect(
+            unheld.landHoldDraft(for: seat, flows: [])
+                == LandHoldDraft(kind: .manual, reason: "", after: .typed("")))
+    }
+
+    @Test func landHoldDraftSeedsLandAfterReferencesAndActiveFlows() {
+        let seat = WorktreeSeat(machine: "mac", worktree: 1)
+        let entry = { (worktree: UInt64, machine: String, name: String, flow: Flow) in
+            FlowEntry(
+                machine: machine,
+                project: ProjectTag(id: 1, name: "lune", colour: .blue),
+                worktree: worktree,
+                worktreeName: name,
+                flow: flow,
+                terminal: nil)
+        }
+        let activeFlows = [
+            entry(1, "mac", "feat-self", flow(state: .running)),
+            entry(2, "mac", "feat-other", flow(state: .running)),
+            entry(3, "mac", "feat-merged", flow(state: .merged)),
+            entry(4, "linux", "feat-remote", flow(state: .running)),
+        ]
+
+        let prRef = flow(state: .queued, pendingLandHold: "lands after #42", landAfter: "#42")
+        #expect(prRef.holdEditTitle == "Edit land hold")
+        #expect(
+            prRef.landHoldDraft(for: seat, flows: activeFlows)
+                == LandHoldDraft(kind: .landAfter, reason: "", after: .typed("#42")))
+
+        let prURL = "https://github.com/lorenzolfm/lune/pull/1606"
+        let heldPrURL = flow(
+            state: .held(noticeDismissed: false), detail: "waiting for \(prURL)", landAfter: prURL)
+        #expect(
+            heldPrURL.landHoldDraft(for: seat, flows: activeFlows)
+                == LandHoldDraft(kind: .landAfter, reason: "", after: .typed(prURL)))
+
+        let activeWorktree = flow(
+            state: .running, pendingLandHold: "lands after feat-other", landAfter: "feat-other")
+        #expect(
+            activeWorktree.landHoldDraft(for: seat, flows: activeFlows)
+                == LandHoldDraft(kind: .landAfter, reason: "", after: .flow(worktree: 2)))
+
+        let staleWorktree = flow(
+            state: .running, pendingLandHold: "lands after feat-merged", landAfter: "feat-merged")
+        #expect(
+            staleWorktree.landHoldDraft(for: seat, flows: activeFlows)
+                == LandHoldDraft(kind: .landAfter, reason: "", after: .typed("feat-merged")))
+
+        let remoteWorktree = flow(
+            state: .running, pendingLandHold: "lands after feat-remote", landAfter: "feat-remote")
+        #expect(
+            remoteWorktree.landHoldDraft(for: seat, flows: activeFlows)
+                == LandHoldDraft(kind: .landAfter, reason: "", after: .typed("feat-remote")))
+    }
 }

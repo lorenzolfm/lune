@@ -177,11 +177,16 @@ private struct FlowHoldEditModifier: ViewModifier {
                     set: { if $0 == nil { coordinator.dismissHoldEdit() } }
                 )
             ) { target in
+                let draft = target.flow.landHoldDraft(
+                    for: target.seat, flows: luned.model?.flows ?? [])
                 LandHoldSheet(
-                    title: "Hold before land",
+                    title: target.flow.holdEditTitle,
                     message: target.flow.holdEditMessage(worktree: target.worktreeName),
                     submitLabel: "Save hold",
                     seat: target.seat,
+                    initialKind: draft.kind,
+                    initialReason: draft.reason,
+                    initialAfter: draft.after,
                     options: { EmptyView() },
                     onSubmit: { landHold in
                         coordinator.submitHoldEdit(

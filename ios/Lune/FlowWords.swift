@@ -1,6 +1,12 @@
 import Foundation
 import LunePhone
 
+struct LandHoldDraft: Equatable {
+    let kind: LandHoldKind
+    let reason: String
+    let after: LandAfterChoice
+}
+
 extension WorktreeFlow {
     var active: Flow? {
         if case .active(let flow) = self { flow } else { nil }
@@ -69,6 +75,28 @@ extension Flow {
             return "Lands after \(landAfter)"
         }
         return "Hold before land: \(hold)"
+    }
+
+    var holdEditTitle: String {
+        hasLandHold ? "Edit land hold" : "Hold before land"
+    }
+
+    func landHoldDraft(for seat: WorktreeSeat, flows: [FlowEntry]) -> LandHoldDraft {
+        if let landAfter {
+            let activeFlows = flows.landingBefore(seat)
+            let after: LandAfterChoice
+            if let match = activeFlows.first(where: { $0.worktreeName == landAfter }) {
+                after = .flow(worktree: match.worktree)
+            } else {
+                after = .typed(landAfter)
+            }
+            return LandHoldDraft(kind: .landAfter, reason: "", after: after)
+        }
+        if hasLandHold {
+            let reason = isHeld ? (detail ?? "") : (pendingLandHold ?? "")
+            return LandHoldDraft(kind: .manual, reason: reason, after: .typed(""))
+        }
+        return LandHoldDraft(kind: .manual, reason: "", after: .typed(""))
     }
 
     func holdEditMessage(worktree: String) -> String {
