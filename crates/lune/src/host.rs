@@ -544,6 +544,10 @@ pub enum Event {
         number: NonZeroU64,
         fetched: Fetched,
     },
+    VoiceSpeaking {
+        number: u64,
+        text: String,
+    },
     Voiced {
         number: u64,
         ended: Result<(), String>,
@@ -10563,6 +10567,10 @@ impl App {
                 dirty
             }
             Event::Fetched { number, fetched } => self.fetched(number, &fetched, now),
+            Event::VoiceSpeaking { number, text } => self
+                .aloud
+                .as_mut()
+                .is_some_and(|aloud| aloud.speaking(number, &text)),
             Event::Voiced { number, ended } => {
                 if let Some(why) = self
                     .aloud

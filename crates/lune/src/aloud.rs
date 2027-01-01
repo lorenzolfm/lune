@@ -429,6 +429,21 @@ impl Queue {
         }
     }
 
+    fn speaking(&mut self, number: u64, text: &str) -> bool {
+        let Some(now) = &mut self.now else {
+            return false;
+        };
+        if now.number != number {
+            return false;
+        }
+        let next = one_line(text, SHOWN_CHARS);
+        if next.is_empty() || now.text == next {
+            return false;
+        }
+        now.text = next;
+        true
+    }
+
     fn ended(&mut self, number: u64) -> bool {
         let reading = self.now.as_ref().is_some_and(|now| now.number == number);
         if reading {
@@ -899,6 +914,11 @@ impl Aloud {
     fn keep_held(&self) {
         self.held
             .store(self.dictating || self.queue.paused, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn speaking(&mut self, number: u64, text: &str) -> bool {
+        self.queue.speaking(number, text)
     }
 
     #[must_use]
@@ -2130,6 +2150,80 @@ mod tests {
                     assert_eq!(icon.is_some(), spot, "{button:?} in {width}: {row:?}");
                     if let Some(icon) = icon {
                         assert!(hit(icon), "{button:?} at {icon} in {width}: {row:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn speaking_updates_matching_utterance_and_sanitizes_text() {
+        let mut queue = Queue::default();
+        let _quiet = reading(&mut queue, 7);
+        assert!(queue.speaking(7, "  first\n\tsegment  "));
+        assert_eq!(queue.now.as_ref().unwrap().text, "first segment");
+        assert!(
+            !queue.speaking(7, "first segment"),
+            "identical segment should not mark dirty"
+        );
+        assert!(
+            !queue.speaking(7, "   \n\t "),
+            "blank segment should not clear shown text"
+        );
+        assert_eq!(queue.now.as_ref().unwrap().text, "first segment");
+
+        let long = "x".repeat(SHOWN_CHARS + 20);
+        assert!(queue.speaking(7, &long));
+        assert_eq!(
+            queue.now.as_ref().unwrap().text.chars().count(),
+            SHOWN_CHARS
+        );
+    }
+
+    #[test]
+    fn speaking_ignores_stale_or_stopped_utterance_numbers() {
+        let mut queue = Queue::default();
+        assert!(!queue.speaking(1, "nothing playing"));
+
+        let _quiet = reading(&mut queue, 3);
+        assert!(queue.speaking(3, "active segment"));
+        assert!(!queue.speaking(2, "late segment"));
+        assert!(!queue.speaking(4, "future segment"));
+        assert_eq!(queue.now.as_ref().unwrap().text, "active segment");
+
+        assert!(queue.stop());
+        assert!(!queue.speaking(3, "after stop"));
+        assert!(queue.now.is_none());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn aloud_speaking_updates_shown_text_and_keeps_buttons_aligned() {
+        let (mut aloud, _quiet) = aloud_reading();
+        assert!(!aloud.speaking(99, "wrong number"));
+        for snippet in [
+            "Short.",
+            "A medium spoken sentence with punctuation!",
+            "A much longer spoken clause that must truncate cleanly before the speed badge and buttons on narrow bars.",
+        ] {
+            assert!(aloud.speaking(1, snippet));
+            let shown = aloud.shown().expect("reading is shown");
+            assert!(matches!(
+                &shown,
+                Shown::Reading { text, .. } if text == snippet
+            ));
+            for width in [16u16, 28, 48] {
+                let (line, spots) = shown.line(usize::from(width));
+                let area = Rect::new(0, 0, width, 1);
+                let mut buffer = Buffer::empty(area);
+                buffer.set_line(0, 0, &line, width);
+                let placed = spots.placed(area);
+                for button in [Button::Pause, Button::Stop] {
+                    let icon = (0..width).find(|x| buffer[(*x, 0)].symbol() == button.icon());
+                    let hit = |x| placed.at(Position::new(x, 0)) == Some(&button);
+                    assert_eq!(icon.is_some(), (0..width).any(hit));
+                    if let Some(icon) = icon {
+                        assert!(hit(icon));
                     }
                 }
             }
