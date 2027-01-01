@@ -120,7 +120,7 @@ let
       xcrun
     ];
     text = ''
-      prefix="lune tests "
+      prefix="lune-tests "
 
       ${findRuntime}
 
@@ -130,8 +130,11 @@ let
             '.devices[][] | select(.name | startswith($prefix)) | "\(.udid) \(.name | ltrimstr($prefix))"' |
           while read -r udid owner; do
             if [[ "$owner" =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null; then
-              xcrun simctl delete "$udid"
-              echo "dev ios: deleted the simulator of a test run that was killed ($udid)" >&2
+              if xcrun simctl delete "$udid"; then
+                echo "dev ios: deleted the simulator of a test run that was killed ($udid)" >&2
+              else
+                echo "dev ios: could not delete the simulator of a test run that was killed ($udid)" >&2
+              fi
             fi
           done
       }
