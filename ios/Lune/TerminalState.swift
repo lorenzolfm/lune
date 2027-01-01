@@ -1,6 +1,11 @@
 import Accessibility
 import LunePhone
 
+struct TerminalPlace: Hashable {
+    let terminal: TerminalKey
+    let title: String
+}
+
 enum TerminalRun: Equatable {
     case idle
     case running(opens: UInt64)
@@ -78,6 +83,41 @@ struct TerminalAutoRetry: Equatable {
     }
 }
 
+enum TerminalManualRetry: Equatable {
+    case idle
+    case refreshing
+    case reopened(At)
+
+    mutating func begin(viewing: TerminalRun, seeing: Seeing) -> Bool {
+        guard case .running = viewing, seeing.isEnded, self != .refreshing else { return false }
+        self = .refreshing
+        return true
+    }
+
+    mutating func finish(seeing: Seeing, reachedRoute: At?) -> Bool {
+        guard self == .refreshing else { return false }
+        guard seeing.awaitsFrames else {
+            self = .idle
+            return false
+        }
+        self = reachedRoute.map(Self.reopened) ?? .idle
+        return true
+    }
+
+    mutating func shouldReopenForRoute(
+        _ route: At?, viewing: TerminalRun, seeing: Seeing
+    ) -> Bool {
+        guard let route else {
+            if case .reopened = self { self = .idle }
+            return false
+        }
+        let alreadyOpened = self == .reopened(route)
+        self = .idle
+        guard case .running = viewing else { return false }
+        return seeing.awaitsFrames && !alreadyOpened
+    }
+}
+
 enum Seeing {
     case opening
     case shown(TerminalGridStore, through: TerminalView)
@@ -94,6 +134,8 @@ enum Seeing {
         }
     }
 
+    var isShown: Bool { if case .shown = self { true } else { false } }
+
     var isEnded: Bool {
         if case .ended = self { true } else { false }
     }
@@ -109,6 +151,16 @@ enum Seeing {
         switch self {
         case .paused(let store): .reopening(store)
         case .opening, .shown, .reopening, .closed, .ended: self
+        }
+    }
+
+    var retrying: Seeing {
+        switch self {
+        case .shown, .closed: self
+        case .paused(let store), .reopening(let store), .ended(_, let store?):
+            .reopening(store)
+        case .opening, .ended(_, nil):
+            .opening
         }
     }
 

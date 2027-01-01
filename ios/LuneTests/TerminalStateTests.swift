@@ -240,7 +240,8 @@ extension TerminalStateTests {
             #expect(
                 retry.run(viewing: viewing, seeing: ended, isShowing: false, hasRoute: true)
                     == .scheduled(attempt: index, opens: opens, delay: delay))
-            #expect(retry.recordAttempt())
+            let recorded = retry.recordAttempt()
+            #expect(recorded)
         }
 
         #expect(retry.attempts == retry.maxAttempts)
@@ -249,14 +250,16 @@ extension TerminalStateTests {
             retry.run(
                 viewing: .running(opens: 99), seeing: ended, isShowing: false, hasRoute: true)
                 == .idle)
-        #expect(!retry.recordAttempt())
+        let excess = retry.recordAttempt()
+        #expect(!excess)
     }
 
     @Test func autoRetryResumesAfterResetAndRespectsActivityRouteAndInFlightShow() {
         var retry = TerminalAutoRetry()
         let ended = Seeing.ended("timeout", last: nil)
         for _ in 0..<retry.maxAttempts {
-            #expect(retry.recordAttempt())
+            let recorded = retry.recordAttempt()
+            #expect(recorded)
         }
         #expect(!retry.canRetry)
         #expect(
@@ -295,6 +298,89 @@ extension TerminalStateTests {
                     == .idle)
         }
         #expect(Seeing.ended("lost", last: nil).isEnded)
+    }
+
+    @Test func recoveredRouteSupersedesRefreshAndLeavesRetryAvailable() {
+        var retry = TerminalManualRetry.idle
+        let route = At(via: "hub", on: "vps")
+        let run = TerminalRun.running(opens: 1)
+        let store = TerminalGridStore(sampleGrid())
+        let ended = Seeing.ended("refused", last: store)
+        let retrying = ended.retrying
+        func begin() -> Bool { retry.begin(viewing: run, seeing: ended) }
+        func routeReopen(_ route: At?) -> Bool {
+            retry.shouldReopenForRoute(route, viewing: run, seeing: retrying)
+        }
+
+        #expect(retrying.store === store)
+        #expect(begin())
+        #expect(!begin())
+        #expect(!routeReopen(nil))
+        #expect(retry == .refreshing)
+        #expect(routeReopen(route))
+        #expect(retry == .idle)
+        let stale = retry.finish(seeing: retrying, reachedRoute: route)
+        #expect(!stale)
+        #expect(begin())
+    }
+
+    @Test func completedRetrySuppressesOnlyTheMatchingRouteUntilLoss() {
+        var retry = TerminalManualRetry.idle
+        let route = At(via: "hub", on: "vps")
+        let backup = At(via: "mac", on: "vps")
+        let run = TerminalRun.running(opens: 1)
+        let ended = Seeing.ended("refused", last: nil)
+        func begin() -> Bool { retry.begin(viewing: run, seeing: ended) }
+        func finish(_ route: At?) -> Bool {
+            retry.finish(seeing: ended.retrying, reachedRoute: route)
+        }
+        func routeReopen(_ route: At?) -> Bool {
+            retry.shouldReopenForRoute(route, viewing: run, seeing: ended.retrying)
+        }
+
+        #expect(begin())
+        #expect(finish(route))
+        #expect(!routeReopen(route))
+        #expect(routeReopen(backup))
+
+        #expect(begin())
+        #expect(finish(route))
+        #expect(!routeReopen(nil))
+        #expect(routeReopen(route))
+
+        #expect(begin())
+        #expect(finish(nil))
+        #expect(retry == .idle)
+        #expect(routeReopen(route))
+    }
+
+    @Test func onlyActiveEndedTerminalsCanStartManualRetry() {
+        var retry = TerminalManualRetry.idle
+        let route = At(via: "mac", on: nil)
+        let run = TerminalRun.running(opens: 1)
+        let store = TerminalGridStore(sampleGrid())
+        let ended = Seeing.ended("refused", last: nil)
+        func begin(_ viewing: TerminalRun, _ seeing: Seeing) -> Bool {
+            retry.begin(viewing: viewing, seeing: seeing)
+        }
+        func routeReopen(_ viewing: TerminalRun, _ seeing: Seeing) -> Bool {
+            retry.shouldReopenForRoute(route, viewing: viewing, seeing: seeing)
+        }
+
+        for seeing in [Seeing.closed, .opening, .paused(store), .reopening(store)] {
+            #expect(!begin(run, seeing))
+        }
+        #expect(!begin(.idle, ended))
+        #expect(!routeReopen(.idle, ended))
+        #expect(!routeReopen(run, .closed))
+        #expect(begin(run, ended))
+        let reopened = retry.finish(seeing: .closed, reachedRoute: route)
+        #expect(!reopened)
+        #expect(retry == .idle)
+        guard case .closed = Seeing.closed.retrying else {
+            Issue.record("expected closed to remain closed on retry")
+            return
+        }
     }
 }
 
