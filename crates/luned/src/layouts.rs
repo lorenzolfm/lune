@@ -1292,13 +1292,17 @@ impl TabView {
             TabView::Board => View::Board(id),
         }
     }
+}
 
-    fn label(self) -> &'static str {
-        match self {
-            TabView::Findings => "findings",
-            TabView::Dashboard => "dashboard",
-            TabView::Board => "board",
-        }
+fn non_terminal_label(view: &View) -> &'static str {
+    match view {
+        View::Terminal(_) => unreachable!("a terminal view opens through open"),
+        View::Welcome(_) => "welcome",
+        View::Review(_) => "review",
+        View::Findings(_) => "findings",
+        View::Dashboard(_) => "dashboard",
+        View::File { .. } => "file",
+        View::Board(_) => "board",
     }
 }
 
@@ -5823,12 +5827,14 @@ impl Layouts {
     fn open_non_terminal(
         &mut self,
         client: ClientId,
-        worktree: WorktreeId,
         view: View,
         placed: Placed,
-        size: Size,
-        label: &str,
     ) -> Result<(), String> {
+        let label = non_terminal_label(&view);
+        let (worktree, _) = self.clients[&client]
+            .showing()
+            .expect("a showing client opens a view");
+        let size = self.size_of(client);
         let id = layout::Leaf::id(&view);
         self.changed(Change::Open {
             worktree,
@@ -5847,9 +5853,10 @@ impl Layouts {
             projects.holding_terminal(id).is_none(),
             "{label} view {id} runs no terminal"
         );
-        if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
-            *focus = Some(id);
-        }
+        let ClientPlace::Showing { focus, .. } = &mut self.client(client).place else {
+            unreachable!("a showing client opens a {label} view {id}");
+        };
+        *focus = Some(id);
         let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
         assert_eq!(last_focus, Ok(Some(id)), "{label} view {id} opens focused");
         Ok(())
@@ -5869,14 +5876,7 @@ impl Layouts {
             BesideLaid::Largest
         };
         let (placed, _) = placement(shown.layout(), focus, beside, view, size)?;
-        self.open_non_terminal(
-            client,
-            worktree,
-            View::Welcome(view),
-            placed,
-            size,
-            "welcome",
-        )
+        self.open_non_terminal(client, View::Welcome(view), placed)
     }
 
     fn review(&mut self, client: ClientId) -> Result<(), String> {
@@ -5888,7 +5888,7 @@ impl Layouts {
         let projects = self.kept()?;
         let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
         let (placed, _) = placement(shown.layout(), None, BesideLaid::Tab, view, size)?;
-        self.open_non_terminal(client, worktree, View::Review(view), placed, size, "review")
+        self.open_non_terminal(client, View::Review(view), placed)
     }
 
     fn open_in_a_tab(&mut self, client: ClientId, asked: TabView) -> Result<(), String> {
@@ -5910,16 +5910,8 @@ impl Layouts {
         if let Some(view) = existing {
             return self.focus(client, view);
         }
-        let size = self.size_of(client);
         let view = self.store.fresh().map_err(Failed::said)?;
-        self.open_non_terminal(
-            client,
-            worktree,
-            asked.view(view),
-            placed,
-            size,
-            asked.label(),
-        )
+        self.open_non_terminal(client, asked.view(view), placed)
     }
 
     fn file(&mut self, client: ClientId, path: RelativePath) -> Result<(), String> {
@@ -5942,29 +5934,18 @@ impl Layouts {
         let projects = self.kept()?;
         let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
         let (placed, _) = placement(shown.layout(), None, BesideLaid::Tab, view, size)?;
-        self.open_non_terminal(
-            client,
-            worktree,
-            View::File { id: view, path },
-            placed,
-            size,
-            "file",
-        )
+        self.open_non_terminal(client, View::File { id: view, path }, placed)
     }
 
     fn open_findings_background(&mut self, worktree: WorktreeId) -> Result<ViewId, String> {
         let (existing, previous_focus, placed, size) = {
             let projects = self.kept()?;
             let (_, shown) = projects.find(worktree).ok_or("the worktree is gone")?;
-            let existing = shown.layout().views().find_map(|view| match view {
-                View::Findings(id) => Some(*id),
-                View::Terminal(_)
-                | View::Welcome(_)
-                | View::Review(_)
-                | View::Dashboard(_)
-                | View::File { .. }
-                | View::Board(_) => None,
-            });
+            let existing = shown
+                .layout()
+                .views()
+                .find(|view| TabView::Findings.is(view));
+            let existing = existing.map(layout::Leaf::id);
             let previous_focus = shown.layout().last_focus();
             let placed = if shown.layout().laid().is_some() {
                 Placed::Tab
