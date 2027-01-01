@@ -1,17 +1,25 @@
 import SwiftUI
 
 struct AdaptiveRowHeader<Title: View, Trailing: View>: View {
+    enum TrailingWidth {
+        case compact
+        case flexible
+    }
+
     let alignment: VerticalAlignment
+    let trailingWidth: TrailingWidth
     let title: Title
     let trailing: Trailing
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(
         alignment: VerticalAlignment = .firstTextBaseline,
+        trailingWidth: TrailingWidth = .compact,
         @ViewBuilder title: () -> Title,
         @ViewBuilder trailing: () -> Trailing
     ) {
         self.alignment = alignment
+        self.trailingWidth = trailingWidth
         self.title = title()
         self.trailing = trailing()
     }
@@ -24,7 +32,7 @@ struct AdaptiveRowHeader<Title: View, Trailing: View>: View {
                 title
                     .frame(maxWidth: .infinity, alignment: .leading)
                 trailing
-                    .layoutPriority(1)
+                    .layoutPriority(trailingWidth == .compact ? 1 : 0)
             }
         }
     }

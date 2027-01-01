@@ -54,7 +54,7 @@ struct AgentStatusHeader: View {
         if let agent {
             Section {
                 VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
-                    AdaptiveRowHeader {
+                    AdaptiveRowHeader(trailingWidth: .flexible) {
                         HStack(spacing: Palette.Spacing.inline) {
                             StatusDot(
                                 tint: agent.mark.tint,

@@ -259,7 +259,7 @@ struct ProjectSections<Row: View>: View {
             Section {
                 ForEach(section.agents, id: \.identity, content: row)
             } header: {
-                AdaptiveRowHeader {
+                AdaptiveRowHeader(trailingWidth: .flexible) {
                     if let project = section.key.project {
                         ProjectLabel(project: project)
                     } else {
