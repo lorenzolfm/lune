@@ -20,13 +20,11 @@ struct AdaptiveRowHeader<Title: View, Trailing: View>: View {
         if dynamicTypeSize.isAccessibilitySize {
             stacked
         } else {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: alignment) {
-                    title
-                    Spacer()
-                    trailing
-                }
-                stacked
+            HStack(alignment: alignment, spacing: Palette.Spacing.inline) {
+                title
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                trailing
+                    .layoutPriority(1)
             }
         }
     }
