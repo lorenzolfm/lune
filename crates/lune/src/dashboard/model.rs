@@ -549,11 +549,15 @@ impl Work {
 
     #[must_use]
     pub fn reached(&self) -> Vec<Machine> {
-        let reached = self
-            .machines
+        self.reached_machines().cloned().collect()
+    }
+
+    pub(crate) fn reached_machines(&self) -> impl Iterator<Item = &Machine> {
+        assert!(self.machines.len() <= hardware::MACHINES_MAX);
+        self.machines
             .iter()
-            .filter(|it| matches!(it.reach, Reach::Here | Reach::Reached));
-        reached.map(|it| it.on.clone()).collect()
+            .filter(|it| matches!(it.reach, Reach::Here | Reach::Reached))
+            .map(|it| &it.on)
     }
 }
 

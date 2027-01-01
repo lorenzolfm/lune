@@ -8873,6 +8873,22 @@ impl MakingMenu {
     }
 
     #[must_use]
+    pub fn flow_link(&self) -> Option<(&Link, Wanted)> {
+        match &self.stage {
+            MakingStage::Pulling {
+                work: Work::Link(link),
+                pulls: pulls @ (Pulls::Ship { .. } | Pulls::Review { .. }),
+            } => Some((link, pulls.pull().wanted())),
+            _ => None,
+        }
+    }
+
+    pub fn redirect_flow(&mut self, on: Machine) {
+        assert!(self.flow_link().is_some());
+        self.context = Context::of_machine(on, self.context.origin());
+    }
+
+    #[must_use]
     pub fn making(&self) -> Option<&Work> {
         match &self.stage {
             MakingStage::Pulling { work, .. } => Some(work),
