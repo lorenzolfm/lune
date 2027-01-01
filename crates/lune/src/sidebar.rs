@@ -15313,6 +15313,8 @@ impl SidebarState {
     }
 
     fn draw_collapsed_rows(&self, buffer: &mut Buffer, area: Rect) {
+        const SPACER_ROW: usize = 1;
+
         assert!(
             matches!(self.viewport, Viewport::Collapsed { area: collapsed, .. } if collapsed == area),
             "a collapsed sidebar is collapsed for the area it draws into"
@@ -15343,6 +15345,9 @@ impl SidebarState {
             lines.len() <= HEADER + TALLIES_MAX + 1,
             "collapsed sidebar lines fit header, tallies, and play mark"
         );
+        if lines.len() > usize::from(area.height) {
+            lines.remove(SPACER_ROW);
+        }
         put(buffer, area, &lines, self.framing());
     }
 
@@ -19704,25 +19709,41 @@ mod tests {
         ];
         agents.extend((3..=103).map(|id| agent("s", id, Status::Shell, None)));
         sidebar.hear(host(vec![session("s", 10, views)], agents));
-        let strip = |sidebar: &mut Sidebar, now| {
+        let strip = |sidebar: &mut Sidebar, height, now| {
             let _ = sidebar.ticked(now, false);
-            let buffer = collapsed(sidebar, 6, now);
+            let buffer = collapsed(sidebar, height, now);
             let line = |y| {
                 (0..COLLAPSED_ROWS - 1)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
             };
-            (0..6)
+            (0..height)
                 .map(|y| line(y).trim_end().to_owned())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            strip(&mut sidebar, moment(160_500)),
+            strip(&mut sidebar, 6, moment(160_500)),
             ["───", "", "◈1", "•1", "$1…", ""]
         );
         assert_eq!(
-            strip(&mut sidebar, moment(161_000)),
+            strip(&mut sidebar, 6, moment(161_000)),
             ["───", "", "◈1", "•1", "⠋1", "$1…"]
+        );
+        assert_eq!(
+            strip(&mut sidebar, 5, moment(161_000)),
+            ["───", "◈1", "•1", "⠋1", "$1…"]
+        );
+        assert!(sidebar.aloud(Some(aloud::Shown::Fetching {
+            got: 0,
+            paused: true,
+        })));
+        assert_eq!(
+            strip(&mut sidebar, 6, moment(161_000)),
+            ["───", "◈1", "•1", "⠋1", "$1…", aloud::PLAY]
+        );
+        assert_eq!(
+            strip(&mut sidebar, 7, moment(161_000)),
+            ["───", "", "◈1", "•1", "⠋1", "$1…", aloud::PLAY]
         );
     }
 
