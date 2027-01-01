@@ -146,7 +146,7 @@ private struct MainTabs: View {
             machines = false
             chats.full = false
         }
-        .overlay(alignment: .top) {
+        .safeAreaInset(edge: .top, spacing: 0) {
             if pairing.isPairing && !machines {
                 PairingProgressOverlay()
             }
@@ -264,24 +264,39 @@ private struct UsageTab: View {
     }
 }
 
-private struct PairingProgressOverlay: View {
+struct PairingProgressOverlay: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
         HStack(spacing: 8) {
             DecorativeSpinner(controlSize: .small)
             Text("Pairing…")
                 .font(Palette.Typography.rowSubtitle.weight(.medium))
                 .foregroundStyle(Palette.text)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Palette.surface, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(Palette.border, lineWidth: 1)
+        .background {
+            switch PillShape(for: dynamicTypeSize) {
+            case .capsule:
+                pillBackground(Capsule())
+            case .roundedRectangle:
+                pillBackground(RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius))
+            }
         }
-        .padding(.top, 8)
-        .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+        .background(Palette.ink)
+        .allowsHitTesting(false)
+    }
+
+    private func pillBackground(_ shape: some InsettableShape) -> some View {
+        shape.fill(Palette.surface)
+            .overlay { shape.strokeBorder(Palette.border, lineWidth: 1) }
     }
 }
 
