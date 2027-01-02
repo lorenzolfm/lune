@@ -63,10 +63,11 @@ impl FakeSsh {
         };
         fs::create_dir(&ssh.to).unwrap();
         let text = r#"to="${0%/*}/ssh-to"
-quiet= batch= control= control_path=
+quiet= batch= config= control= control_path=
 while [ $# -gt 0 ]; do
     case "$1" in
         -T) quiet=yes; shift ;;
+        -F) config="$2"; shift 2 ;;
         -O) control="$2"; shift 2 ;;
         -o)
             case "$2" in
@@ -81,9 +82,16 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$control" ]; then
     if [ "$control" = exit ]; then
-        if [ -n "$control_path" ]; then
-            rm -f "$control_path"
+        if [ "$config" != /dev/null ] || [ -z "$batch" ] || [ -z "$control_path" ] || [ $# -ne 1 ]; then
+            echo "this ssh expects -F /dev/null -O exit -o BatchMode=yes -o ControlPath=... destination" >&2
+            exit 255
         fi
+        destination="$1"
+        echo exit >> "$to/$destination.exits"
+        if [ -x "$to/$destination.exit" ]; then
+            LUNE_TEST_CONTROL_PATH="$control_path" exec "$to/$destination.exit"
+        fi
+        rm -f "$control_path"
         exit 0
     fi
     echo "this ssh knows no -O $control" >&2
@@ -122,16 +130,27 @@ LUNE_TEST_CONTROL_PATH="$control_path" exec "$to/$destination"
 
     fn reaches_with_control_socket(&self, destination: &str, vars: Vars) {
         let text = format!(
-            "if [ -n \"$LUNE_TEST_CONTROL_PATH\" ]; then\n\
+            "if [ -z \"$LUNE_TEST_CONTROL_PATH\" ]; then\n\
+             echo 'expected ControlPath to be configured' >&2\n\
+             exit 255\n\
+             fi\n\
              if [ -e \"$LUNE_TEST_CONTROL_PATH\" ]; then\n\
              exec sleep 60\n\
              fi\n\
              : > \"$LUNE_TEST_CONTROL_PATH\"\n\
-             fi\n\
              {}",
             bridge(&vars),
         );
         script(&self.to.join(destination), &text);
+    }
+
+    fn control_exit_runs(&self, destination: &str, body: &str) {
+        script(&self.to.join(format!("{destination}.exit")), body);
+    }
+
+    fn exits(&self, destination: &str) -> usize {
+        let exits = fs::read_to_string(self.to.join(format!("{destination}.exits")));
+        exits.unwrap_or_default().lines().count()
     }
 
     pub fn runs_lune(&self, destination: &str, vars: Vars) {
@@ -678,9 +697,31 @@ fn a_dropped_bridge_is_unreached_with_its_projects_while_reconnecting() {
     reached(&here, "far", |far| names(far) == ["kept"]);
 }
 
+fn host_with_control_socket_room() -> Host {
+    let mut host = Host::new();
+    let far: luned::Destination = "far".parse().unwrap();
+    let has_control = |root: &Path| {
+        luned::sharing(&root.join("lune"), &far)
+            .iter()
+            .any(|arg| arg.to_string_lossy().starts_with("ControlPath="))
+    };
+    if !has_control(host.runtime.path()) {
+        host.runtime = tempfile::Builder::new()
+            .prefix("r")
+            .tempdir_in("/tmp")
+            .unwrap();
+    }
+    assert!(
+        has_control(host.runtime.path()),
+        "runtime folder has room for a control socket: {}",
+        host.runtime.path().display()
+    );
+    host
+}
+
 #[test]
 fn a_dropped_bridge_clears_its_stale_control_socket_before_reconnecting() {
-    let here = Host::new();
+    let here = host_with_control_socket_room();
     let far = Host::new();
     let ssh = FakeSsh::new(here.bin());
     ssh.reaches_with_control_socket("far", far.vars());
@@ -699,6 +740,7 @@ fn a_dropped_bridge_clears_its_stale_control_socket_before_reconnecting() {
     project_named(&far, "after");
     reached(&here, "far", |far| names(far) == ["after", "kept"]);
     assert_eq!(ssh.runs("far"), runs + 1);
+    assert_eq!(ssh.exits("far"), 1);
     assert!(
         !daemon
             .said()
@@ -707,6 +749,82 @@ fn a_dropped_bridge_clears_its_stale_control_socket_before_reconnecting() {
         "{:?}",
         daemon.said()
     );
+}
+
+#[test]
+fn a_dropped_bridge_unlinks_stale_control_socket_when_ssh_exit_fails() {
+    let here = host_with_control_socket_room();
+    let far = Host::new();
+    let ssh = FakeSsh::new(here.bin());
+    ssh.reaches_with_control_socket("far", far.vars());
+    ssh.control_exit_runs("far", "exit 255\n");
+    let _far = start(far.vars()).unwrap();
+    project_named(&far, "kept");
+    hosts(&here, "far\n");
+    let mut daemon = start(here.vars()).unwrap();
+    reached(&here, "far", |far| names(far) == ["kept"]);
+
+    let bridges = ssh.bridges("far");
+    assert_eq!(bridges.len(), 1);
+    let runs = ssh.runs("far");
+    let bridge = Pid::from_raw(i32::try_from(bridges[0]).unwrap()).unwrap();
+    kill_process(bridge, Signal::KILL).unwrap();
+
+    project_named(&far, "after");
+    reached(&here, "far", |far| names(far) == ["after", "kept"]);
+    assert_eq!(ssh.runs("far"), runs + 1);
+    assert_eq!(ssh.exits("far"), 1);
+    assert!(
+        !daemon
+            .said()
+            .iter()
+            .any(|line| line.contains("far: unreached: ")),
+        "{:?}",
+        daemon.said()
+    );
+}
+
+#[test]
+fn a_dropped_bridge_forces_socket_cleanup_when_ssh_exit_hangs() {
+    let here = host_with_control_socket_room();
+    let far = Host::new();
+    let ssh = FakeSsh::new(here.bin());
+    ssh.reaches_with_control_socket("far", far.vars());
+    ssh.control_exit_runs("far", "exec sleep 60\n");
+    let _far = start(far.vars()).unwrap();
+    project_named(&far, "kept");
+    hosts(&here, "far\n");
+    let mut daemon = start(here.vars()).unwrap();
+    reached(&here, "far", |far| names(far) == ["kept"]);
+
+    let bridges = ssh.bridges("far");
+    assert_eq!(bridges.len(), 1);
+    let runs = ssh.runs("far");
+    let bridge = Pid::from_raw(i32::try_from(bridges[0]).unwrap()).unwrap();
+    kill_process(bridge, Signal::KILL).unwrap();
+
+    project_named(&far, "after");
+    reached(&here, "far", |far| names(far) == ["after", "kept"]);
+    assert_eq!(ssh.runs("far"), runs + 1);
+    assert_eq!(ssh.exits("far"), 1);
+    assert!(
+        daemon
+            .said()
+            .iter()
+            .any(|line| line.contains("far: ssh control master did not exit within")),
+        "{:?}",
+        daemon.said()
+    );
+}
+
+#[test]
+fn an_unreachable_host_without_a_control_socket_does_not_run_ssh_exit() {
+    let here = host_with_control_socket_room();
+    let ssh = FakeSsh::new(here.bin());
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    let _ = unreached(&here, "far");
+    assert_eq!(ssh.exits("far"), 0);
 }
 
 #[test]
