@@ -1,5 +1,6 @@
 mod cleanup;
 pub mod config;
+mod harnesses;
 pub mod ops;
 pub mod review_store;
 pub mod shared_turn;
@@ -26,22 +27,29 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentQuotaLimit, AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome,
     DependencySummary, Effort, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX,
-    FlowBadgeKind, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPlace,
-    FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid,
-    Handoff, HarnessSwitch, LAND_BATCH_MAX, LandHold, LandHoldChange, LateView, MergeMethod,
-    MergeOutcome, MoveTo, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
-    PauseReason, PullNamed, RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext,
-    ReviewSkills, ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, SharedRepository,
-    ShipReviewSkills, StackedMember, StartGate, StartTerms, StepFailure, StepLimits,
-    StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
-    TerminalExit, TurnHeard, TurnNeed, TurnStanding, TurnWait, UnattendedStage, review_stages_for,
-    step_and_skill,
+    FetchedChecks, FlowBadgeKind, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode,
+    FlowPhase, FlowPlace, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary,
+    GitHubLimit, GitOid, Handoff, HarnessSwitch, LAND_BATCH_MAX, LandHold, LandHoldChange,
+    LateView, MergeMethod, MergeOutcome, MoveTo, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
+    PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, PullNamed, RebaseOutcome, RemoteHeadOutcome,
+    ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
+    STEP_SUBJECT_ENV, SessionId, SharedRepository, ShipReviewSkills, StackedMember, StartGate,
+    StartTerms, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp,
+    TakeOverConfirmed, TakeOverOpens, TerminalExit, TurnHeard, TurnNeed, TurnStanding, TurnWait,
+    UnattendedStage, review_stages_for, step_and_skill, utc_day_clock,
+};
+use lune_domain::harnesses::{
+    AGENT_QUOTA_FALLBACK_WAIT_SECS, AGENT_QUOTA_RESET_SPARE_SECS, AGENT_QUOTA_WAIT_SECS_MAX,
+    HarnessChoice, HarnessConfig, HarnessPolicy, HarnessQuotaSnapshot, HarnessStatus,
+    QuotaMoveDecision, QuotaWakeDecision, choose_after_quota_wait, choose_for_next_step,
+    choose_for_quota_move, choose_for_start,
 };
 use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
 use lune_protocol::env::{MuxEnv, MuxEnvVar};
 use lune_protocol::github::{GitHubIssuePage, GitHubPullPage, PullPage};
-use lune_protocol::telemetry::{AgentUsage, freshest_windows};
+#[cfg(test)]
+use lune_protocol::telemetry::AgentUsage;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -83,23 +91,6 @@ const SELECTOR_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const LAND_STREAMED_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 const GITHUB_WATCH_INTERVAL: Duration = Duration::from_secs(60);
-
-const AGENT_QUOTA_RESET_SPARE_SECS: u64 = 15;
-
-const AGENT_QUOTA_FALLBACK_WAIT_SECS: u64 = 15 * 60;
-
-const AGENT_QUOTA_WAIT_SECS_MAX: u64 = 7 * 24 * 60 * 60 + AGENT_QUOTA_RESET_SPARE_SECS;
-
-const AGENT_QUOTA_GUESS_WAIT_SECS_MAX: u64 = 5 * 60 * 60;
-
-const AGENT_QUOTA_SPENT_PERMILLE: u16 = 1000;
-
-const AGENT_QUOTA_NEARLY_SPENT_PERMILLE: u16 = 950;
-
-const _: () = assert!(AGENT_QUOTA_RESET_SPARE_SECS > 0);
-const _: () = assert!(AGENT_QUOTA_FALLBACK_WAIT_SECS <= AGENT_QUOTA_GUESS_WAIT_SECS_MAX);
-const _: () = assert!(AGENT_QUOTA_GUESS_WAIT_SECS_MAX <= AGENT_QUOTA_WAIT_SECS_MAX);
-const _: () = assert!(AGENT_QUOTA_NEARLY_SPENT_PERMILLE < AGENT_QUOTA_SPENT_PERMILLE);
 
 pub(crate) const ASK_PATIENCE: Duration = Duration::from_secs(10);
 
@@ -300,6 +291,7 @@ pub enum Command {
         flow_name: Option<String>,
         mode: FlowMode,
         harness: FlowHarness,
+        harness_policy: HarnessPolicy,
         entry: FlowEntry,
         review_skills: ShipReviewSkills,
         effort: Option<Effort>,
@@ -375,6 +367,9 @@ pub enum Command {
     },
     List {
         answer: oneshot::Sender<api::ListFlowsResponse>,
+    },
+    HarnessQuotas {
+        answer: oneshot::Sender<Vec<api::HarnessQuotaStatus>>,
     },
     ActiveCleanups {
         answer: oneshot::Sender<ActiveCleanups>,
@@ -590,6 +585,11 @@ struct WorkerDone {
 
 enum WorkerReport {
     PrPoll(Option<FlowEvent>),
+    AgentQuotaRead {
+        harness: FlowHarness,
+        resets_at_secs: u64,
+        snapshot: HarnessQuotaSnapshot,
+    },
     TrustCheck(Option<FlowEvent>),
     SelectorCheck {
         dir: Dir,
@@ -918,7 +918,9 @@ impl Actor {
         registry.set_slots(config.loaded.slots.effective());
         registry.share_turns_in(config.loaded.shared_turns.effective());
         let prune_config = config.loaded.prune.effective();
+        let harnesses_config = config.loaded.harnesses.effective();
         let state_dir = store.state_dir();
+        let harness_refusals = harnesses::HarnessRefusals::open(state_dir.as_deref());
         let ship_logs = ShipLogs::in_state(state_dir.clone());
         let shared_turns = shared_turn::SharedTurns::local_in(state_dir.as_deref());
         Actor {
@@ -927,9 +929,13 @@ impl Actor {
             folders: crate::transcripts::Folders::default(),
             config: config.loaded,
             prune_config,
+            harnesses_config,
+            harness_refusals,
             config_stamp: config.stamp,
             #[cfg(test)]
             config_path: None,
+            #[cfg(test)]
+            harness_snapshot_override: None,
             core,
             layouts,
             wake_github,
@@ -1125,9 +1131,13 @@ struct Actor {
     folders: crate::transcripts::Folders,
     config: LoadedFlows,
     prune_config: crate::prune_config::PruneConfig,
+    harnesses_config: HarnessConfig,
+    harness_refusals: harnesses::HarnessRefusals,
     config_stamp: Option<config::ConfigStamp>,
     #[cfg(test)]
     config_path: Option<PathBuf>,
+    #[cfg(test)]
+    harness_snapshot_override: Option<HarnessQuotaSnapshot>,
     core: SyncSender<core::Command>,
     layouts: SyncSender<layouts::Command>,
     wake_github: SyncSender<()>,
@@ -2153,6 +2163,7 @@ impl Actor {
         let previous_slots = self.registry.slots();
         let previous_shared = self.registry.repositories_sharing_turns().clone();
         let previous_prune = self.prune_config.clone();
+        let previous_harnesses = self.harnesses_config.clone();
         let stamped = self.resolved_config_path().map_or_else(
             || StampedConfig {
                 loaded: LoadedFlows::default(),
@@ -2163,8 +2174,10 @@ impl Actor {
         let slots = stamped.loaded.slots.or_keep(previous_slots);
         let shared = stamped.loaded.shared_turns.or_keep(&previous_shared);
         let prune = stamped.loaded.prune.or_keep(&previous_prune);
+        let harnesses_cfg = stamped.loaded.harnesses.or_keep(&previous_harnesses);
         self.config_stamp = stamped.stamp;
         self.config = stamped.loaded;
+        self.harnesses_config = harnesses_cfg;
         if slots != previous_slots {
             self.registry.change().set_slots(slots);
         }
@@ -2331,8 +2344,12 @@ impl Actor {
         if queued.is_empty() && waiting_slot.is_empty() {
             return;
         }
+        let now_secs = unix_now_secs();
+        for &worktree in &queued {
+            self.maybe_prefer_earlier_harness_for_next_step(worktree, now_secs);
+        }
         let (admitted, effects) = self.registry.change_if(|registry| {
-            let effects = registry.admit_at(unix_now_secs());
+            let effects = registry.admit_at(now_secs);
             let admitted =
                 registry.queued() != queued || registry.waiting_for_slot() != waiting_slot;
             (admitted || !effects.is_empty(), (admitted, effects))
@@ -2443,9 +2460,93 @@ impl Actor {
         Ok(())
     }
 
+    fn harness_snapshot(&self, now_secs: u64) -> HarnessQuotaSnapshot {
+        #[cfg(test)]
+        if let Some(snapshot) = &self.harness_snapshot_override {
+            return snapshot.clone();
+        }
+        let agents = core::ask(&self.core, core::Command::List)
+            .map(|listed| listed.agents)
+            .unwrap_or_default();
+        let cached_claude = crate::talk::queue::ClaudeUsageCache::read();
+        let ship_models = harnesses::ShipModels::read(&self.folders);
+        harnesses::build_snapshot(
+            &self.harnesses_config,
+            &agents,
+            cached_claude.as_ref(),
+            &self.harness_refusals,
+            &ship_models,
+            harnesses::is_installed,
+            now_secs,
+        )
+    }
+
+    fn api_harness_statuses(&self, now_secs: u64) -> Vec<api::HarnessQuotaStatus> {
+        let snapshot = self.harness_snapshot(now_secs);
+        snapshot
+            .ordered_statuses(&self.harnesses_config)
+            .into_iter()
+            .map(HarnessStatus::to_api)
+            .collect()
+    }
+
+    fn maybe_prefer_earlier_harness_for_next_step(&mut self, worktree: WorktreeId, now_secs: u64) {
+        if !self.harnesses_config.is_ordered() {
+            return;
+        }
+        let Some(run) = self.registry.get(worktree) else {
+            return;
+        };
+        if !run.harness_policy().allows_move() || run.harness_next().is_some() {
+            return;
+        }
+        let policy = run.harness_policy();
+        let current = run.harness();
+        let overnight = run.is_overnight();
+        let snapshot = self.harness_snapshot(now_secs);
+        let Some(next) = choose_for_next_step(
+            policy,
+            current,
+            overnight,
+            &self.harnesses_config,
+            &snapshot,
+            |candidate| {
+                self.registry
+                    .get(worktree)
+                    .is_some_and(|r| r.efforts_compatible(candidate))
+            },
+        ) else {
+            return;
+        };
+        let noted_switch = self.noted(worktree, Kind::FlowSwitched);
+        match self.registry.change().switch_harness_for_next_step(
+            worktree,
+            next.to,
+            next.harness_reason,
+        ) {
+            Ok(Some(from)) => {
+                self.dirty = true;
+                let said = format!(
+                    "switched from {} to {}: {}",
+                    from.program(),
+                    next.to.program(),
+                    next.switch_reason
+                );
+                self.say_noted(worktree, &said, noted_switch.detail(&said));
+            }
+            Ok(None) => {}
+            Err(why) => {
+                self.say(
+                    worktree,
+                    &format!("next-step harness switch skipped: {why}"),
+                );
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
-        reason = "flow start carries worktree, config overrides, entry, terms, and worker channel"
+        reason = "flow start carries worktree, config overrides, harness policy, entry, terms, and worker channel"
     )]
     fn start_flow_on_terms(
         &mut self,
@@ -2454,6 +2555,7 @@ impl Actor {
         flow_name: Option<&str>,
         mode: FlowMode,
         harness: FlowHarness,
+        harness_policy: HarnessPolicy,
         entry: FlowEntry,
         review_skills: &ShipReviewSkills,
         effort: Option<Effort>,
@@ -2467,31 +2569,89 @@ impl Actor {
             .for_start(name)?
             .with_review_skills(review_skills)?;
         spec.effort_override = effort;
+        let now_secs = unix_now_secs();
+        let (chosen_harness, harness_reason, initial_quota_wait) =
+            if harness_policy == HarnessPolicy::Auto && self.harnesses_config.is_ordered() {
+                let preview_stages = spec.effective_stages(entry.clone())?;
+                let snapshot = self.harness_snapshot(now_secs);
+                match choose_for_start(&self.harnesses_config, &snapshot, |candidate| {
+                    preview_stages
+                        .iter()
+                        .filter_map(|stage| stage.effort)
+                        .all(|level| level.validate(candidate).is_ok())
+                }) {
+                    HarnessChoice::Use {
+                        harness: picked,
+                        why,
+                    } => (picked, why, None),
+                    HarnessChoice::AllOut {
+                        earliest,
+                        resets_at_secs,
+                        why,
+                    } => {
+                        let wait_until = resets_at_secs
+                            .filter(|&secs| secs > now_secs)
+                            .map_or_else(
+                                || now_secs.saturating_add(AGENT_QUOTA_FALLBACK_WAIT_SECS),
+                                |secs| secs.saturating_add(AGENT_QUOTA_RESET_SPARE_SECS),
+                            )
+                            .clamp(
+                                now_secs.saturating_add(1),
+                                now_secs.saturating_add(AGENT_QUOTA_WAIT_SECS_MAX),
+                            );
+                        let detail = format!("all harnesses out of quota ({why})");
+                        (earliest, Some(why), Some((wait_until, detail)))
+                    }
+                    HarnessChoice::NoneInstalled => {
+                        let names: Vec<&str> = self
+                            .harnesses_config
+                            .order()
+                            .iter()
+                            .map(|h| h.program())
+                            .collect();
+                        return Err(format!(
+                            "none of the configured harnesses ({}) are installed",
+                            names.join(", ")
+                        ));
+                    }
+                }
+            } else {
+                (harness, None, None)
+            };
+        if let Some(level) = effort {
+            level.validate(chosen_harness)?;
+        }
         let stage_labels: Vec<&str> = spec
             .stages
             .iter()
             .map(|stage| stage.label.as_str())
             .collect();
         let terms_said = terms.describe();
+        let reason_said = harness_reason
+            .as_deref()
+            .map_or_else(String::new, |why| format!(" ({why})"));
         let started = format!(
-            "{name} starts {} {}, on {}, through {}{terms_said}; a step without you stops when it \
-             prints nothing for {}s, or after {}s",
+            "{name} starts {} {}, on {}{reason_said}, through {}{terms_said}; a step without you \
+             stops when it prints nothing for {}s, or after {}s",
             mode_word(mode),
             entry_said(&entry),
-            harness.program(),
+            chosen_harness.program(),
             stage_labels.join(", "),
             spec.policy.step_idle.secs(),
             spec.policy.step_timeout.secs(),
         );
         let queued = self.registry.queued();
-        let effects = self.registry.change().start_on_terms(
+        let effects = self.registry.change().start_with_harness_policy(
             worktree,
             spec,
             mode,
-            harness,
+            chosen_harness,
             entry,
-            unix_now_secs(),
+            now_secs,
             terms,
+            harness_policy,
+            harness_reason,
+            initial_quota_wait,
         )?;
         self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
@@ -2520,6 +2680,7 @@ impl Actor {
             flow_name,
             mode,
             harness,
+            HarnessPolicy::Pinned,
             entry,
             review_skills,
             effort,
@@ -3292,6 +3453,7 @@ impl Actor {
                 flow_name,
                 mode,
                 harness,
+                harness_policy,
                 entry,
                 review_skills,
                 effort,
@@ -3306,6 +3468,7 @@ impl Actor {
                     flow_name.as_deref(),
                     mode,
                     harness,
+                    harness_policy,
                     entry,
                     &review_skills,
                     effort,
@@ -3517,8 +3680,13 @@ impl Actor {
                         }),
                     }),
                     github_budget: Some(github::client().snapshot().to_api()),
+                    harnesses: self.api_harness_statuses(unix_now_secs()),
                 };
                 let _ = answer.send(response);
+            }
+            Command::HarnessQuotas { answer } => {
+                self.load_config();
+                let _ = answer.send(self.api_harness_statuses(unix_now_secs()));
             }
             Command::ActiveCleanups { answer } => {
                 let _ = answer.send(self.cleaning.active(&self.registry));
@@ -3709,6 +3877,7 @@ impl Actor {
                 ..
             }
             | WorkerReport::PrPoll(_)
+            | WorkerReport::AgentQuotaRead { .. }
             | WorkerReport::TrustCheck(_)
             | WorkerReport::SelectorCheck { .. }
             | WorkerReport::Operation(_)
@@ -3727,6 +3896,7 @@ impl Actor {
         let is_poll_report = matches!(
             report,
             WorkerReport::PrPoll(_)
+                | WorkerReport::AgentQuotaRead { .. }
                 | WorkerReport::GitHubRateLimited {
                     effect: RetryableGitHub::PollPr | RetryableGitHub::CheckDependency { .. },
                     ..
@@ -3779,6 +3949,22 @@ impl Actor {
                 },
             );
             self.dirty = true;
+            return;
+        }
+        if let WorkerReport::AgentQuotaRead {
+            harness,
+            resets_at_secs,
+            snapshot,
+        } = report
+        {
+            self.handle_agent_quota_read(
+                worktree,
+                harness,
+                resets_at_secs,
+                &snapshot,
+                now_secs,
+                worker_tx,
+            );
             return;
         }
         if matches!(report, WorkerReport::TrustCheck(None)) {
@@ -3859,6 +4045,7 @@ impl Actor {
                 FlowEvent::TakeOverFailed { why: Some(why) }
             }
             WorkerReport::PrPoll(None)
+            | WorkerReport::AgentQuotaRead { .. }
             | WorkerReport::TrustCheck(None)
             | WorkerReport::SelectorCheck { .. }
             | WorkerReport::GitHubRateLimited { .. }
@@ -3895,6 +4082,14 @@ impl Actor {
         if let FlowEvent::LandingTurnLost(wait) = &event {
             self.shared_turns
                 .on_turn_lost(worktree, wait, Instant::now());
+        }
+        if matches!(
+            &event,
+            FlowEvent::StagePostConditionsChecked(Ok(_))
+                | FlowEvent::RebaseFinished(RebaseOutcome::Stopped { .. })
+                | FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable { .. }))
+        ) {
+            self.maybe_prefer_earlier_harness_for_next_step(worktree, now_secs);
         }
         let prev_network_attempts = self
             .registry
@@ -3969,6 +4164,7 @@ impl Actor {
             } => (agent, view_name, view),
             WorkerReport::OpenStep { .. }
             | WorkerReport::PrPoll(_)
+            | WorkerReport::AgentQuotaRead { .. }
             | WorkerReport::TrustCheck(_)
             | WorkerReport::SelectorCheck { .. }
             | WorkerReport::Operation(_)
@@ -4242,11 +4438,7 @@ impl Actor {
                     self.dispatch_agent_quota_read(worktree, worker_tx);
                 }
                 Some(AgentQuotaLimit::Resets { at_secs }) if at_secs <= now_secs => {
-                    self.resume_after_limit(
-                        worktree,
-                        "the wait for agent quota ended, so the flow resumes itself",
-                        worker_tx,
-                    );
+                    self.wake_after_agent_quota(worktree, now_secs, worker_tx);
                 }
                 Some(AgentQuotaLimit::Resets { .. }) | None => {}
             }
@@ -5440,6 +5632,266 @@ impl Actor {
         }
     }
 
+    fn handle_agent_quota_read(
+        &mut self,
+        worktree: WorktreeId,
+        harness: FlowHarness,
+        resets_at_secs: u64,
+        snapshot: &HarnessQuotaSnapshot,
+        now_secs: u64,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) {
+        self.harness_refusals
+            .record(harness, resets_at_secs, now_secs);
+        #[cfg(test)]
+        let overridden_snapshot = self
+            .harness_snapshot_override
+            .as_ref()
+            .map(|override_snap| {
+                let mut overridden = override_snap.clone();
+                overridden.set(
+                    harness,
+                    true,
+                    lune_domain::harnesses::HarnessQuotaState::Out {
+                        resets_at_secs: Some(resets_at_secs),
+                    },
+                );
+                overridden
+            });
+        #[cfg(test)]
+        let snapshot = overridden_snapshot.as_ref().unwrap_or(snapshot);
+        let Some(run) = self.registry.get(worktree) else {
+            return;
+        };
+        if run.agent_quota_limit() != Some(AgentQuotaLimit::Unread) {
+            return;
+        }
+        let policy = run.harness_policy();
+        let current = run.harness();
+        let step_moves = run.step_harness_moves();
+        let overnight = run.is_overnight();
+        let decision = choose_for_quota_move(
+            policy,
+            current,
+            step_moves,
+            overnight,
+            &self.harnesses_config,
+            snapshot,
+            |candidate| {
+                self.registry
+                    .get(worktree)
+                    .is_some_and(|r| r.efforts_compatible(candidate))
+            },
+            resets_at_secs,
+            now_secs,
+        );
+        match decision {
+            QuotaMoveDecision::Switch {
+                to,
+                switch_reason,
+                harness_reason,
+            } => {
+                let noted_switch = self.noted(worktree, Kind::FlowSwitched);
+                match self.registry.change().switch_harness_for_quota(
+                    worktree,
+                    to,
+                    harness_reason,
+                    now_secs,
+                ) {
+                    Ok(switched) => {
+                        self.dirty = true;
+                        self.bump_generation(worktree);
+                        let said = format!(
+                            "switched from {} to {}: {switch_reason}",
+                            current.program(),
+                            to.program()
+                        );
+                        self.say_noted(worktree, &said, noted_switch.detail(&said));
+                        self.bump_for_cross_worktree_effects(Some(worktree), &switched.effects);
+                        self.dispatch(switched.effects, worker_tx);
+                        self.settle_ended(worktree);
+                        self.flush_dirty();
+                        return;
+                    }
+                    Err(why) => {
+                        self.say(
+                            worktree,
+                            &format!(
+                                "could not switch from {} to {}: {why}",
+                                current.program(),
+                                to.program()
+                            ),
+                        );
+                    }
+                }
+            }
+            QuotaMoveDecision::Wait {
+                resets_at_secs: wait_at,
+                earliest_harness,
+            } => {
+                self.say(
+                    worktree,
+                    &format!(
+                        "all harnesses out of quota; waits until {} UTC (earliest reset: {})",
+                        utc_day_clock(wait_at),
+                        earliest_harness.program()
+                    ),
+                );
+                let effects = self.registry.change().handle(
+                    worktree,
+                    FlowEvent::AgentQuotaLimitRead {
+                        resets_at_secs: wait_at,
+                    },
+                    now_secs,
+                );
+                self.dirty = true;
+                self.dispatch(effects, worker_tx);
+                self.flush_dirty();
+                return;
+            }
+            QuotaMoveDecision::StayAndWait {
+                resets_at_secs: wait_at,
+            } => {
+                self.say(
+                    worktree,
+                    &format!("waits for agent quota until {} UTC", utc_day_clock(wait_at)),
+                );
+                let effects = self.registry.change().handle(
+                    worktree,
+                    FlowEvent::AgentQuotaLimitRead {
+                        resets_at_secs: wait_at,
+                    },
+                    now_secs,
+                );
+                self.dirty = true;
+                self.dispatch(effects, worker_tx);
+                self.flush_dirty();
+                return;
+            }
+        }
+        let effects = self.registry.change().handle(
+            worktree,
+            FlowEvent::AgentQuotaLimitRead { resets_at_secs },
+            now_secs,
+        );
+        self.dirty = true;
+        self.dispatch(effects, worker_tx);
+        self.flush_dirty();
+    }
+
+    fn wake_after_agent_quota(
+        &mut self,
+        worktree: WorktreeId,
+        now_secs: u64,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) {
+        let tried_lately = self
+            .limit_resumes_tried
+            .get(&worktree)
+            .is_some_and(|at| at.elapsed() < GITHUB_WATCH_INTERVAL);
+        if tried_lately {
+            return;
+        }
+        let Some(run) = self.registry.get(worktree) else {
+            return;
+        };
+        if !run.harness_policy().allows_move() || !self.harnesses_config.is_ordered() {
+            self.resume_after_limit(
+                worktree,
+                "the wait for agent quota ended, so the flow resumes itself",
+                worker_tx,
+            );
+            return;
+        }
+        let policy = run.harness_policy();
+        let current = run.harness();
+        let step_moves = run.step_harness_moves();
+        let overnight = run.is_overnight();
+        let snapshot = self.harness_snapshot(now_secs);
+        let decision = choose_after_quota_wait(
+            policy,
+            current,
+            step_moves,
+            overnight,
+            &self.harnesses_config,
+            &snapshot,
+            |candidate| {
+                self.registry
+                    .get(worktree)
+                    .is_some_and(|r| r.efforts_compatible(candidate))
+            },
+            now_secs,
+        );
+        match decision {
+            QuotaWakeDecision::SwitchAndResume {
+                to,
+                switch_reason,
+                harness_reason,
+            } => {
+                self.limit_resumes_tried.insert(worktree, Instant::now());
+                assert!(self.limit_resumes_tried.len() <= FLOWS_MAX);
+                let noted_switch = self.noted(worktree, Kind::FlowSwitched);
+                match self.registry.change().switch_harness_for_quota(
+                    worktree,
+                    to,
+                    harness_reason,
+                    now_secs,
+                ) {
+                    Ok(switched) => {
+                        self.dirty = true;
+                        self.bump_generation(worktree);
+                        let said = format!(
+                            "switched from {} to {}: {switch_reason}",
+                            current.program(),
+                            to.program()
+                        );
+                        self.say_noted(worktree, &said, noted_switch.detail(&said));
+                        self.bump_for_cross_worktree_effects(Some(worktree), &switched.effects);
+                        self.dispatch(switched.effects, worker_tx);
+                        self.settle_ended(worktree);
+                        self.flush_dirty();
+                    }
+                    Err(why) => {
+                        self.say(
+                            worktree,
+                            &format!(
+                                "could not switch from {} to {} after quota wait: {why}",
+                                current.program(),
+                                to.program()
+                            ),
+                        );
+                    }
+                }
+            }
+            QuotaWakeDecision::ResumeCurrent { harness_reason } => {
+                self.registry
+                    .change()
+                    .set_flow_harness_reason(worktree, harness_reason);
+                self.resume_after_limit(
+                    worktree,
+                    "the wait for agent quota ended, so the flow resumes itself",
+                    worker_tx,
+                );
+            }
+            QuotaWakeDecision::KeepWaiting { resets_at_secs } => {
+                self.limit_resumes_tried.insert(worktree, Instant::now());
+                assert!(self.limit_resumes_tried.len() <= FLOWS_MAX);
+                self.registry
+                    .change()
+                    .update_agent_quota_wait(worktree, resets_at_secs);
+                self.dirty = true;
+                self.say(
+                    worktree,
+                    &format!(
+                        "all harnesses still out of quota; waits until {} UTC",
+                        utc_day_clock(resets_at_secs)
+                    ),
+                );
+                self.flush_dirty();
+            }
+        }
+    }
+
     fn resume_after_limit(
         &mut self,
         worktree: WorktreeId,
@@ -5943,6 +6395,9 @@ impl Actor {
             return;
         };
         let core = self.core.clone();
+        let harnesses_config = self.harnesses_config.clone();
+        let mut refusals = self.harness_refusals.clone();
+        let folders = self.folders.clone();
         let stopped_dir = dir.clone();
         self.dispatch_poll_worker(
             worktree,
@@ -5950,27 +6405,34 @@ impl Actor {
             "flow-quota",
             "agent quota",
             move || {
+                let now_secs = unix_now_secs();
                 let agents = core::ask(&core, core::Command::List)
                     .map(|listed| listed.agents)
                     .unwrap_or_default();
-                let cached_claude = (harness == FlowHarness::ClaudeCode)
-                    .then(crate::talk::queue::ClaudeUsageCache::read)
-                    .flatten();
-                let resets_at_secs = agent_quota_resets_at(
+                let cached_claude = crate::talk::queue::ClaudeUsageCache::read();
+                let ship_models = harnesses::ShipModels::read(&folders);
+                let resets_at_secs = harnesses::agent_quota_resets_at_for_model(
                     harness,
+                    ship_models.get(harness),
                     &agents,
                     cached_claude.as_ref(),
-                    unix_now_secs(),
+                    now_secs,
                 );
-                flow_said(
-                    dir.as_str(),
-                    &format!(
-                        "waits for agent quota until {} UTC",
-                        lune_domain::flows::utc_day_clock(resets_at_secs)
-                    ),
+                refusals.record(harness, resets_at_secs, now_secs);
+                let snapshot = harnesses::build_snapshot(
+                    &harnesses_config,
+                    &agents,
+                    cached_claude.as_ref(),
+                    &refusals,
+                    &ship_models,
+                    harnesses::is_installed,
+                    now_secs,
                 );
-                let event = FlowEvent::AgentQuotaLimitRead { resets_at_secs };
-                WorkerReport::PrPoll(Some(event))
+                WorkerReport::AgentQuotaRead {
+                    harness,
+                    resets_at_secs,
+                    snapshot,
+                }
             },
             move || {
                 flow_said(
@@ -6978,58 +7440,14 @@ fn wait_for_step_end(
     ))
 }
 
+#[cfg(test)]
 fn agent_quota_resets_at(
     harness: FlowHarness,
     agents: &[api::Agent],
     cached_claude: Option<&AgentUsage>,
     now_secs: u64,
 ) -> u64 {
-    let want = harness.harness().to_api();
-    let mut usages: Vec<AgentUsage> = agents
-        .iter()
-        .filter(|agent| agent.runs_in() == want)
-        .filter_map(|agent| AgentUsage::of_api(agent.telemetry.as_ref()?.usage.as_ref()?))
-        .collect();
-    if harness == FlowHarness::ClaudeCode
-        && let Some(cached) = cached_claude
-    {
-        usages.push(cached.clone());
-    }
-    let windows = freshest_windows(&usages);
-    let future: Vec<(u16, u64)> = windows
-        .iter()
-        .filter_map(|window| {
-            let secs = window.resets_at?.duration_since(UNIX_EPOCH).ok()?.as_secs();
-            (secs > now_secs).then_some((window.used_permille.get(), secs))
-        })
-        .collect();
-    let spent = future
-        .iter()
-        .filter(|(used, _)| *used >= AGENT_QUOTA_SPENT_PERMILLE)
-        .map(|(_, secs)| *secs)
-        .max();
-    let nearly_spent = future
-        .iter()
-        .filter(|(used, _)| *used >= AGENT_QUOTA_NEARLY_SPENT_PERMILLE)
-        .map(|(_, secs)| *secs)
-        .min();
-    let guess_until = now_secs.saturating_add(AGENT_QUOTA_GUESS_WAIT_SECS_MAX);
-    let guessed = future
-        .iter()
-        .map(|(_, secs)| *secs)
-        .filter(|secs| *secs <= guess_until)
-        .min();
-    let raw_reset = spent.or(nearly_spent).or(guessed);
-    let at = match raw_reset {
-        Some(secs) => secs.saturating_add(AGENT_QUOTA_RESET_SPARE_SECS),
-        None => now_secs.saturating_add(AGENT_QUOTA_FALLBACK_WAIT_SECS),
-    };
-    let at = at.clamp(
-        now_secs.saturating_add(1),
-        now_secs.saturating_add(AGENT_QUOTA_WAIT_SECS_MAX),
-    );
-    assert!(at > now_secs, "an agent quota wait ends after it starts");
-    at
+    harnesses::agent_quota_resets_at_for_model(harness, None, agents, cached_claude, now_secs)
 }
 
 fn unix_now_secs() -> u64 {
@@ -7095,6 +7513,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         stage_kind: Some(summary.stage_kind.to_api().into()),
         place: summary.place.as_ref().map(FlowPlace::to_api),
         label: summary.label.as_ref().map(ToString::to_string),
+        harness_reason: summary.harness_reason.clone(),
     }
 }
 
@@ -7560,6 +7979,7 @@ mod tests {
             match done.report {
                 WorkerReport::Operation(event) | WorkerReport::OpenStep { event, .. } => event,
                 WorkerReport::PrPoll(_)
+                | WorkerReport::AgentQuotaRead { .. }
                 | WorkerReport::TrustCheck(_)
                 | WorkerReport::SelectorCheck { .. }
                 | WorkerReport::GitHubRateLimited { .. }
@@ -7653,6 +8073,7 @@ mod tests {
                 WorkerReport::Operation(_)
                 | WorkerReport::OpenStep { .. }
                 | WorkerReport::PrPoll(_)
+                | WorkerReport::AgentQuotaRead { .. }
                 | WorkerReport::TrustCheck(_)
                 | WorkerReport::SelectorCheck { .. }
                 | WorkerReport::GitHubRateLimited { .. }
@@ -13041,6 +13462,7 @@ mod tests {
                 Some("land"),
                 FlowMode::Unattended,
                 FlowHarness::ClaudeCode,
+                HarnessPolicy::Pinned,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
                 None,
@@ -13096,6 +13518,7 @@ mod tests {
                 Some("ship"),
                 FlowMode::Unattended,
                 FlowHarness::ClaudeCode,
+                HarnessPolicy::Pinned,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
                 None,
@@ -13404,10 +13827,7 @@ mod tests {
         assert!(h.actor.pr_poll_in_flight.contains_key(&wt(1)));
         assert!(!h.actor.last_pr_poll.contains_key(&wt(1)));
         let done = patience.heard("agent quota read reply", &h.worker_rx);
-        assert!(matches!(
-            done.report,
-            WorkerReport::PrPoll(Some(FlowEvent::AgentQuotaLimitRead { .. }))
-        ));
+        assert!(matches!(done.report, WorkerReport::AgentQuotaRead { .. }));
         drop(done);
         h.actor.pr_poll_in_flight.remove(&wt(1));
 
@@ -14166,5 +14586,485 @@ mod tests {
         ));
         assert_eq!(wake_rx.try_recv(), Ok(()));
         assert_eq!(wake_rx.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn flow_moves_mid_review_keeping_stage_pr_and_work_and_returns_on_next_step() {
+        let spec = FlowSpec {
+            effort_override: None,
+            name: "ship".to_owned(),
+            stages: vec![
+                StageSpec {
+                    effort: None,
+                    label: "implement".to_owned(),
+                    kind: StageKind::Implement,
+                },
+                StageSpec {
+                    effort: None,
+                    label: "review".to_owned(),
+                    kind: StageKind::ReviewSkill(ReviewSkills::single(
+                        SkillName::parse("tigerstyle").unwrap(),
+                    )),
+                },
+                StageSpec {
+                    effort: None,
+                    label: "second-review".to_owned(),
+                    kind: StageKind::ReviewSkill(ReviewSkills::single(
+                        SkillName::parse("make-illegal-states-unrepresentable").unwrap(),
+                    )),
+                },
+                StageSpec {
+                    effort: None,
+                    label: "land".to_owned(),
+                    kind: StageKind::Land,
+                },
+            ],
+            policy: FlowPolicy::default_policy(),
+        };
+        let mut h = harnessed(spec);
+        let order_cfg = HarnessConfig::new(
+            vec![
+                FlowHarness::Antigravity,
+                FlowHarness::Codex,
+                FlowHarness::ClaudeCode,
+            ],
+            [lune_domain::harnesses::LeaveAtPercent::DEFAULT; FlowHarness::ALL.len()],
+        )
+        .unwrap();
+        h.actor.harnesses_config = order_cfg.clone();
+        let all_avail = HarnessQuotaSnapshot::uniform(
+            true,
+            lune_domain::harnesses::HarnessQuotaState::Available,
+            &order_cfg,
+        );
+        h.actor.harness_snapshot_override = Some(all_avail.clone());
+
+        let folder = h.folder_at(Revision::default());
+        let started = h
+            .actor
+            .start_flow_on_terms(
+                wt(1),
+                folder,
+                Some("ship"),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                HarnessPolicy::Auto,
+                FlowEntry::Implement {
+                    prompt: "build feature".to_owned(),
+                    pr: lune_domain::flows::PrOpening::Draft,
+                },
+                &ShipReviewSkills::Default,
+                None,
+                StartTerms::default(),
+                &h.worker_tx,
+            )
+            .unwrap();
+        assert_eq!(started.harness, api::Harness::Antigravity as i32);
+        assert_eq!(started.harness_reason, None);
+
+        let impl_view = h.open_the_step();
+        h.step_ended(impl_view, TerminalExit::Code(0));
+        let _ = h.next_worker_done();
+        let pr = PullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let gate_pass = worker_done(
+            &h,
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::DraftPullRequest(pr.clone()))),
+        );
+        h.actor.handle_worker_done(gate_pass, &h.worker_tx);
+        assert_eq!(
+            h.actor
+                .registry
+                .summary(wt(1))
+                .unwrap()
+                .stage_label
+                .as_str(),
+            "review"
+        );
+        assert_eq!(
+            h.actor.registry.get(wt(1)).unwrap().opened_draft(),
+            Some(&pr)
+        );
+
+        let review_view = h.open_the_step();
+        let captured = worker_done(
+            &h,
+            FlowEvent::SessionCaptured {
+                view: review_view,
+                session_id: "agy-review-1".to_owned(),
+            },
+        );
+        h.actor.handle_worker_done(captured, &h.worker_tx);
+        let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
+        fs::create_dir_all(failure.parent().unwrap()).unwrap();
+        fs::write(
+            &failure,
+            StepFailure::said("Individual quota reached").encoded(),
+        )
+        .unwrap();
+        h.step_ended(review_view, TerminalExit::Code(1));
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::agent_quota_limit),
+            Some(AgentQuotaLimit::Unread)
+        );
+
+        let now_secs = unix_now_secs();
+        let gen_id = h.actor.current_generation(wt(1));
+        let mut snap = all_avail.clone();
+        snap.set(
+            FlowHarness::Antigravity,
+            true,
+            lune_domain::harnesses::HarnessQuotaState::Out {
+                resets_at_secs: Some(now_secs + 3600),
+            },
+        );
+        h.actor.harness_snapshot_override = Some(snap.clone());
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation: gen_id,
+                report: WorkerReport::AgentQuotaRead {
+                    harness: FlowHarness::Antigravity,
+                    resets_at_secs: now_secs + 3600,
+                    snapshot: snap,
+                },
+                slot: None,
+            },
+            now_secs,
+            &h.worker_tx,
+        );
+
+        let run = h.actor.registry.get(wt(1)).unwrap();
+        let summary = h.actor.registry.summary(wt(1)).unwrap();
+        assert_eq!(run.harness(), FlowHarness::Codex);
+        assert_eq!(
+            summary.stage_label.as_str(),
+            "review",
+            "stays on review stage"
+        );
+        assert_eq!(run.opened_draft(), Some(&pr), "keeps pull request");
+        assert_eq!(run.step_harness_moves(), 1);
+        assert!(
+            run.harness_reason()
+                .is_some_and(|why| why.contains("agy out until")),
+            "{:?}",
+            run.harness_reason()
+        );
+        assert!(
+            summary
+                .past_steps
+                .iter()
+                .any(|step| step.session_id.as_str() == "agy-review-1"),
+            "previous review session is kept in past_steps"
+        );
+        let codex_review_view = h.open_the_step();
+        let argv = h.opened_argv.try_iter().last().unwrap();
+        assert!(argv.words().contains(&"codex".to_owned()), "{argv:?}");
+
+        h.actor.harness_snapshot_override = Some(all_avail);
+        h.actor
+            .sweep_at(Instant::now(), now_secs + 10, &h.worker_tx);
+        assert_eq!(
+            h.actor.registry.get(wt(1)).unwrap().harness(),
+            FlowHarness::Codex,
+            "never moves back in the middle of a running step"
+        );
+
+        h.step_ended(codex_review_view, TerminalExit::Code(0));
+        let _ = h.next_worker_done();
+        let review_gate = worker_done(
+            &h,
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean)),
+        );
+        h.actor.handle_worker_done(review_gate, &h.worker_tx);
+        let next_run = h.actor.registry.get(wt(1)).unwrap();
+        let next_summary = h.actor.registry.summary(wt(1)).unwrap();
+        assert_eq!(next_summary.stage_label.as_str(), "second-review");
+        assert_eq!(
+            next_run.harness(),
+            FlowHarness::Antigravity,
+            "later step moves back to earlier harness once it has quota"
+        );
+        assert_eq!(next_run.harness_reason(), None);
+        assert_eq!(next_run.step_harness_moves(), 0);
+    }
+
+    #[test]
+    fn all_harnesses_out_waits_for_earliest_reset_survives_restart_and_moves() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec);
+        let order_cfg = HarnessConfig::new(
+            vec![
+                FlowHarness::Antigravity,
+                FlowHarness::Codex,
+                FlowHarness::ClaudeCode,
+            ],
+            [lune_domain::harnesses::LeaveAtPercent::DEFAULT; FlowHarness::ALL.len()],
+        )
+        .unwrap();
+        h.actor.harnesses_config = order_cfg.clone();
+        let now_secs = unix_now_secs();
+        let mut snap = HarnessQuotaSnapshot::uniform(
+            true,
+            lune_domain::harnesses::HarnessQuotaState::Available,
+            &order_cfg,
+        );
+        h.actor.harness_snapshot_override = Some(snap.clone());
+
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow_on_terms(
+                wt(1),
+                folder,
+                Some("default"),
+                FlowMode::Unattended,
+                FlowHarness::Antigravity,
+                HarnessPolicy::Auto,
+                FlowEntry::PullRequest,
+                &ShipReviewSkills::Default,
+                None,
+                StartTerms::default(),
+                &h.worker_tx,
+            )
+            .unwrap();
+        let step_view = h.open_the_step();
+        let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
+        fs::create_dir_all(failure.parent().unwrap()).unwrap();
+        fs::write(
+            &failure,
+            StepFailure::said("Individual quota reached").encoded(),
+        )
+        .unwrap();
+        h.step_ended(step_view, TerminalExit::Code(1));
+
+        let earliest_codex = now_secs + 600;
+        snap.set(
+            FlowHarness::Antigravity,
+            true,
+            lune_domain::harnesses::HarnessQuotaState::Out {
+                resets_at_secs: Some(now_secs + 7200),
+            },
+        );
+        snap.set(
+            FlowHarness::Codex,
+            true,
+            lune_domain::harnesses::HarnessQuotaState::Out {
+                resets_at_secs: Some(earliest_codex),
+            },
+        );
+        snap.set(
+            FlowHarness::ClaudeCode,
+            true,
+            lune_domain::harnesses::HarnessQuotaState::Out {
+                resets_at_secs: Some(now_secs + 3600),
+            },
+        );
+        h.actor.harness_snapshot_override = Some(snap.clone());
+        let gen_id = h.actor.current_generation(wt(1));
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation: gen_id,
+                report: WorkerReport::AgentQuotaRead {
+                    harness: FlowHarness::Antigravity,
+                    resets_at_secs: now_secs + 7200,
+                    snapshot: snap.clone(),
+                },
+                slot: None,
+            },
+            now_secs,
+            &h.worker_tx,
+        );
+
+        let expected_wait = earliest_codex + AGENT_QUOTA_RESET_SPARE_SECS;
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::agent_quota_limit),
+            Some(AgentQuotaLimit::Resets {
+                at_secs: expected_wait,
+            })
+        );
+
+        let reloaded_registry = h.actor.store.load().unwrap();
+        let reloaded_run = reloaded_registry.get(wt(1)).unwrap();
+        assert_eq!(
+            reloaded_run.agent_quota_limit(),
+            Some(AgentQuotaLimit::Resets {
+                at_secs: expected_wait,
+            })
+        );
+        assert_eq!(reloaded_run.harness_policy(), HarnessPolicy::Auto);
+
+        *h.actor.registry.change() = reloaded_registry;
+        h.actor
+            .sweep_at(Instant::now(), expected_wait - 1, &h.worker_tx);
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .and_then(FlowRun::agent_quota_limit),
+            Some(AgentQuotaLimit::Resets {
+                at_secs: expected_wait,
+            })
+        );
+
+        snap.set(
+            FlowHarness::Codex,
+            true,
+            lune_domain::harnesses::HarnessQuotaState::Available,
+        );
+        h.actor.harness_snapshot_override = Some(snap);
+        h.actor
+            .sweep_at(Instant::now(), expected_wait, &h.worker_tx);
+        let resumed = h.actor.registry.get(wt(1)).unwrap();
+        assert_eq!(resumed.harness(), FlowHarness::Codex);
+        assert_eq!(resumed.agent_quota_limit(), None);
+        assert!(matches!(resumed.phase(), FlowPhase::RunningStage(_)));
+    }
+
+    #[test]
+    fn login_failure_and_content_filter_move_nothing_in_actor() {
+        for message in [
+            "401 Unauthorized: login failed for quota project",
+            "Output blocked by content filtering policy (limit reached)",
+        ] {
+            let spec = FlowSpec::default_spec();
+            let mut h = harnessed(spec);
+            let order_cfg = HarnessConfig::new(
+                vec![FlowHarness::Antigravity, FlowHarness::Codex],
+                [lune_domain::harnesses::LeaveAtPercent::DEFAULT; FlowHarness::ALL.len()],
+            )
+            .unwrap();
+            h.actor.harnesses_config = order_cfg.clone();
+            h.actor.harness_snapshot_override = Some(HarnessQuotaSnapshot::uniform(
+                true,
+                lune_domain::harnesses::HarnessQuotaState::Available,
+                &order_cfg,
+            ));
+            let folder = h.folder_at(Revision::default());
+            h.actor
+                .start_flow_on_terms(
+                    wt(1),
+                    folder,
+                    Some("default"),
+                    FlowMode::Unattended,
+                    FlowHarness::Antigravity,
+                    HarnessPolicy::Auto,
+                    FlowEntry::PullRequest,
+                    &ShipReviewSkills::Default,
+                    None,
+                    StartTerms::default(),
+                    &h.worker_tx,
+                )
+                .unwrap();
+            let step_view = h.open_the_step();
+            let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
+            fs::create_dir_all(failure.parent().unwrap()).unwrap();
+            fs::write(&failure, StepFailure::said(message).encoded()).unwrap();
+            h.step_ended(step_view, TerminalExit::Code(1));
+
+            let run = h.actor.registry.get(wt(1)).unwrap();
+            assert_eq!(run.harness(), FlowHarness::Antigravity, "{message}");
+            assert_eq!(run.agent_quota_limit(), None, "{message}");
+            assert_eq!(run.step_harness_moves(), 0, "{message}");
+            assert!(
+                matches!(
+                    run.phase(),
+                    FlowPhase::Paused(paused) if paused.reason() == PauseReason::StepFailed
+                ),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn start_picks_first_with_quota_and_list_reports_harness_states() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec);
+        let cfg_path = h.actor.config_path.clone().unwrap();
+        fs::write(
+            &cfg_path,
+            "[harnesses]\norder = [\"agy\", \"codex\", \"claude\"]\n",
+        )
+        .unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        h.actor.load_config();
+        let order_cfg = h.actor.harnesses_config.clone();
+        let now_secs = unix_now_secs();
+        let mut snap = HarnessQuotaSnapshot::uniform(
+            true,
+            lune_domain::harnesses::HarnessQuotaState::Unknown,
+            &order_cfg,
+        );
+        snap.set(
+            FlowHarness::Antigravity,
+            true,
+            lune_domain::harnesses::HarnessQuotaState::Out {
+                resets_at_secs: Some(now_secs + 3600),
+            },
+        );
+        snap.set(
+            FlowHarness::Codex,
+            true,
+            lune_domain::harnesses::HarnessQuotaState::Available,
+        );
+        h.actor.harness_snapshot_override = Some(snap);
+
+        let folder = h.folder_at(Revision::default());
+        let summary = h
+            .actor
+            .start_flow_on_terms(
+                wt(1),
+                folder,
+                Some("default"),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                HarnessPolicy::Auto,
+                FlowEntry::PullRequest,
+                &ShipReviewSkills::Default,
+                None,
+                StartTerms::default(),
+                &h.worker_tx,
+            )
+            .unwrap();
+        assert_eq!(summary.harness, api::Harness::Codex as i32);
+        assert!(
+            summary
+                .harness_reason
+                .as_deref()
+                .is_some_and(|why| why.contains("agy out until")),
+            "{:?}",
+            summary.harness_reason
+        );
+
+        let (list_tx, list_rx) = oneshot::channel();
+        h.actor
+            .handle_command(Command::List { answer: list_tx }, &h.worker_tx);
+        let listed = list_rx.blocking_recv().unwrap();
+        assert_eq!(listed.harnesses.len(), 3);
+        assert_eq!(
+            listed.harnesses[0].harness,
+            api::Harness::Antigravity as i32
+        );
+        assert_eq!(
+            listed.harnesses[0].availability,
+            api::HarnessAvailability::Out as i32
+        );
+        assert_eq!(listed.harnesses[1].harness, api::Harness::Codex as i32);
+        assert_eq!(
+            listed.harnesses[1].availability,
+            api::HarnessAvailability::Available as i32
+        );
+        assert_eq!(listed.harnesses[2].harness, api::Harness::ClaudeCode as i32);
+        assert_eq!(
+            listed.harnesses[2].availability,
+            api::HarnessAvailability::Unknown as i32
+        );
     }
 }

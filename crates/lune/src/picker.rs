@@ -17196,6 +17196,7 @@ mod tests {
             title: None,
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
             harness_next: None,
+            harness_reason: None,
             flow_name: label("default"),
             mode: lune_domain::flows::FlowMode::Unattended,
             step: lune_domain::flows::StepAt::of(2, 3).unwrap(),

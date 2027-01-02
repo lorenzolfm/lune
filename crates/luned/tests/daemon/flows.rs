@@ -4733,3 +4733,96 @@ fn waiting_flows_start_in_the_order_they_are_moved_to() {
     }
     said(&lune(&owned.host, &four, &["flow", "abort"]));
 }
+
+#[test]
+fn ship_flow_moves_to_next_harness_on_quota_keeps_work_journals_switch_and_shows_states() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    origin_on_github(&up, &clone);
+    let main = clone.join("main");
+    git(&main, &["merge", "-q", "--ff-only", "origin/main"]);
+
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[harnesses]\norder = [\"agy\", \"claude\"]\n\n[flows.review_only]\nstages = [\"tigerstyle\"]\n",
+    )
+    .unwrap();
+
+    said(&lune(&owned.host, &main, &["start", "feat"]));
+    let feat = clone.join("feat");
+    fs::write(feat.join("feature.txt"), "initial\n").unwrap();
+    git(&feat, &["add", "."]);
+    git(&feat, &["commit", "-q", "-m", "initial"]);
+    git(&feat, &["push", "-q", "-u", "origin", "feat"]);
+    let pull = pull_in_state(77, &head_oid(&feat), "OPEN");
+    owned.host.gh.open("feat", &pull);
+
+    let marker = feat.join("review-work.txt");
+    let agy_script = format!(
+        "printf 'kept from agy\\n' > '{}'\n\
+         printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"ERROR\",\"error\":{{\"type\":\"RATE_LIMIT\",\"message\":\"Individual quota reached\"}}}}}}'\n\
+         exit 1\n",
+        marker.display()
+    );
+    script(&owned.host.bin().join("agy"), &agy_script);
+
+    let claude_script = format!(
+        "test -f '{}' || exit 9\n\
+         git add review-work.txt\n\
+         git commit -q -m 'keep agy review work'\n\
+         printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-rev-1\"}}'\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"review done\"}}'\n",
+        marker.display()
+    );
+    script(&owned.host.bin().join("claude"), &claude_script);
+
+    let started = said(&lune(
+        &owned.host,
+        &feat,
+        &["flow", "start", "--flow", "review_only"],
+    ));
+    assert!(started.contains("harness: agy\n"), "{started}");
+
+    eventually_or_stalled(
+        "flow switches to claude and finishes review stage",
+        || {
+            let status = lune(&owned.host, &feat, &["flow", "status"]);
+            let text = String::from_utf8_lossy(&status.stdout);
+            (text.contains("harness: claude (agy out until") && text.contains("status: pr open"))
+                .then_some(())
+        },
+        || flow_stood(&owned.host, &feat),
+    );
+
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "kept from agy\n");
+
+    let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
+    assert!(
+        listed.contains("harnesses: agy (out until ") && listed.contains("claude (unknown)"),
+        "{listed}"
+    );
+    assert!(listed.contains("claude (agy out until "), "{listed}");
+
+    let info = said(&lune(&owned.host, &main, &["info"]));
+    assert!(
+        info.contains("harnesses: agy (out until ") && info.contains("claude (unknown)"),
+        "{info}"
+    );
+
+    let entries = journal(owned.host.vars(), &["--kind", "flow_switched"]);
+    assert!(
+        entries.iter().any(|entry| {
+            entry["kind"] == "flow_switched"
+                && entry["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("agy") && detail.contains("claude"))
+        }),
+        "expected flow_switched in journal: {entries:?}"
+    );
+}

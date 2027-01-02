@@ -272,7 +272,24 @@ impl Payload {
 fn short_quota_label(bucket: &str) -> Option<TelemetryText> {
     let trimmed = bucket.trim();
     let lowered = trimmed.to_ascii_lowercase();
-    let short = if lowered.ends_with("weekly") || lowered.ends_with("7d") {
+    let third_party = lowered.starts_with("3p-")
+        || lowered.starts_with("3p_")
+        || lowered.starts_with("claude-")
+        || lowered.starts_with("claude_");
+    let short = if third_party {
+        if lowered.ends_with("weekly") || lowered.ends_with("7d") {
+            "3p-7d"
+        } else if lowered.ends_with("daily") || lowered.ends_with("24h") {
+            "3p-1d"
+        } else if lowered.contains("five_hour")
+            || lowered.contains("five-hour")
+            || lowered.ends_with("5h")
+        {
+            "3p-5h"
+        } else {
+            trimmed
+        }
+    } else if lowered.ends_with("weekly") || lowered.ends_with("7d") {
         "7d"
     } else if lowered.ends_with("daily") || lowered.ends_with("24h") {
         "1d"

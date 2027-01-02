@@ -47,11 +47,11 @@ gh pr view          # the pull request of the branch you run on
 lune ask claude [--chrome] [--keep] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> [--keep] ["<follow-up>"] | --wait [--keep]
 lune ask --close <key>
-lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--model <model>] [--permission-mode <supervised|auto-accept-edits|auto|full-access>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] [--start-after <PR link|#N|dir>] [--first] <folder|branch|'#issue'|issue or PR link>
+lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--fallback] [--effort <level>] [--model <model>] [--permission-mode <supervised|auto-accept-edits|auto|full-access>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] [--start-after <PR link|#N|dir>] [--first] <folder|branch|'#issue'|issue or PR link>
 lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|hold|move|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] [--start-after <PR link|#N|dir>] [--clear] [--first] [--last] [--before <dir>] [--timeout-secs <secs>] [--idle-secs <secs>] [--project <name>] [--from <claude|pi|agy|codex>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|hold|move|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--fallback] [--effort <level>] [--skills <list>] [--hold [<why>]] [--land-after <PR link|#N|dir>] [--start-after <PR link|#N|dir>] [--clear] [--first] [--last] [--before <dir>] [--timeout-secs <secs>] [--idle-secs <secs>] [--project <name>] [--from <claude|pi|agy|codex>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]

@@ -2135,6 +2135,7 @@ mod tests {
             place: None,
             label: None,
             since_secs: None,
+            harness_reason: None,
         }
     }
 
@@ -3532,6 +3533,7 @@ mod tests {
             place: None,
             label: None,
             since_secs: None,
+            harness_reason: None,
         };
         let confirming = flow_of(
             5,

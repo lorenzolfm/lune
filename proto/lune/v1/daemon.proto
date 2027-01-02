@@ -801,6 +801,7 @@ message InfoResponse {
   optional uint32 protocol_min = 9;
   RunningMux mux = 10;
   optional GraphQlUsage graphql_usage = 11;
+  repeated HarnessQuotaStatus harnesses = 12;
 }
 
 message RunningMux {
@@ -2067,6 +2068,7 @@ message FlowSummary {
     uint32 start_place = 45;
   }
   optional string label = 46;
+  optional string harness_reason = 47;
   reserved 9, 10, 16, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "stage_skill", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
@@ -2106,6 +2108,28 @@ message FlowDefaults {
   optional ReviewSkillSelection review_skills = 2;
 }
 
+enum HarnessSelection {
+  HARNESS_SELECTION_UNSPECIFIED = 0;
+  HARNESS_SELECTION_AUTO = 1;
+  HARNESS_SELECTION_PINNED = 2;
+  HARNESS_SELECTION_FALLBACK = 3;
+}
+
+enum HarnessAvailability {
+  HARNESS_AVAILABILITY_UNSPECIFIED = 0;
+  HARNESS_AVAILABILITY_AVAILABLE = 1;
+  HARNESS_AVAILABILITY_OUT = 2;
+  HARNESS_AVAILABILITY_UNKNOWN = 3;
+  HARNESS_AVAILABILITY_NOT_INSTALLED = 4;
+}
+
+message HarnessQuotaStatus {
+  Harness harness = 1;
+  HarnessAvailability availability = 2;
+  optional uint64 resets_at_secs = 3;
+  optional uint32 leave_at_percent = 4;
+}
+
 message StartFlowRequest {
   On on = 1;
   fixed64 worktree = 2;
@@ -2121,6 +2145,7 @@ message StartFlowRequest {
     OrderedStart ordered_start = 12;
   }
   optional ReviewSkillSelection review_skills = 8;
+  optional HarnessSelection harness_selection = 13;
   message ImplementWithEffort {
     string prompt = 1;
     string effort = 2;
@@ -2268,6 +2293,7 @@ message ListFlowsResponse {
   repeated string config_warnings = 3;
   optional FlowDefaults flow_defaults = 4;
   optional GitHubBudget github_budget = 5;
+  repeated HarnessQuotaStatus harnesses = 6;
 }
 
 message HardwareRequest {

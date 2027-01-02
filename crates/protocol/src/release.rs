@@ -391,6 +391,7 @@ mod tests {
             protocol_min: Some(2),
             mux: None,
             graphql_usage: None,
+            harnesses: Vec::new(),
         };
         assert_eq!(
             info.encode_to_vec(),

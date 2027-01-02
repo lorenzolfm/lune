@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{FlowHarness, Harness};
 use crate::git::{OsDir, ShortBranch};
+use crate::harnesses::{HarnessPolicy, STEP_HARNESS_MOVES_MAX};
 use crate::projects::{Dir, ProjectId, ViewId, WORKTREES_MAX, WorktreeId};
 use crate::reviews::{FINDINGS_MAX, FindingId, ReviewArtifact, ReviewMode};
 
@@ -144,6 +145,40 @@ const AGENT_QUOTA_SAID: [&str; 5] = [
 ];
 
 const DISK_QUOTA_SAID: &str = "disk quota exceeded";
+
+const AGENT_QUOTA_EXCLUSIONS: [&str; 31] = [
+    "not logged in",
+    "login failed",
+    "login required",
+    "please log in",
+    "please sign in",
+    "sign in",
+    "authentication",
+    "unauthorized",
+    "invalid api key",
+    "invalid_api_key",
+    "invalid token",
+    "token expired",
+    "oauth",
+    "credentials",
+    "http 401",
+    "401 ",
+    "http 403",
+    "403 ",
+    "forbidden",
+    "permission denied",
+    "quota project",
+    "content filter",
+    "content_filter",
+    "content filtering",
+    "content policy",
+    "content_policy",
+    "safety filter",
+    "safety policy",
+    "blocked by safety",
+    "moderation",
+    "prohibited_content",
+];
 
 const REPORT_HINT: &str = "`lune flow report \"<why>\"` and stop";
 
@@ -2418,6 +2453,35 @@ pub fn start_request(
     effort: Option<Effort>,
     terms: &AskedTerms,
 ) -> api::StartFlowRequest {
+    start_request_with_selection(
+        worktree,
+        mode,
+        harness,
+        None,
+        flow_name,
+        prompt,
+        review_skills,
+        effort,
+        terms,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps all CLI start options including harness selection onto one StartFlowRequest"
+)]
+#[must_use]
+pub fn start_request_with_selection(
+    worktree: WorktreeId,
+    mode: FlowMode,
+    harness: FlowHarness,
+    harness_selection: Option<api::HarnessSelection>,
+    flow_name: Option<String>,
+    prompt: Option<String>,
+    review_skills: &ShipReviewSkills,
+    effort: Option<Effort>,
+    terms: &AskedTerms,
+) -> api::StartFlowRequest {
     api::StartFlowRequest {
         on: None,
         worktree: worktree.get(),
@@ -2426,6 +2490,7 @@ pub fn start_request(
         harness: harness.harness().to_api().into(),
         entry: Some(start_entry(prompt, effort, terms)),
         review_skills: review_skills.to_api(),
+        harness_selection: harness_selection.map(Into::into),
     }
 }
 
@@ -5461,6 +5526,12 @@ impl PauseState {
         }
     }
 
+    fn update_agent_quota_limit(&mut self, resets_at_secs: u64) {
+        if self.agent_quota_limit().is_some() {
+            self.limit_resets_at_secs = Some(resets_at_secs);
+        }
+    }
+
     fn cancel_agent_quota_wait(self, detail: String) -> PauseState {
         assert!(
             self.agent_quota_limit().is_some(),
@@ -6904,6 +6975,7 @@ pub struct FlowSummary {
     pub mode: FlowMode,
     pub harness: FlowHarness,
     pub harness_next: Option<FlowHarness>,
+    pub harness_reason: Option<String>,
     pub step: StepAt,
     pub stage_label: FlowLabel,
     pub stage_skills: Option<ReviewSkills>,
@@ -7125,6 +7197,12 @@ pub struct FlowRun {
     daemon_restart_attempts: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     agent_quota_attempts: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    step_harness_moves: u32,
+    #[serde(default, skip_serializing_if = "is_pinned_policy")]
+    harness_policy: HarnessPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness_reason: Option<String>,
     #[serde(
         default,
         with = "opt_pull_page",
@@ -7153,6 +7231,14 @@ pub struct FlowRun {
 )]
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes a reference"
+)]
+fn is_pinned_policy(policy: &HarnessPolicy) -> bool {
+    policy.is_pinned()
 }
 
 struct PhaseOnDisk {
@@ -7267,6 +7353,12 @@ struct FlowRunOnDisk {
     daemon_restart_attempts: u32,
     #[serde(default)]
     agent_quota_attempts: u32,
+    #[serde(default)]
+    step_harness_moves: u32,
+    #[serde(default)]
+    harness_policy: HarnessPolicy,
+    #[serde(default)]
+    harness_reason: Option<String>,
     #[serde(default, with = "opt_pull_page")]
     opened_draft: Option<PullPage>,
     #[serde(default, with = "opt_harness_serde")]
@@ -7353,6 +7445,9 @@ impl TryFrom<FlowRunOnDisk> for FlowRun {
             network_wait: said.network_wait,
             daemon_restart_attempts: said.daemon_restart_attempts,
             agent_quota_attempts: said.agent_quota_attempts,
+            step_harness_moves: said.step_harness_moves,
+            harness_policy: said.harness_policy,
+            harness_reason: said.harness_reason,
             opened_draft: said.opened_draft,
             harness_next: said.harness_next,
             handoff: said.handoff,
@@ -7520,6 +7615,9 @@ impl FlowRun {
             network_wait: None,
             daemon_restart_attempts: 0,
             agent_quota_attempts: 0,
+            step_harness_moves: 0,
+            harness_policy: HarnessPolicy::Pinned,
+            harness_reason: None,
             opened_draft: None,
             harness_next: None,
             handoff: None,
@@ -8103,6 +8201,22 @@ impl FlowRun {
                 self.agent_quota_attempts
             ));
         }
+        if self.step_harness_moves > STEP_HARNESS_MOVES_MAX {
+            return Err(format!(
+                "flow step_harness_moves {} exceeds {STEP_HARNESS_MOVES_MAX}",
+                self.step_harness_moves
+            ));
+        }
+        if let Some(reason) = &self.harness_reason {
+            if reason.trim().is_empty() {
+                return Err("flow harness_reason must not be empty".to_owned());
+            }
+            if reason.len() > REASON_BYTES_MAX {
+                return Err(format!(
+                    "flow harness_reason exceeds {REASON_BYTES_MAX} bytes"
+                ));
+            }
+        }
         if self.merged_cleanup.is_some() && (!self.landing() || self.last_pr_url.is_none()) {
             return Err(
                 "merged cleanup requires a landing stage and a known pull request".to_owned(),
@@ -8671,6 +8785,13 @@ impl FlowRun {
         assert!(self.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
         assert!(self.daemon_restart_attempts <= DAEMON_RESTART_RESUMES_MAX);
         assert!(self.agent_quota_attempts <= AGENT_QUOTA_RESUMES_MAX);
+        assert!(self.step_harness_moves <= STEP_HARNESS_MOVES_MAX);
+        assert!(
+            self.harness_reason
+                .as_ref()
+                .is_none_or(|reason| !reason.trim().is_empty() && reason.len() <= REASON_BYTES_MAX),
+            "harness_reason is non-empty and bounded"
+        );
         assert!(self.past_steps.len() <= PAST_STEPS_MAX);
         assert_ne!(
             self.harness_next,
@@ -9196,6 +9317,37 @@ impl FlowRun {
     }
 
     #[must_use]
+    pub const fn harness_policy(&self) -> HarnessPolicy {
+        self.harness_policy
+    }
+
+    #[must_use]
+    pub const fn step_harness_moves(&self) -> u32 {
+        self.step_harness_moves
+    }
+
+    #[must_use]
+    pub fn harness_reason(&self) -> Option<&str> {
+        self.harness_reason.as_deref()
+    }
+
+    #[must_use]
+    pub fn efforts_compatible(&self, to: FlowHarness) -> bool {
+        validate_efforts(to, &self.stages).is_ok()
+    }
+
+    #[must_use]
+    pub const fn is_overnight(&self) -> bool {
+        self.overnight.is_some()
+    }
+
+    fn set_harness_reason(&mut self, reason: Option<String>) {
+        self.harness_reason = reason
+            .map(|text| clamp_reason(&text))
+            .filter(|text| !text.is_empty());
+    }
+
+    #[must_use]
     pub fn waits_on_github(&self) -> bool {
         let FlowPhase::Paused(paused) = &self.phase else {
             return false;
@@ -9373,6 +9525,7 @@ impl FlowRun {
                 mode: self.mode,
                 harness: self.harness,
                 harness_next: self.harness_next,
+                harness_reason: self.harness_reason.clone(),
                 step,
                 stage_label,
                 stage_skills,
@@ -9534,6 +9687,7 @@ impl FlowRun {
             mode: self.mode,
             harness: self.harness,
             harness_next: self.harness_next,
+            harness_reason: self.harness_reason.clone(),
             step,
             stage_label,
             stage_skills,
@@ -10018,6 +10172,7 @@ impl FlowRun {
         if offset >= self.stages.len() {
             self.daemon_restart_attempts = 0;
             self.agent_quota_attempts = 0;
+            self.step_harness_moves = 0;
             self.handoff = None;
             self.harness_next = None;
             match self.context {
@@ -10072,6 +10227,7 @@ impl FlowRun {
         if index != self.stage_index {
             self.daemon_restart_attempts = 0;
             self.agent_quota_attempts = 0;
+            self.step_harness_moves = 0;
         }
         self.settle_harness_at_step();
         if matches!(self.stages[offset].kind, RunStageKind::Land) {
@@ -11280,6 +11436,7 @@ impl FlowRun {
         self.batch_pushed_head = None;
         self.harness_next = None;
         self.handoff = None;
+        self.step_harness_moves = 0;
         self.phase = FlowPhase::Done(FlowDone::Merged);
         effects.push(FlowEffect::Alert {
             worktree: self.worktree,
@@ -11775,6 +11932,7 @@ impl FlowRun {
             RebaseOutcome::Stopped { onto, prompt } => {
                 self.network_wait = None;
                 let view_name = rebase_view_name(self.rebase_attempts);
+                self.step_harness_moves = 0;
                 self.settle_harness_at_step();
                 self.phase = FlowPhase::Landing(LandState::ResolvingRebase {
                     onto,
@@ -11896,6 +12054,7 @@ impl FlowRun {
             Ok(FetchedChecks::Fixable { prompt }) => {
                 self.network_wait = None;
                 let view_name = fix_checks_view_name(self.fix_checks_attempts);
+                self.step_harness_moves = 0;
                 self.settle_harness_at_step();
                 self.phase = FlowPhase::Landing(LandState::FixingChecks {
                     expected_head,
@@ -16004,6 +16163,149 @@ impl FlowRegistry {
         run.revert_report_step();
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "starts a ship flow with explicit harness policy, skip reason, and optional initial quota wait"
+    )]
+    pub fn start_with_harness_policy(
+        &mut self,
+        worktree: WorktreeId,
+        spec: FlowSpec,
+        mode: FlowMode,
+        harness: FlowHarness,
+        entry: FlowEntry,
+        now_secs: u64,
+        terms: StartTerms,
+        harness_policy: HarnessPolicy,
+        harness_reason: Option<String>,
+        initial_quota_wait: Option<(u64, String)>,
+    ) -> Result<Vec<FlowEffect>, String> {
+        if self.flows.get(&worktree).is_some_and(FlowRun::is_active) {
+            return Err("worktree already has an active flow".to_owned());
+        }
+        if !self.flows.contains_key(&worktree) && self.flows.len() >= FLOWS_MAX {
+            return Err(format!("active flow limit of {FLOWS_MAX} reached"));
+        }
+        let StartTerms {
+            gate,
+            land_hold,
+            first,
+        } = terms;
+        let gate = self.resolve_gate(worktree, gate)?;
+        let land_hold = self.resolve_land_hold(worktree, land_hold)?;
+        let place = self.last_place();
+        let mut run =
+            FlowRun::queued(worktree, spec, mode, harness, entry, place, gate, land_hold)?;
+        run.harness_policy = harness_policy;
+        run.set_harness_reason(harness_reason);
+        let pause_now = initial_quota_wait.filter(|_| run.can_start());
+        let mut initial_effects = Vec::new();
+        if let Some((resets_at_secs, detail)) = pause_now {
+            let mut paused = PauseState::bare_restart(PauseReason::AgentQuotaLimited, detail);
+            paused.limit_resets_at_secs = Some(resets_at_secs);
+            run.enter_pause(
+                paused,
+                "Flow waits for agent quota".to_owned(),
+                &mut initial_effects,
+                false,
+            );
+            run.assert_invariants();
+        }
+        self.flows.insert(worktree, run);
+        assert!(self.flows.len() <= FLOWS_MAX);
+        if first {
+            self.move_flow(worktree, MoveTo::First)?;
+        }
+        let mut effects = initial_effects;
+        effects.extend(self.admit_impl(Some(now_secs)));
+        self.emit_dependency_check(worktree, &mut effects);
+        Ok(effects)
+    }
+
+    pub fn update_agent_quota_wait(&mut self, worktree: WorktreeId, resets_at_secs: u64) -> bool {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return false;
+        };
+        let FlowPhase::Paused(paused) = &mut run.phase else {
+            return false;
+        };
+        if paused.agent_quota_limit().is_none() {
+            return false;
+        }
+        paused.update_agent_quota_limit(resets_at_secs);
+        run.assert_invariants();
+        true
+    }
+
+    pub fn set_flow_harness_reason(&mut self, worktree: WorktreeId, reason: Option<String>) {
+        if let Some(run) = self.flows.get_mut(&worktree) {
+            run.set_harness_reason(reason);
+            run.assert_invariants();
+        }
+    }
+
+    pub fn switch_harness_for_quota(
+        &mut self,
+        worktree: WorktreeId,
+        to: FlowHarness,
+        harness_reason: Option<String>,
+        now_secs: u64,
+    ) -> Result<SwitchedHarness, String> {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return Err("worktree has no active flow".to_owned());
+        };
+        if !run.harness_policy.allows_move() {
+            return Err("flow harness is pinned".to_owned());
+        }
+        if run.step_harness_moves >= STEP_HARNESS_MOVES_MAX {
+            return Err(format!(
+                "flow already moved {STEP_HARNESS_MOVES_MAX} times in this step"
+            ));
+        }
+        if run.agent_quota_limit().is_none() {
+            return Err("flow is not waiting for agent quota".to_owned());
+        }
+        let before = run.clone();
+        let switch = run.switch_harness(to)?;
+        run.step_harness_moves += 1;
+        run.set_harness_reason(harness_reason);
+        run.assert_invariants();
+        match self.control(worktree, FlowControl::Resume, now_secs) {
+            Ok(effects) => Ok(SwitchedHarness {
+                switch,
+                controlled: true,
+                effects,
+            }),
+            Err(why) => {
+                self.flows.insert(worktree, before);
+                Err(why)
+            }
+        }
+    }
+
+    pub fn switch_harness_for_next_step(
+        &mut self,
+        worktree: WorktreeId,
+        to: FlowHarness,
+        harness_reason: Option<String>,
+    ) -> Result<Option<FlowHarness>, String> {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return Ok(None);
+        };
+        if !run.harness_policy.allows_move()
+            || run.harness_next.is_some()
+            || run.harness == to
+            || matches!(run.phase, FlowPhase::Done(_))
+        {
+            return Ok(None);
+        }
+        let from = run.harness;
+        run.switch_harness(to)?;
+        run.set_harness_reason(harness_reason);
+        run.assert_invariants();
+        Ok(Some(from))
+    }
+
     pub fn switch_harness(
         &mut self,
         worktree: WorktreeId,
@@ -16020,6 +16322,8 @@ impl FlowRegistry {
         };
         let before = run.clone();
         let switch = run.switch_harness(to)?;
+        run.step_harness_moves = 0;
+        run.set_harness_reason(None);
         if !matches!(run.phase, FlowPhase::Paused(_)) {
             return Ok(SwitchedHarness {
                 switch,
@@ -16284,6 +16588,12 @@ fn fix_checks_view_name(attempt: u32) -> FlowLabel {
 
 fn names_an_agent_quota(detail: &str) -> bool {
     let lowered = detail.to_ascii_lowercase().replace(DISK_QUOTA_SAID, "");
+    if AGENT_QUOTA_EXCLUSIONS
+        .iter()
+        .any(|excluded| lowered.contains(excluded))
+    {
+        return false;
+    }
     AGENT_QUOTA_SAID.iter().any(|said| lowered.contains(said))
 }
 
@@ -30584,5 +30894,138 @@ mod tests {
             );
         }
         matched.validate().unwrap();
+    }
+
+    #[test]
+    fn login_failure_and_content_filter_are_never_agent_quota() {
+        for failure in [
+            StepFailure::auth("Please log in to agy"),
+            StepFailure::said("401 Unauthorized: login failed for quota project"),
+            StepFailure::said("not logged in; please run claude login (usage limit unknown)"),
+            StepFailure::said("OAuth token expired while checking quota"),
+            StepFailure::said("Output blocked by content filtering policy"),
+            StepFailure::said("content_filter: safety policy limit reached"),
+            StepFailure::said("Request rejected by moderation (content policy limit reached)"),
+            StepFailure::said("Disk quota exceeded"),
+        ] {
+            assert!(!failure.is_agent_quota(), "{failure:?}");
+            let (mut run, _) = FlowRun::start(
+                wt(1),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::Antigravity,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+            run.handle(FlowEvent::ViewOpened { view: view(10) });
+            run.handle(FlowEvent::TerminalExited {
+                view: view(10),
+                exit: TerminalExit::Code(1),
+                failure: Some(failure.clone()),
+            });
+            assert_eq!(run.agent_quota_limit(), None, "{failure:?}");
+            assert_eq!(run.harness(), FlowHarness::Antigravity, "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn harness_policy_step_moves_cap_and_persistence_roundtrip() {
+        let mut registry = FlowRegistry::default();
+        registry
+            .start_with_harness_policy(
+                wt(1),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::Antigravity,
+                FlowEntry::PullRequest,
+                100,
+                StartTerms::default(),
+                HarnessPolicy::Auto,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let order = [
+            FlowHarness::Codex,
+            FlowHarness::ClaudeCode,
+            FlowHarness::Antigravity,
+        ];
+        for (idx, next) in order.into_iter().enumerate() {
+            let v = view(20 + idx as u64);
+            registry.handle(wt(1), FlowEvent::ViewOpened { view: v }, 100);
+            registry.handle(
+                wt(1),
+                FlowEvent::TerminalExited {
+                    view: v,
+                    exit: TerminalExit::Code(1),
+                    failure: Some(StepFailure::said("Individual quota reached")),
+                },
+                100,
+            );
+            registry
+                .switch_harness_for_quota(
+                    wt(1),
+                    next,
+                    Some("previous out of quota".to_owned()),
+                    101,
+                )
+                .unwrap();
+            let run = registry.get(wt(1)).unwrap();
+            assert_eq!(run.harness(), next);
+            assert_eq!(run.step_harness_moves(), (idx + 1) as u32);
+            assert_eq!(run.harness_reason(), Some("previous out of quota"));
+        }
+
+        let v = view(30);
+        registry.handle(wt(1), FlowEvent::ViewOpened { view: v }, 102);
+        registry.handle(
+            wt(1),
+            FlowEvent::TerminalExited {
+                view: v,
+                exit: TerminalExit::Code(1),
+                failure: Some(StepFailure::said("Individual quota reached")),
+            },
+            102,
+        );
+        let capped = registry.switch_harness_for_quota(wt(1), FlowHarness::Codex, None, 103);
+        assert!(capped.is_err());
+
+        let saved = serde_json::to_value(registry.get(wt(1)).unwrap()).unwrap();
+        let reloaded: FlowRun = serde_json::from_value(saved).unwrap();
+        assert_eq!(reloaded.harness_policy(), HarnessPolicy::Auto);
+        assert_eq!(reloaded.step_harness_moves(), STEP_HARNESS_MOVES_MAX);
+        assert_eq!(reloaded.harness_reason(), Some("previous out of quota"));
+
+        let mut pinned = FlowRegistry::default();
+        pinned
+            .start_with_harness_policy(
+                wt(2),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                100,
+                StartTerms::default(),
+                HarnessPolicy::Pinned,
+                None,
+                None,
+            )
+            .unwrap();
+        pinned.handle(wt(2), FlowEvent::ViewOpened { view: view(40) }, 100);
+        pinned.handle(
+            wt(2),
+            FlowEvent::TerminalExited {
+                view: view(40),
+                exit: TerminalExit::Code(1),
+                failure: Some(StepFailure::said("5-hour limit reached")),
+            },
+            100,
+        );
+        assert!(
+            pinned
+                .switch_harness_for_quota(wt(2), FlowHarness::Codex, None, 101)
+                .is_err()
+        );
     }
 }

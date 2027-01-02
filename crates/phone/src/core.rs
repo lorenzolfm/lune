@@ -1761,6 +1761,7 @@ fn start_flow_request(
         harness: api::Harness::Unspecified.into(),
         entry: Some(start_entry(prompt, None, &terms)),
         review_skills: None,
+        harness_selection: None,
     })
 }
 
