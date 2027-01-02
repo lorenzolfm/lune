@@ -314,7 +314,8 @@ lune update [--mux]
   `flow_resumed`, `flow_retried`, `flow_switched`, `flow_taken_over`, `flow_aborted`,
   `flow_landed`,
   `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
-  `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
+  `pr_merged`, `pr_closed`, `pr_commented`, `pr_reviewed`, `agent_waiting`,
+  `agent_stopped_waiting`,
   `agent_ended`, `review_posted`, `ack_posted`, `issue_filed`,
   `orchestrator_note`, `orchestrator_ended`, `needs_you`, `needs_you_done`,
   `restart_resumed` or `talk_queue`, again for more.
@@ -377,11 +378,16 @@ lune update [--mux]
   brief comes from `~/.config/lune/orchestrators/common.md` and `<project>.md` or
   `main.md`, and tells it to follow the `lune-orchestrator` skill. luned paces
   passes on `orchestrators.pass_secs` in `config.toml`
-  (600s by default) and sooner when a flow pauses, lands, or fails. A pass due wakes
-  a paced orchestrator that sleeps. `--list` lists orchestrators as `pacing`,
-  `stopped` or `ended`, with each one's last pass. luned notes a paced one's end in the
-  journal and never starts it again by itself; `--stop <project>|--main` stops passes and
-  leaves the view open.
+  (600s by default) and sooner when a flow pauses, lands, finishes, or aborts,
+  checks fail on a pull request, a collaborator comments or reviews an open
+  pull request, or a need is done, listing what happened since the last
+  delivered pass. A pass due wakes a paced orchestrator that sleeps. `--list`
+  lists orchestrators as `pacing`, `stopped` or `ended`, with each one's last
+  pass. When a paced orchestrator's agent or program exits, luned starts it
+  again in the same place with the same harness and sends its brief, with a
+  growing delay up to a fixed maximum of tries; after the last try, luned notes
+  it once and opens a need for the user. `--stop <project>|--main` stops passes
+  and leaves the view open, and a stopped or closed orchestrator stays stopped.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with
   `--reload`.

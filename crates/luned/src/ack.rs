@@ -835,6 +835,8 @@ struct ReviewPayload<'a> {
 
 #[derive(Deserialize)]
 struct CreatedReview {
+    #[serde(default)]
+    node_id: Option<String>,
     html_url: String,
 }
 
@@ -914,7 +916,9 @@ fn post_review(
             "gh api {endpoint} said what does not read: {error}"
         ))
     })?;
-    ReviewLink::parse_for_pull(&created.html_url, page).map_err(Unposted::InDoubt)
+    let link = ReviewLink::parse_for_pull(&created.html_url, page).map_err(Unposted::InDoubt)?;
+    github::note_own_post(created.node_id.as_deref(), link.url());
+    Ok(link)
 }
 
 fn first_error_line(stderr: &[u8], status: ExitStatus) -> String {

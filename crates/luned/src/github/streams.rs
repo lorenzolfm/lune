@@ -20,8 +20,9 @@ use crate::log;
 use crate::panics::{self, Panicked};
 use crate::program::{self, Alone, Cancel, Ran, Wanted as ProgramWanted};
 
-pub(super) const EVENTS: [&str; 5] = [
+pub(super) const EVENTS: [&str; 6] = [
     "com.github.pull_request.check_suite.status.changed.v1",
+    "com.github.pull_request.comment.created.v1",
     "com.github.pull_request.head.changed.v1",
     "com.github.pull_request.merge_conflict.v1",
     "com.github.pull_request.review.submitted.v1",
@@ -1834,6 +1835,7 @@ mod tests {
             closes: Closes::default(),
             statuses_pending: false,
             title: None,
+            posts: Vec::new(),
         };
         let ttl = Duration::from_secs(15);
         client::shared().cache_pulled(&pulled);

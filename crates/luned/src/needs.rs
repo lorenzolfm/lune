@@ -3,13 +3,16 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::api;
+use crate::core;
 use crate::journal::{self, Kind, Noted};
+use crate::sayings::ToSay;
 use crate::state;
 
 pub const NAME: &str = "needs.json";
@@ -198,6 +201,26 @@ pub fn open(
     let (opened, open) = open_at(&path, asked, at)?;
     told(&opened, &open);
     Ok(opened)
+}
+
+pub fn open_and_notify(
+    core: &SyncSender<core::Command>,
+    asked: &Asked,
+    at: SystemTime,
+) -> Result<Opened, String> {
+    open(asked, at, |opened, open| {
+        let said = match opened {
+            Opened::New(need) => {
+                journal::note(need.noted(Kind::NeedsYou));
+                let utterance = api::Utterance { text: need.said() };
+                let said = ToSay::parse(api::say::Does::InTurn(utterance));
+                Some(said.expect("a need's line is never blank or too long to say"))
+            }
+            Opened::Already(_) => None,
+        };
+        let needs = open.iter().map(Need::to_api).collect();
+        let _ = core.send(core::Command::Needs { needs, said, at });
+    })
 }
 
 pub fn done(id: u32, told: impl FnOnce(&Need, &[Need])) -> Result<Need, String> {

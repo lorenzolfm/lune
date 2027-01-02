@@ -344,7 +344,7 @@ pub const fn journal_event_token(kind: JournalKind) -> JournalEventToken {
         JournalKind::AgentEnded | JournalKind::AgentStoppedWaiting | JournalKind::NeedsYouDone => {
             JournalEventToken::quiet_status(icons::INBOX, SemanticStatus::Completed)
         }
-        JournalKind::PrOpened => {
+        JournalKind::PrOpened | JournalKind::PrCommented | JournalKind::PrReviewed => {
             JournalEventToken::quiet_status(icons::PULL_REQUEST, SemanticStatus::OpenPullRequest)
         }
         JournalKind::IssueFiled => {

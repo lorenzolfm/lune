@@ -4353,6 +4353,7 @@ mod tests {
             closes: crate::github::Closes::default(),
             statuses_pending: false,
             title: None,
+            posts: Vec::new(),
         }
     }
 

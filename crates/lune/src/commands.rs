@@ -929,8 +929,12 @@ pub enum Command {
     #[command(
         about = "Start, show, list, or stop project orchestrators and the main orchestrator. \
                  lune paces each orchestrator's passes on orchestrators.pass_secs (600s by \
-                 default) and sooner when a flow of its project pauses, lands, or fails. One \
-                 whose agent exited is started again in its place"
+                 default) and sooner when a flow of its project pauses, lands, finishes, or \
+                 aborts, checks fail, a collaborator comments or reviews an open pull request, \
+                 or a need is done, telling it what happened since its last pass. When a paced \
+                 one's agent exits, luned restarts it in the same place with a growing delay \
+                 up to a fixed maximum of tries, then notes it and opens a need; a stopped or \
+                 closed one stays stopped"
     )]
     Orchestrate {
         #[arg(

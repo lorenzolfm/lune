@@ -12,24 +12,36 @@ and acts on that project alone; the main orchestrator runs in its own folder
 and looks across every project. Your brief (`common.md`, then `<project>.md`
 or `main.md`) names your priorities and rules: it wins over this skill.
 
-lune paces you. When your turn ends, luned sends "run one pass" after
+lune paces you. When your turn ends, luned sends a pass prompt after
 `orchestrators.pass_secs` (600s by default), and sooner when a flow of yours
-pauses, lands, or fails. So do one pass and end your turn: never sleep, loop,
-or wait in a pass.
+pauses, lands, finishes, or aborts, checks fail on an open pull request of
+your project, someone who can write to the repository comments or reviews an
+open pull request, or a need of your project is marked done. Each pass prompt
+lists what happened since your last delivered pass (or says it is a timer pass
+with no new events); if more events happened than fit in the prompt, it says
+how many were left out and names the `lune journal --since` command to read
+them. Do one pass and end your turn: never sleep, loop, or wait in a pass.
+
+If your agent or program exits while paced, luned starts you again in the same
+place with the same harness and sends your brief, using a growing delay up to
+a fixed maximum of tries. After the last try, luned notes it once and opens a
+need for the user. An orchestrator the user stopped or closed stays stopped.
 
 Use only the commands below. lune keeps the counts, the log and the list of
 what needs the user: keep none of them in files of your own.
 
 ## 1. Look
 
-Run these at once:
+Start from the events listed in the pass prompt. If the prompt says some were
+omitted, run the `lune journal --since` command it names. Alongside that, run
+these at once:
 
 - `lune journal --kind orchestrator_note --since 1d --json`: your last note
   (the newest whose `project` is yours) says when your last pass ran and what
   it left blocked.
 - `lune journal --since <that time>`, or `--since 2h` on a first pass: what
   happened since. Read flows paused, landed and done, pull requests merged,
-  checks failing, and needs opened and done.
+  comments and reviews, checks failing, and needs opened and done.
 - `lune flow list`: every flow on this machine, running, queued, paused, held,
   landing, or done.
 - `lune needs`: what you (or another orchestrator) already asked the user for,

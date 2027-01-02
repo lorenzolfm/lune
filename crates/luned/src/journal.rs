@@ -39,7 +39,7 @@ static STARTED: OnceLock<Journal> = OnceLock::new();
 
 static PLACES: RwLock<BTreeMap<Dir, String>> = RwLock::new(BTreeMap::new());
 
-type Subscriber = Box<dyn Fn(&Noted) + Send + Sync>;
+type Subscriber = Box<dyn Fn(&Noted, SystemTime) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubscriberId {
@@ -84,6 +84,8 @@ pub enum Kind {
     ChecksPassing,
     PrMerged,
     PrClosed,
+    PrCommented,
+    PrReviewed,
     AgentWaiting,
     AgentStoppedWaiting,
     AgentEnded,
@@ -104,7 +106,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 34] = [
+    pub const ALL: [Kind; 36] = [
         Kind::FlowStarted,
         Kind::FlowNotStarted,
         Kind::StepStarted,
@@ -122,6 +124,8 @@ impl Kind {
         Kind::ChecksPassing,
         Kind::PrMerged,
         Kind::PrClosed,
+        Kind::PrCommented,
+        Kind::PrReviewed,
         Kind::AgentWaiting,
         Kind::AgentStoppedWaiting,
         Kind::AgentEnded,
@@ -161,6 +165,8 @@ impl Kind {
             Kind::ChecksPassing => "checks_passing",
             Kind::PrMerged => "pr_merged",
             Kind::PrClosed => "pr_closed",
+            Kind::PrCommented => "pr_commented",
+            Kind::PrReviewed => "pr_reviewed",
             Kind::AgentWaiting => "agent_waiting",
             Kind::AgentStoppedWaiting => "agent_stopped_waiting",
             Kind::AgentEnded => "agent_ended",
@@ -475,7 +481,7 @@ pub fn start(machine: MachineId) -> Result<(), String> {
     Ok(())
 }
 
-pub fn subscribe(slot: SubscriberId, on_note: impl Fn(&Noted) + Send + Sync + 'static) {
+pub fn subscribe(slot: SubscriberId, on_note: impl Fn(&Noted, SystemTime) + Send + Sync + 'static) {
     let mut subscribers = SUBSCRIBERS.write().unwrap_or_else(PoisonError::into_inner);
     let index = slot.index();
     assert!(index < subscribers.len());
@@ -507,7 +513,7 @@ pub fn note_at(noted: Noted, at: SystemTime) {
     }
     let subscribers = SUBSCRIBERS.read().unwrap_or_else(PoisonError::into_inner);
     for on_note in subscribers.iter().flatten() {
-        on_note(&notified);
+        on_note(&notified, at);
     }
 }
 

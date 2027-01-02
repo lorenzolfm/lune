@@ -295,6 +295,12 @@ pub enum Command {
         ended: Option<ViewId>,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+    RestartOrchestrator {
+        ended: ViewId,
+        harness: Harness,
+        launch_options: LaunchOptions,
+        answer: oneshot::Sender<Result<Option<crate::orchestrators::OpenedOrchestrator>, String>>,
+    },
     WakeSleeping {
         view: ViewId,
     },
@@ -1612,6 +1618,10 @@ enum Opener {
         opened: crate::orchestrators::OpenedOrchestrator,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+    RestartOrchestrator {
+        opened: crate::orchestrators::OpenedOrchestrator,
+        answer: oneshot::Sender<Result<Option<crate::orchestrators::OpenedOrchestrator>, String>>,
+    },
     Terminal {
         answer: oneshot::Sender<Result<OpenedTerminal, String>>,
     },
@@ -2320,6 +2330,26 @@ impl Layouts {
                     let _ = answer.send(Err(why));
                 }
             },
+            Command::RestartOrchestrator {
+                ended,
+                harness,
+                launch_options,
+                answer,
+            } => match self.restart_orchestrator(ended, harness, &launch_options) {
+                Ok(None) => {
+                    let _ = answer.send(Ok(None));
+                }
+                Ok(Some(OrchestratorOutcome::Ready(opened))) => {
+                    let _ = answer.send(Ok(Some(opened)));
+                }
+                Ok(Some(OrchestratorOutcome::Opening { pending, opened })) => {
+                    let opener = Opener::RestartOrchestrator { opened, answer };
+                    self.awaits_made(pending.call, OnMade::Open(pending.then, opener));
+                }
+                Err(why) => {
+                    let _ = answer.send(Err(why));
+                }
+            },
             Command::WakeSleeping { view } => self.wake_sleeping(view),
             Command::OpenTerminal {
                 worktree,
@@ -2743,6 +2773,14 @@ impl Layouts {
             Opener::Orchestrator { opened, answer } => {
                 let result = match made {
                     Ok(HeardMade::Kept) => Ok(opened),
+                    Ok(HeardMade::Ended) => Err(ended_before_answer(terminal)),
+                    Err(why) => Err(why),
+                };
+                let _ = answer.send(result);
+            }
+            Opener::RestartOrchestrator { opened, answer } => {
+                let result = match made {
+                    Ok(HeardMade::Kept) => Ok(Some(opened)),
                     Ok(HeardMade::Ended) => Err(ended_before_answer(terminal)),
                     Err(why) => Err(why),
                 };
@@ -4979,6 +5017,48 @@ impl Layouts {
                 self.open_project_orchestrator(&name, &argv, ended)
             }
         }
+    }
+
+    fn restart_orchestrator(
+        &mut self,
+        ended: ViewId,
+        harness: Harness,
+        launch_options: &LaunchOptions,
+    ) -> Result<Option<OrchestratorOutcome>, String> {
+        let found = self
+            .kept()?
+            .orchestrators()
+            .find(|(_, _, terminal, _)| terminal.id().view() == ended)
+            .map(|(project, worktree, terminal, role)| {
+                (
+                    project.id(),
+                    project.name().as_str().to_owned(),
+                    worktree,
+                    terminal.id(),
+                    role,
+                )
+            });
+        let Some((project, project_name, worktree, terminal, role)) = found else {
+            return Ok(None);
+        };
+        if self.is_orchestrator_live(terminal, Some(ended)) {
+            return Ok(None);
+        }
+        let argv = Argv::launch(harness, launch_options, None)?;
+        self.changed(Change::SetRole {
+            terminal: ended,
+            role: None,
+        })?;
+        self.close_flow_view(ended, Asker::Flow);
+        self.open_orchestrator_in_worktree(
+            project,
+            project_name,
+            worktree,
+            role,
+            &argv,
+            Some(ended),
+        )
+        .map(Some)
     }
 
     fn reuse_or_replace_orchestrator(

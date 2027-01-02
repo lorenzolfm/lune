@@ -3147,19 +3147,7 @@ impl Daemon for Host {
         let core = self.core.clone();
         let opened = blocking(move || {
             let at = SystemTime::now();
-            needs::open(&asked, at, |opened, open| {
-                let said = match opened {
-                    needs::Opened::New(need) => {
-                        journal::note(need.noted(journal::Kind::NeedsYou));
-                        let utterance = api::Utterance { text: need.said() };
-                        let said = ToSay::parse(api::say::Does::InTurn(utterance));
-                        Some(said.expect("a need's line is never blank or too long to say"))
-                    }
-                    needs::Opened::Already(_) => None,
-                };
-                let needs = open.iter().map(needs::Need::to_api).collect();
-                let _ = core.send(Command::Needs { needs, said, at });
-            })
+            needs::open_and_notify(&core, &asked, at)
         })
         .await?
         .map_err(PreconditionFailed::new)?;

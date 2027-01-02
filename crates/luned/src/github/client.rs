@@ -19,8 +19,8 @@ use crate::log;
 use crate::program::{self, Ran, Wanted};
 
 use super::{
-    Based, Closes, GhMergeState, GhMergeability, GhReviewDecision, Pulled, RepositoryName,
-    flow_merge_state, flow_mergeable,
+    Based, Closes, GhMergeState, GhMergeability, GhPullComment, GhPullReview, GhReviewDecision,
+    Pulled, RepositoryName, collect_pull_posts, flow_merge_state, flow_mergeable,
 };
 
 pub const CONCURRENT_MAX: usize = 4;
@@ -132,6 +132,25 @@ const BATCH_OPEN_PULLS_QUERY: &str = "query($owner: String!, $name: String!, $fi
                 mergeStateStatus \
                 reviewDecision \
                 closingIssuesReferences(first: 10) { nodes { url } } \
+                comments(last: 20) { \
+                    nodes { \
+                        id \
+                        url \
+                        createdAt \
+                        authorAssociation \
+                        author { __typename login } \
+                    } \
+                } \
+                reviews(last: 20) { \
+                    nodes { \
+                        id \
+                        url \
+                        state \
+                        submittedAt \
+                        authorAssociation \
+                        author { __typename login } \
+                    } \
+                } \
                 commits(last: 1) { \
                     nodes { \
                         commit { \
@@ -2816,7 +2835,18 @@ struct BatchPullNode {
     #[serde(default)]
     commits: Option<BatchCommitConnection>,
     #[serde(default)]
+    comments: Option<BatchPostConnection<GhPullComment>>,
+    #[serde(default)]
+    reviews: Option<BatchPostConnection<GhPullReview>>,
+    #[serde(default)]
     title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct BatchPostConnection<T> {
+    #[serde(default)]
+    nodes: Vec<Option<T>>,
 }
 
 #[derive(Deserialize)]
@@ -3055,6 +3085,15 @@ fn convert_batch_node(node: BatchPullNode) -> Option<CachedPagePull> {
         .unwrap_or_default();
     let closing_refs: Vec<&str> = closing_urls.iter().map(String::as_str).collect();
     let closes = Closes::read(&closing_refs);
+    let comments: Vec<GhPullComment> = node
+        .comments
+        .map(|c| c.nodes.into_iter().flatten().collect())
+        .unwrap_or_default();
+    let reviews: Vec<GhPullReview> = node
+        .reviews
+        .map(|r| r.nodes.into_iter().flatten().collect())
+        .unwrap_or_default();
+    let posts = collect_pull_posts(&page, comments, reviews);
     Some(CachedPagePull {
         pulled: Pulled {
             pull_request: PullRequest {
@@ -3075,6 +3114,7 @@ fn convert_batch_node(node: BatchPullNode) -> Option<CachedPagePull> {
             closes,
             statuses_pending,
             title: FlowTitle::folded(&node.title),
+            posts,
         },
         suites_checked,
     })
@@ -3185,6 +3225,7 @@ impl HeadNode {
             closes: Closes::default(),
             statuses_pending: true,
             title: None,
+            posts: Vec::new(),
         })
     }
 }
@@ -5321,6 +5362,101 @@ mod tests {
             client.graphql_quota_probe_wait(probe_period),
             None,
             "idle daemon must stop probing gh api rate_limit"
+        );
+    }
+
+    #[test]
+    fn batch_open_pulls_parses_human_writer_posts_and_drops_bots_and_outsiders() {
+        let body = serde_json::json!({
+            "data": {
+                "rateLimit": {
+                    "limit": 5000,
+                    "remaining": 4990,
+                    "resetAt": "2027-01-02T12:00:00Z",
+                    "cost": 1
+                },
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": [{
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "url": "https://github.com/owner/repo/pull/77",
+                            "baseRefName": "main",
+                            "headRefName": "feat",
+                            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "author": { "login": "owner" },
+                            "headRepository": { "name": "repo" },
+                            "headRepositoryOwner": { "login": "owner" },
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": "APPROVED",
+                            "closingIssuesReferences": { "nodes": [] },
+                            "comments": {
+                                "nodes": [
+                                    {
+                                        "id": "IC_1",
+                                        "url": "https://github.com/owner/repo/pull/77#issuecomment-1",
+                                        "createdAt": "2027-01-02T10:00:00Z",
+                                        "authorAssociation": "MEMBER",
+                                        "author": { "__typename": "User", "login": "carol" },
+                                        "body": "SECRET_BATCH_COMMENT"
+                                    },
+                                    {
+                                        "id": "IC_2",
+                                        "url": "https://github.com/owner/repo/pull/77#issuecomment-2",
+                                        "createdAt": "2027-01-02T10:01:00Z",
+                                        "authorAssociation": "COLLABORATOR",
+                                        "author": { "__typename": "Bot", "login": "ci-bot" }
+                                    },
+                                    {
+                                        "id": "IC_3",
+                                        "url": "https://github.com/owner/repo/pull/77#issuecomment-3",
+                                        "createdAt": "2027-01-02T10:02:00Z",
+                                        "authorAssociation": "NONE",
+                                        "author": { "__typename": "User", "login": "stranger" }
+                                    }
+                                ]
+                            },
+                            "reviews": {
+                                "nodes": [
+                                    {
+                                        "id": "PRR_1",
+                                        "url": "https://github.com/owner/repo/pull/77#pullrequestreview-1",
+                                        "state": "APPROVED",
+                                        "submittedAt": "2027-01-02T10:03:00Z",
+                                        "authorAssociation": "OWNER",
+                                        "author": { "__typename": "User", "login": "alice" }
+                                    }
+                                ]
+                            },
+                            "commits": { "nodes": [] },
+                            "title": "Test PR"
+                        }]
+                    }
+                }
+            }
+        });
+        let raw = RawResponse {
+            status: Some(200),
+            headers: ResponseHeaders::default(),
+            body: serde_json::to_vec(&body).unwrap(),
+            stderr: Vec::new(),
+            success: true,
+        };
+        let parsed = super::parse_batch_open_pulls(&raw).unwrap();
+        assert_eq!(parsed.pulls.len(), 1);
+        let posts = &parsed.pulls[0].pulled.posts;
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].author, "carol");
+        assert_eq!(
+            posts[0].url,
+            "https://github.com/owner/repo/pull/77#issuecomment-1"
+        );
+        assert_eq!(posts[1].author, "alice");
+        assert_eq!(
+            posts[1].url,
+            "https://github.com/owner/repo/pull/77#pullrequestreview-1"
         );
     }
 }
