@@ -63,15 +63,32 @@ impl FakeSsh {
         };
         fs::create_dir(&ssh.to).unwrap();
         let text = r#"to="${0%/*}/ssh-to"
-quiet= batch=
+quiet= batch= control= control_path=
 while [ $# -gt 0 ]; do
     case "$1" in
         -T) quiet=yes; shift ;;
-        -o) [ "$2" = BatchMode=yes ] && batch=yes; shift 2 ;;
+        -O) control="$2"; shift 2 ;;
+        -o)
+            case "$2" in
+                BatchMode=yes) batch=yes ;;
+                ControlPath=*) control_path="${2#ControlPath=}" ;;
+            esac
+            shift 2
+            ;;
         -*) echo "this ssh knows no $1" >&2; exit 255 ;;
         *) break ;;
     esac
 done
+if [ -n "$control" ]; then
+    if [ "$control" = exit ]; then
+        if [ -n "$control_path" ]; then
+            rm -f "$control_path"
+        fi
+        exit 0
+    fi
+    echo "this ssh knows no -O $control" >&2
+    exit 255
+fi
 if [ -z "$quiet" ] || [ -z "$batch" ]; then
     echo "this ssh runs nothing on a terminal, or where it could ask" >&2
     exit 255
@@ -93,7 +110,7 @@ if [ "$*" != "lune bridge" ]; then
     exit 255
 fi
 echo $$ >> "$to/$destination.bridges"
-exec "$to/$destination"
+LUNE_TEST_CONTROL_PATH="$control_path" exec "$to/$destination"
 "#;
         shared_script(&bin.join("ssh"), text);
         ssh
@@ -101,6 +118,20 @@ exec "$to/$destination"
 
     pub fn reaches(&self, destination: &str, vars: Vars) {
         script(&self.to.join(destination), &bridge(&vars));
+    }
+
+    fn reaches_with_control_socket(&self, destination: &str, vars: Vars) {
+        let text = format!(
+            "if [ -n \"$LUNE_TEST_CONTROL_PATH\" ]; then\n\
+             if [ -e \"$LUNE_TEST_CONTROL_PATH\" ]; then\n\
+             exec sleep 60\n\
+             fi\n\
+             : > \"$LUNE_TEST_CONTROL_PATH\"\n\
+             fi\n\
+             {}",
+            bridge(&vars),
+        );
+        script(&self.to.join(destination), &text);
     }
 
     pub fn runs_lune(&self, destination: &str, vars: Vars) {
@@ -645,6 +676,37 @@ fn a_dropped_bridge_is_unreached_with_its_projects_while_reconnecting() {
     });
     assert_eq!(ssh.runs("far"), runs + 1);
     reached(&here, "far", |far| names(far) == ["kept"]);
+}
+
+#[test]
+fn a_dropped_bridge_clears_its_stale_control_socket_before_reconnecting() {
+    let here = Host::new();
+    let far = Host::new();
+    let ssh = FakeSsh::new(here.bin());
+    ssh.reaches_with_control_socket("far", far.vars());
+    let _far = start(far.vars()).unwrap();
+    project_named(&far, "kept");
+    hosts(&here, "far\n");
+    let mut daemon = start(here.vars()).unwrap();
+    reached(&here, "far", |far| names(far) == ["kept"]);
+
+    let bridges = ssh.bridges("far");
+    assert_eq!(bridges.len(), 1);
+    let runs = ssh.runs("far");
+    let bridge = Pid::from_raw(i32::try_from(bridges[0]).unwrap()).unwrap();
+    kill_process(bridge, Signal::KILL).unwrap();
+
+    project_named(&far, "after");
+    reached(&here, "far", |far| names(far) == ["after", "kept"]);
+    assert_eq!(ssh.runs("far"), runs + 1);
+    assert!(
+        !daemon
+            .said()
+            .iter()
+            .any(|line| line.contains("far: unreached: ")),
+        "{:?}",
+        daemon.said()
+    );
 }
 
 #[test]
