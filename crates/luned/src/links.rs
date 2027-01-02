@@ -2218,6 +2218,31 @@ fn probe_candidates<C: Sync, T: Send>(
     }
 }
 
+enum ConfigRead {
+    Listed(String),
+    Unlisted,
+    Unsaid(String),
+}
+
+impl ConfigRead {
+    fn of(ran: io::Result<Ran>) -> Self {
+        let ran = match ran {
+            Ok(ran) => ran,
+            Err(error) => return Self::Unsaid(format!("it could not be run: {error}")),
+        };
+        if let Ran::Ended { status, stderr, .. } = &ran
+            && ((status.code() == Some(1) && stderr.is_empty()) || directory_gone(stderr))
+        {
+            return Self::Unlisted;
+        }
+        match ran.answer().map(String::from_utf8) {
+            Ok(Ok(listed)) => Self::Listed(listed),
+            Ok(Err(_)) => Self::Unsaid("it listed what is no text".to_owned()),
+            Err(why) => Self::Unsaid(why),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Remotes {
     Listed(String),
@@ -2228,19 +2253,10 @@ pub(crate) enum Remotes {
 
 impl Remotes {
     fn of(ran: io::Result<Ran>) -> Remotes {
-        let ran = match ran {
-            Ok(ran) => ran,
-            Err(error) => return Remotes::Unsaid(format!("it could not be run: {error}")),
-        };
-        if let Ran::Ended { status, stderr, .. } = &ran
-            && ((status.code() == Some(1) && stderr.is_empty()) || directory_gone(stderr))
-        {
-            return Remotes::Unlisted;
-        }
-        match ran.answer().map(String::from_utf8) {
-            Ok(Ok(listed)) => Remotes::Listed(listed),
-            Ok(Err(_)) => Remotes::Unsaid("it listed what is no text".to_owned()),
-            Err(why) => Remotes::Unsaid(why),
+        match ConfigRead::of(ran) {
+            ConfigRead::Listed(listed) => Remotes::Listed(listed),
+            ConfigRead::Unlisted => Remotes::Unlisted,
+            ConfigRead::Unsaid(why) => Remotes::Unsaid(why),
         }
     }
 }
@@ -2275,9 +2291,15 @@ pub(crate) const REPOSITORY_CONFIG_KEYS: &str =
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RepositoryConfig {
     Listed(String),
-    Empty,
+    SharedEmpty,
     UnsharedEmpty,
     Unread,
+}
+
+#[derive(Clone, Copy)]
+enum EmptyConfig {
+    Shared,
+    Unshared,
 }
 
 pub(crate) fn repository_config(dir: &Dir) -> RepositoryConfig {
@@ -2287,34 +2309,34 @@ pub(crate) fn repository_config(dir: &Dir) -> RepositoryConfig {
     let dir = candidate.dir();
     let list_in = |mut git: Git| {
         git.args(["--null", "--get-regexp", REPOSITORY_CONFIG_KEYS]);
-        Remotes::of(git.run(ANSWER))
+        ConfigRead::of(git.run(ANSWER))
     };
     let has_remote = |text: &str| {
         text.split_terminator('\0')
             .any(|entry| entry.starts_with("remote."))
     };
-    let listed_or_bare = |empty: RepositoryConfig| {
+    let empty_or_bare = |empty: EmptyConfig| {
         if !dir.as_path().is_dir() {
             return RepositoryConfig::Unread;
         }
         match git::common_within(dir, ANSWER) {
             Common::BareUnread(bare) => match list_in(Git::of(&bare, "config")) {
-                Remotes::Listed(text) if has_remote(&text) => RepositoryConfig::Listed(text),
-                Remotes::Listed(_) => RepositoryConfig::UnsharedEmpty,
-                Remotes::Unlisted | Remotes::InBare(_) | Remotes::Unsaid(_) => {
-                    RepositoryConfig::Unread
-                }
+                ConfigRead::Listed(text) if has_remote(&text) => RepositoryConfig::Listed(text),
+                ConfigRead::Listed(_) => RepositoryConfig::UnsharedEmpty,
+                ConfigRead::Unlisted | ConfigRead::Unsaid(_) => RepositoryConfig::Unread,
             },
-            Common::Of(_) => empty,
+            Common::Of(_) => match empty {
+                EmptyConfig::Shared => RepositoryConfig::SharedEmpty,
+                EmptyConfig::Unshared => RepositoryConfig::UnsharedEmpty,
+            },
             Common::NoRepository | Common::Gone | Common::Unsaid(_) => RepositoryConfig::Unread,
         }
     };
     match list_in(Git::at(dir, "config")) {
-        Remotes::Listed(text) if has_remote(&text) => RepositoryConfig::Listed(text),
-        Remotes::Listed(_) => listed_or_bare(RepositoryConfig::UnsharedEmpty),
-        Remotes::Unlisted => listed_or_bare(RepositoryConfig::Empty),
-        Remotes::InBare(text) => RepositoryConfig::Listed(text),
-        Remotes::Unsaid(_) => RepositoryConfig::Unread,
+        ConfigRead::Listed(text) if has_remote(&text) => RepositoryConfig::Listed(text),
+        ConfigRead::Listed(_) => empty_or_bare(EmptyConfig::Unshared),
+        ConfigRead::Unlisted => empty_or_bare(EmptyConfig::Shared),
+        ConfigRead::Unsaid(_) => RepositoryConfig::Unread,
     }
 }
 
