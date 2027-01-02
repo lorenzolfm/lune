@@ -1,14 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::error::Error;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, ErrorKind, PipeWriter, Read as _};
 use std::iter;
 use std::num::NonZeroU32;
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::process::{Command as Process, Stdio};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -67,6 +66,8 @@ const SSH_SAID_CHARS_MAX: usize = 240;
 
 const SHARED_FOR: u32 = 60;
 
+const CLOSE_SHARED: Duration = Duration::from_secs(2);
+
 const ALIVE_EVERY: u32 = 5;
 const ALIVE_MISSES: u32 = 2;
 const CONNECT_SECS: u32 = 10;
@@ -75,6 +76,8 @@ const SSH_LIVENESS_ARGS: usize = 6;
 const SSH_SHARING_ARGS: usize = 6;
 
 const _: () = assert!(SHARED_FOR > 0);
+const _: () = assert!(!CLOSE_SHARED.is_zero());
+const _: () = assert!(CLOSE_SHARED.as_secs() < client::REACH.as_secs());
 const _: () = assert!(ALIVE_EVERY > 0);
 const _: () = assert!(ALIVE_MISSES > 0);
 const _: () = assert!(CONNECT_SECS > 0);
@@ -87,13 +90,72 @@ const SOCKET_MAKING: usize = 17;
 
 mod sealed {
     use std::collections::HashSet;
+    use std::ffi::{OsStr, OsString};
     use std::fmt;
     use std::net::IpAddr;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::{Path, PathBuf};
     use std::str::FromStr;
 
     use tonic::{Code, Status};
 
-    use super::{HOSTS_MAX, Line, node};
+    use super::{HOSTS_MAX, Line, SOCKET_MAKING, SOCKET_PATH_MAX, misread, node};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct ControlSocket {
+        path: PathBuf,
+    }
+
+    impl ControlSocket {
+        pub(super) fn for_destination(folder: &Path, destination: &Destination) -> Option<Self> {
+            assert_ne!(destination.as_str(), "");
+            if !folder.is_absolute() {
+                return None;
+            }
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in destination.as_str().bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            let name = format!("/ssh-{hash:016x}");
+            let folder_bytes = folder.as_os_str().as_bytes();
+            let path_len = folder_bytes.len().saturating_add(name.len());
+            let too_long = path_len.saturating_add(SOCKET_MAKING) > SOCKET_PATH_MAX;
+            if too_long || folder_bytes.iter().copied().any(misread) {
+                return None;
+            }
+            assert!(path_len + SOCKET_MAKING <= SOCKET_PATH_MAX);
+            let mut raw = Vec::with_capacity(path_len);
+            raw.extend_from_slice(folder_bytes);
+            raw.extend_from_slice(name.as_bytes());
+            let path = PathBuf::from(OsStr::from_bytes(&raw));
+            assert!(path.is_absolute());
+            assert_eq!(path.as_os_str().as_bytes().len(), path_len);
+            Some(Self { path })
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            assert!(self.path.is_absolute());
+            &self.path
+        }
+
+        pub(super) fn control_path_option(&self) -> OsString {
+            let raw = self.path.as_os_str().as_bytes();
+            assert!(raw.len() + SOCKET_MAKING <= SOCKET_PATH_MAX);
+            let prefix = b"ControlPath=";
+            let mut option = Vec::with_capacity(prefix.len() + raw.len());
+            option.extend_from_slice(prefix);
+            for &byte in raw {
+                option.extend_from_slice(if byte == b'%' {
+                    b"%%"
+                } else {
+                    std::slice::from_ref(&byte)
+                });
+            }
+            assert!(option.starts_with(prefix));
+            OsStr::from_bytes(&option).to_owned()
+        }
+    }
 
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct Destination(String);
@@ -224,6 +286,7 @@ mod sealed {
     }
 }
 
+use sealed::ControlSocket;
 pub use sealed::{Destination, Named};
 
 #[must_use]
@@ -546,33 +609,13 @@ pub fn ssh_liveness() -> [String; SSH_LIVENESS_ARGS] {
 pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
     let mut args = Vec::with_capacity(SSH_LIVENESS_ARGS + SSH_SHARING_ARGS);
     args.extend(ssh_liveness().into_iter().map(OsString::from));
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in destination.as_str().bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    let name = format!("/ssh-{hash:016x}");
-    let folder = folder.as_os_str().as_bytes();
-    let too_long = folder.len() + name.len() + SOCKET_MAKING > SOCKET_PATH_MAX;
-    if too_long || folder.iter().copied().any(misread) {
+    let Some(socket) = ControlSocket::for_destination(folder, destination) else {
         assert_eq!(args.len(), SSH_LIVENESS_ARGS);
         return args;
-    }
-    assert!(folder.len() + name.len() + SOCKET_MAKING <= SOCKET_PATH_MAX);
-    let mut path = Vec::new();
-    for &byte in folder {
-        path.extend_from_slice(if byte == b'%' {
-            b"%%"
-        } else {
-            std::slice::from_ref(&byte)
-        });
-    }
-    path.extend_from_slice(name.as_bytes());
-    let mut control = OsString::from("ControlPath=");
-    control.push(OsStr::from_bytes(&path));
+    };
     let options = [
         OsString::from("ControlMaster=auto"),
-        control,
+        socket.control_path_option(),
         OsString::from(format!("ControlPersist={SHARED_FOR}")),
     ];
     args.extend(
@@ -582,6 +625,62 @@ pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
     );
     assert_eq!(args.len(), SSH_LIVENESS_ARGS + SSH_SHARING_ARGS);
     args
+}
+
+async fn close_shared(folder: &Path, destination: &Destination) {
+    assert_ne!(destination.as_str(), "");
+    let Some(socket) = ControlSocket::for_destination(folder, destination) else {
+        return;
+    };
+    match fs::symlink_metadata(socket.path()) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => {
+            log::say(&format!(
+                "{destination}: could not inspect stale ssh control socket: {error}"
+            ));
+            return;
+        }
+    }
+    let mut command = tokio::process::Command::new("ssh");
+    command
+        .args(["-F", "/dev/null", "-O", "exit", "-o", "BatchMode=yes", "-o"])
+        .arg(socket.control_path_option())
+        .arg(destination.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match program::spawn_tokio(&mut command) {
+        Ok(mut child) => match tokio::time::timeout(CLOSE_SHARED, child.wait()).await {
+            Ok(Ok(_status)) => {}
+            Ok(Err(error)) => log::say(&format!(
+                "{destination}: failed waiting for ssh control master exit: {error}"
+            )),
+            Err(_) => {
+                log::say(&format!(
+                    "{destination}: ssh control master did not exit within {}s, forcing socket cleanup",
+                    CLOSE_SHARED.as_secs()
+                ));
+                if let Err(error) = child.kill().await {
+                    log::say(&format!(
+                        "{destination}: could not kill hung ssh control master teardown: {error}"
+                    ));
+                }
+            }
+        },
+        Err(error) => log::say(&format!(
+            "{destination}: could not run ssh to close stale control master: {error}"
+        )),
+    }
+    match fs::remove_file(socket.path()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => log::say(&format!(
+            "{destination}: could not remove stale ssh control socket: {error}"
+        )),
+    }
+    assert!(socket.path().is_absolute());
 }
 
 fn misread(byte: u8) -> bool {
@@ -633,6 +732,13 @@ impl Stopped {
             None => return Stopped::Lost,
         };
         Stopped::Unbridged(ssh, None)
+    }
+
+    fn closes_shared(&self) -> bool {
+        match self {
+            Stopped::Lost | Stopped::Unbridged(..) => true,
+            Stopped::Incompatible => false,
+        }
     }
 
     fn to_api(&self) -> (unreached::Stopped, Option<String>) {
@@ -940,8 +1046,15 @@ async fn watched(
                         (version, host)
                     }
                     Err(failed) => {
-                        let Some(next) =
-                            handle_failure(&destination, before, failed, &mut bridged, &core).await
+                        let Some(next) = handle_failure(
+                            &destination,
+                            &folder,
+                            before,
+                            failed,
+                            &mut bridged,
+                            &core,
+                        )
+                        .await
                         else {
                             return;
                         };
@@ -1007,8 +1120,15 @@ async fn watched(
                             projects,
                             reconnect,
                         });
-                        let Some(next) =
-                            handle_failure(&destination, before, failed, &mut bridged, &core).await
+                        let Some(next) = handle_failure(
+                            &destination,
+                            &folder,
+                            before,
+                            failed,
+                            &mut bridged,
+                            &core,
+                        )
+                        .await
                         else {
                             return;
                         };
@@ -1157,11 +1277,13 @@ fn canonicalize_terminals(projects: &mut [api::Project]) -> usize {
 
 async fn handle_failure(
     destination: &Destination,
+    folder: &Path,
     seen: Seen,
     failed: Failed,
     bridged: &mut Bridged,
     core: &SyncSender<Command>,
 ) -> Option<Seen> {
+    let teardown = failed.stopped.closes_shared();
     let logged = match &seen {
         Seen::Initial(InitialSeen::Unreached { failed: logged, .. }) => logged.why == failed.why,
         Seen::Initial(InitialSeen::Reaching { .. }) | Seen::Following(_) => false,
@@ -1181,6 +1303,9 @@ async fn handle_failure(
         return None;
     }
     bridged.agree(&next);
+    if teardown {
+        close_shared(folder, destination).await;
+    }
     let wait = again(next.failures());
     assert!(wait <= AGAIN_MAX);
     bridged.waits(wait).await;
@@ -1895,6 +2020,47 @@ mod tests {
         assert_eq!(Standing::of(true, false), Standing::Kept);
         assert_eq!(Standing::of(false, true), Standing::Window);
         assert_eq!(Standing::of(true, true), Standing::Window);
+    }
+
+    #[test]
+    fn control_socket_returns_raw_path_and_escaped_option() {
+        let destination: Destination = "nixos".parse().unwrap();
+        let socket =
+            ControlSocket::for_destination(Path::new("/run/user/1000/50%/lune"), &destination)
+                .unwrap();
+        let raw = socket.path().to_str().unwrap();
+        let option = socket.control_path_option().into_string().unwrap();
+        let escaped = option.strip_prefix("ControlPath=").unwrap();
+        assert!(raw.starts_with("/run/user/1000/50%/lune/ssh-"), "{raw}");
+        assert!(
+            escaped.starts_with("/run/user/1000/50%%/lune/ssh-"),
+            "{escaped}"
+        );
+        assert_eq!(raw.replace('%', "%%"), escaped);
+
+        let too_long = format!("/{}", "x".repeat(70));
+        for rejected in [
+            too_long.as_str(),
+            "/run/user/1000/two words/lune",
+            "",
+            "relative/lune",
+            "~/lune",
+        ] {
+            assert!(
+                ControlSocket::for_destination(Path::new(rejected), &destination).is_none(),
+                "{rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stopped_closes_shared_only_on_transport_failures() {
+        assert!(Stopped::Lost.closes_shared());
+        assert!(Stopped::Unbridged(Ssh::Unstarted, None).closes_shared());
+        assert!(Stopped::Unbridged(Ssh::Ended(Some(255)), None).closes_shared());
+        assert!(Stopped::Unbridged(Ssh::Said, None).closes_shared());
+        assert!(Stopped::Unbridged(Ssh::Silent, None).closes_shared());
+        assert!(!Stopped::Incompatible.closes_shared());
     }
 
     #[test]
