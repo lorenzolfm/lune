@@ -471,8 +471,11 @@ fn a_hosts_file_that_does_not_read_leaves_the_machines_as_they_were() {
     assert_eq!(here.host().unread_hosts, Some(0));
 
     let file = here.home.path().join(".local/state/lune/hosts");
-    fs::remove_file(&file).unwrap();
-    fs::create_dir(&file).unwrap();
+    let folder = here.home.path().join("not-a-file");
+    let link = here.home.path().join("hosts-link");
+    fs::create_dir(&folder).unwrap();
+    symlink(&folder, &link).unwrap();
+    fs::rename(&link, &file).unwrap();
     let host = eventually("the file does not read", || {
         let host = here.host();
         (host.unread_hosts == Some(1)).then_some(host)
@@ -484,7 +487,6 @@ fn a_hosts_file_that_does_not_read_leaves_the_machines_as_they_were() {
         .collect();
     assert_eq!(machines, ["far"]);
 
-    fs::remove_dir(&file).unwrap();
     hosts(&here, "far\n");
     eventually("the file reads", || {
         (here.host().unread_hosts == Some(0)).then_some(())
