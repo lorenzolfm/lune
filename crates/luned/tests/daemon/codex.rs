@@ -183,6 +183,7 @@ fn luned_accepts_codex_as_a_flow_harness() {
             harness: harness.into(),
             entry: Some(api::start_flow_request::Entry::PullRequest(())),
             review_skills: None,
+            harness_selection: None,
         };
         owned.block_on(async move {
             let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();

@@ -396,6 +396,45 @@ Update luned before using stage effort, including on remote machines. Older
 daemons reject starts with `--effort` as missing the flow entry and cannot
 read stages saved with an explicit effort.
 
+### Harness order and quota fallback in ship flows
+
+Set `[harnesses]` in `~/.config/lune/config.toml` to choose a ship's harness
+by preference and quota, and move on automatically when one runs out:
+
+```toml
+[harnesses]
+order = ["agy", "codex", "claude"]
+
+[harnesses.leave_at_percent]
+claude = 99
+codex = 97
+```
+
+With no `order`, ship flows behave as before. `leave_at_percent` sets the
+percentage of a quota window (1 to 100, default 100) at which lune treats a
+harness as out.
+
+- Starting a ship without `--harness` picks the first harness in `order` that
+  is installed and has quota. `lune flow list` shows which harness was chosen,
+  and why when it is not the first. If every installed harness is out, the flow
+  waits for the earliest reset.
+- Starting with `--harness <h>` uses that harness and waits on it if it runs
+  out, unless `--fallback` is also passed (`lune start --ship --harness claude
+  --fallback '#42'` or `lune flow start --harness claude --fallback`).
+- When a step pauses for its agent's quota (`AgentQuotaLimited`), an eligible
+  flow moves to the next harness in `order` that has quota at the same step,
+  keeping its stage, pull request and work, and journals `flow_switched` with
+  the reason. A fixed maximum of moves per step stops two harnesses from
+  passing a flow back and forth.
+- A flow does not move back to an earlier harness in the middle of a step, but
+  a later step may use an earlier harness again once it has quota.
+- Quota is read from the usage data `luned` already observes, matched to the
+  model family the ship will use. Unknown quota counts as available; a quota
+  refusal by the agent counts as out until its reset. Other failures, such as a
+  refused login or a content filter, are never treated as quota.
+- `lune flow list` and `lune info` show each harness's state (`available`,
+  `out until ... UTC`, `unknown`, or `not installed`).
+
 ### Shared landing turns across machines
 
 By default, each machine lands one pull request of a repository at a time among

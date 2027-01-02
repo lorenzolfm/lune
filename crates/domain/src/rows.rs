@@ -28,6 +28,7 @@ const _: () = assert!(WORKTREES_MAX <= u32::MAX as usize);
 pub struct FlowRow {
     pub harness: Option<Harness>,
     pub harness_next: Option<FlowHarness>,
+    pub harness_reason: Option<String>,
     pub flow_name: FlowLabel,
     pub mode: FlowMode,
     pub step: StepAt,
@@ -83,6 +84,11 @@ impl FlowRow {
                 REASON_BYTES_MAX,
             ),
             ("awaiting_idle", awaiting_idle, REASON_BYTES_MAX),
+            (
+                "harness reason",
+                said.harness_reason.as_ref(),
+                REASON_BYTES_MAX,
+            ),
         ];
         for (field, text, bytes_max) in bounded {
             if let Some(text) = text
@@ -190,6 +196,12 @@ impl FlowRow {
                 .harness_next
                 .and_then(|next| Harness::said(Some(next)).ok())
                 .and_then(|next| FlowHarness::of(next).ok()),
+            harness_reason: said
+                .harness_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
             flow_name,
             mode,
             step,
@@ -265,9 +277,13 @@ impl FlowRow {
     #[must_use]
     pub fn harness_said(&self) -> String {
         let now = self.harness.map_or("unknown", Harness::program);
-        match self.harness_next {
-            Some(next) => format!("{now} → {} at its next step", next.program()),
+        let chosen = match self.harness_reason.as_deref() {
+            Some(why) => format!("{now} ({why})"),
             None => now.to_owned(),
+        };
+        match self.harness_next {
+            Some(next) => format!("{chosen} → {} at its next step", next.program()),
+            None => chosen,
         }
     }
 
@@ -2041,6 +2057,7 @@ mod tests {
             stage_kind: None,
             place: None,
             label: None,
+            harness_reason: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());

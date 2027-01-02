@@ -116,6 +116,7 @@ impl Mode {
         }
     }
 
+    #[cfg(test)]
     pub fn ship(
         flow: Option<String>,
         mode: FlowMode,
@@ -124,11 +125,35 @@ impl Mode {
         effort: Option<Effort>,
         terms: flow::TermFlags<'_>,
     ) -> Result<Mode, String> {
-        let harness = match harness {
-            Some(named) => FlowHarness::of(named.into_harness())?,
-            None => flow::picked()?,
+        Self::ship_with_fallback(flow, mode, harness, false, skills, effort, terms)
+    }
+
+    pub fn ship_with_fallback(
+        flow: Option<String>,
+        mode: FlowMode,
+        harness: Option<StartHarness>,
+        fallback: bool,
+        skills: Option<&str>,
+        effort: Option<Effort>,
+        terms: flow::TermFlags<'_>,
+    ) -> Result<Mode, String> {
+        let (harness, harness_selection) = match (harness, fallback) {
+            (Some(named), true) => (
+                FlowHarness::of(named.into_harness())?,
+                luned::api::HarnessSelection::Fallback,
+            ),
+            (Some(named), false) => (
+                FlowHarness::of(named.into_harness())?,
+                luned::api::HarnessSelection::Pinned,
+            ),
+            (None, false) => (flow::picked()?, luned::api::HarnessSelection::Auto),
+            (None, true) => {
+                return Err("--fallback requires --harness".to_owned());
+            }
         };
-        if let Some(level) = effort {
+        if harness_selection != luned::api::HarnessSelection::Auto
+            && let Some(level) = effort
+        {
             level.validate(harness)?;
         }
         let skills = match skills {
@@ -140,6 +165,7 @@ impl Mode {
             flow,
             mode,
             harness,
+            harness_selection,
             skills,
             effort,
             terms: Box::new(terms),
@@ -152,6 +178,7 @@ pub struct ShipOptions {
     flow: Option<String>,
     mode: FlowMode,
     harness: FlowHarness,
+    harness_selection: luned::api::HarnessSelection,
     skills: lune_domain::flows::ShipReviewSkills,
     effort: Option<Effort>,
     terms: Box<flow::CliTerms>,
@@ -909,6 +936,7 @@ fn start_ship_flow(
         worktree,
         options.mode,
         options.harness,
+        options.harness_selection,
         options.flow.clone(),
         prompt,
         &options.skills,
@@ -1218,6 +1246,7 @@ mod tests {
                 flow: None,
                 mode: FlowMode::Unattended,
                 harness: FlowHarness::Antigravity,
+                harness_selection: luned::api::HarnessSelection::Pinned,
                 effort: None,
                 skills: lune_domain::flows::ShipReviewSkills::Default,
                 terms: Box::default(),
@@ -1236,6 +1265,7 @@ mod tests {
                 flow: None,
                 mode: FlowMode::Unattended,
                 harness: FlowHarness::Codex,
+                harness_selection: luned::api::HarnessSelection::Pinned,
                 effort: None,
                 skills: lune_domain::flows::ShipReviewSkills::Default,
                 terms: Box::default(),

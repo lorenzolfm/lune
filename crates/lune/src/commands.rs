@@ -49,6 +49,10 @@ use crate::term_cli;
 use crate::terminate;
 
 #[derive(Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap derives one bool per CLI flag"
+)]
 pub struct StartArgs {
     #[arg(
         value_name = "WHAT",
@@ -140,6 +144,13 @@ pub struct StartArgs {
                 base; pauses if the target closes unmerged or aborts"
     )]
     start_after: Option<String>,
+    #[arg(
+        long,
+        requires_all = ["ship", "harness"],
+        help = "With `--ship --harness`, allow moving to another harness from `[harnesses].order` \
+                when this harness runs out of quota"
+    )]
+    fallback: bool,
     #[arg(
         long,
         requires = "ship",
@@ -476,6 +487,12 @@ pub enum Command {
                     pull request and counters; a running flow switches at its next step"
         )]
         harness: Option<crate::step::StepHarness>,
+        #[arg(
+            long,
+            help = "With `lune flow start --harness`, allow moving to another harness from \
+                    `[harnesses].order` when this harness runs out of quota"
+        )]
+        fallback: bool,
         #[arg(
             long,
             value_name = "LEVEL",
@@ -1177,6 +1194,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             model,
             permission_mode,
             harness,
+            fallback,
             skills,
             hold,
             land_after,
@@ -1198,19 +1216,25 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                     } else {
                         lune_domain::flows::FlowMode::Unattended
                     };
-                    start::Mode::ship(
+                    start::Mode::ship_with_fallback(
                         flow.clone(),
                         flow_mode,
                         *harness,
+                        *fallback,
                         skills.as_deref(),
                         *effort,
                         terms,
                     )
                 }
-            } else if flow.is_some() || *interactive || skills.is_some() || terms.is_said() {
+            } else if flow.is_some()
+                || *interactive
+                || *fallback
+                || skills.is_some()
+                || terms.is_said()
+            {
                 Err(
-                    "--flow, --interactive, --skills, --hold, --land-after, --start-after and \
-                     --first require --ship"
+                    "--flow, --interactive, --fallback, --skills, --hold, --land-after, \
+                     --start-after and --first require --ship"
                         .to_owned(),
                 )
             } else {
@@ -1273,6 +1297,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             interactive,
             effort,
             harness,
+            fallback,
             skills,
             hold,
             land_after,
@@ -1295,6 +1320,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 interactive: *interactive,
                 effort: *effort,
                 harness: *harness,
+                fallback: *fallback,
                 skills: skills.clone(),
                 hold: hold.clone(),
                 land_after: land_after.clone(),
@@ -1809,6 +1835,9 @@ async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
         for line in graphql_usage_lines(usage) {
             println!("{line}");
         }
+    }
+    if let Some(line) = lune_domain::harnesses::format_api_harness_statuses(&info.harnesses) {
+        println!("harnesses: {line}");
     }
     let quotas = tokio::task::spawn_blocking(|| {
         luned::github_quota::read_within(luned::github_quota::READ_SOON)

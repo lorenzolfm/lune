@@ -1310,6 +1310,13 @@ impl Drop for PromotingGuard {
 #[tonic::async_trait]
 impl Daemon for Host {
     async fn info(&self, _: Request<()>) -> Result<Response<InfoResponse>, Status> {
+        let flows = self.flows.clone();
+        let harnesses = blocking(move || {
+            flows::ask(&flows, |answer| flows::Command::HarnessQuotas { answer })
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
         Ok(Response::new(InfoResponse {
             version: release::VERSION.to_owned(),
             pid: std::process::id(),
@@ -1329,6 +1336,7 @@ impl Daemon for Host {
                 .as_ref()
                 .map(|it| it.as_os_str().as_bytes().to_vec()),
             graphql_usage: Some(crate::github::client().graphql_usage().to_api()),
+            harnesses,
         }))
     }
 
@@ -4478,6 +4486,7 @@ impl Daemon for Host {
             harness,
             entry,
             review_skills,
+            harness_selection,
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
@@ -4485,6 +4494,9 @@ impl Daemon for Host {
         let parsed_mode =
             lune_domain::flows::FlowMode::of_api(mode).map_err(InvalidRequest::new)?;
         let flow_harness = parse_flow_harness(harness)?;
+        let harness_policy =
+            lune_domain::harnesses::HarnessPolicy::from_api(harness_selection, flow_harness)
+                .map_err(InvalidRequest::new)?;
         let flow_terms::AskedStart {
             prompt,
             effort,
@@ -4494,7 +4506,9 @@ impl Daemon for Host {
             .map(str::parse::<lune_domain::flows::Effort>)
             .transpose()
             .map_err(InvalidRequest::new)?;
-        if let Some(level) = parsed_effort {
+        if harness_policy != lune_domain::harnesses::HarnessPolicy::Auto
+            && let Some(level) = parsed_effort
+        {
             level.validate(flow_harness).map_err(InvalidRequest::new)?;
         }
         let parsed_review_skills = match review_skills.as_ref() {
@@ -4514,6 +4528,7 @@ impl Daemon for Host {
                     harness,
                     entry,
                     review_skills,
+                    harness_selection,
                 })
                 .await;
         }
@@ -4550,6 +4565,7 @@ impl Daemon for Host {
                 flow_name,
                 mode: parsed_mode,
                 harness: flow_harness,
+                harness_policy,
                 entry: parsed_entry,
                 review_skills: parsed_review_skills,
                 effort: parsed_effort,
@@ -7276,6 +7292,7 @@ mod tests {
                     harness: api::Harness::ClaudeCode.into(),
                     entry: Some(entry),
                     review_skills: None,
+                    harness_selection: None,
                 })
             };
             for level in ["", "off", "bogus"] {
@@ -7708,6 +7725,7 @@ mod tests {
             flow_name: None,
             mode: lune_domain::flows::FlowMode::Interactive,
             harness: lune_domain::agent::FlowHarness::ClaudeCode,
+            harness_policy: lune_domain::harnesses::HarnessPolicy::Pinned,
             entry: lune_domain::flows::FlowEntry::PullRequest,
             review_skills: lune_domain::flows::ShipReviewSkills::Default,
             effort: None,

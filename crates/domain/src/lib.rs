@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod flows;
 pub mod git;
+pub mod harnesses;
 pub mod mux;
 pub mod names;
 pub mod projects;

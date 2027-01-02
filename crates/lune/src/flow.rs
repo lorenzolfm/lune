@@ -14,8 +14,9 @@ use lune_domain::rows::{FlowRow, Project};
 use lune_protocol::github::GitHubPullPage;
 use lune_protocol::launch_warnings::{self, ValidLaunchWarning};
 use luned::api::{
-    ControlFlowRequest, FlowControl, FlowSummary, GitHubBudget, GitHubQuota, LaunchWarning,
-    ListFlowsRequest, ListFlowsResponse, ReportFlowStepRequest, SetFlowLimitsRequest,
+    ControlFlowRequest, FlowControl, FlowSummary, GitHubBudget, GitHubQuota, HarnessSelection,
+    LaunchWarning, ListFlowsRequest, ListFlowsResponse, ReportFlowStepRequest,
+    SetFlowLimitsRequest,
 };
 
 use crate::agents;
@@ -54,6 +55,7 @@ pub struct Args {
     pub flow: Option<String>,
     pub interactive: bool,
     pub harness: Option<StepHarness>,
+    pub fallback: bool,
     pub effort: Option<flows::Effort>,
     pub skills: Option<String>,
     pub hold: Option<String>,
@@ -132,6 +134,7 @@ struct StartArgs<'a> {
     dir: Option<&'a Path>,
     mode: flows::FlowMode,
     harness: Option<StepHarness>,
+    harness_selection: HarnessSelection,
     effort: Option<flows::Effort>,
     flow_name: Option<&'a str>,
     prompt: Option<&'a str>,
@@ -233,11 +236,13 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
         && (args.prompt.is_some()
             || args.flow.is_some()
             || args.interactive
+            || args.fallback
             || args.effort.is_some()
             || args.skills.is_some())
     {
         return Err(
-            "--prompt, --flow, --interactive, --effort and --skills apply to `lune flow start`"
+            "--prompt, --flow, --interactive, --fallback, --effort and --skills apply to `lune \
+             flow start`"
                 .to_owned(),
         );
     }
@@ -324,6 +329,14 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
                 start_after: args.start_after.as_deref(),
                 first: args.order.first,
             })?;
+            let harness_selection = match (args.harness, args.fallback) {
+                (None, false) => HarnessSelection::Auto,
+                (None, true) => {
+                    return Err("--fallback requires --harness".to_owned());
+                }
+                (Some(_), true) => HarnessSelection::Fallback,
+                (Some(_), false) => HarnessSelection::Pinned,
+            };
             ResolvedAction::Start(StartArgs {
                 dir,
                 mode: if args.interactive {
@@ -332,6 +345,7 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
                     flows::FlowMode::Unattended
                 },
                 harness: args.harness,
+                harness_selection,
                 effort: args.effort,
                 flow_name: args.flow.as_deref(),
                 prompt: args.prompt.as_deref(),
@@ -768,6 +782,7 @@ pub fn start_on(
     worktree: WorktreeId,
     mode: flows::FlowMode,
     harness: FlowHarness,
+    harness_selection: HarnessSelection,
     flow_name: Option<String>,
     prompt: Option<String>,
     skills: &flows::ShipReviewSkills,
@@ -775,8 +790,16 @@ pub fn start_on(
     terms: &CliTerms,
 ) -> Result<Option<FlowSummary>, String> {
     let terms = terms.resolve(folder)?;
-    let request = flows::start_request(
-        worktree, mode, harness, flow_name, prompt, skills, effort, &terms,
+    let request = flows::start_request_with_selection(
+        worktree,
+        mode,
+        harness,
+        Some(harness_selection),
+        flow_name,
+        prompt,
+        skills,
+        effort,
+        &terms,
     );
     Luned::at(folder, &Machine::Local, daemon::ASKING)?.start_flow(request)
 }
@@ -806,6 +829,9 @@ fn list(
     print_warnings(&response.config_warnings);
     if !response.defined_flows.is_empty() {
         println!("flows: {}", response.defined_flows.join(", "));
+    }
+    if let Some(line) = lune_domain::harnesses::format_api_harness_statuses(&response.harnesses) {
+        println!("harnesses: {line}");
     }
     if let Some(budget) = response.github_budget.as_ref()
         && let Some(line) = format_github_budget(budget, SystemTime::now())
@@ -963,10 +989,11 @@ fn start(
         None => picked()?,
     };
     let terms = start_args.terms.resolve_in(&projects)?;
-    let request = flows::start_request(
+    let request = flows::start_request_with_selection(
         worktree,
         start_args.mode,
         harness,
+        Some(start_args.harness_selection),
         start_args.flow_name.map(str::to_owned),
         start_args.prompt.map(str::to_owned),
         &start_args.skills,
@@ -1736,6 +1763,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            fallback: false,
             effort: None,
             skills: None,
             hold: None,
@@ -1807,6 +1835,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            fallback: false,
             effort: None,
             skills: None,
             hold: None,
@@ -1829,6 +1858,7 @@ mod tests {
             flow: Some("quick".to_owned()),
             interactive: true,
             harness: Some(StepHarness::Pi),
+            fallback: false,
             effort: Some("high".parse().unwrap()),
             skills: Some("tigerstyle, thermo-nuclear-review".to_owned()),
             hold: None,
@@ -1886,6 +1916,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            fallback: false,
             effort: None,
             skills: None,
             hold: None,
@@ -1928,6 +1959,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            fallback: false,
             effort: None,
             skills: None,
             hold: None,
@@ -2015,6 +2047,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: Some(harness),
+            fallback: false,
             effort: None,
             skills: None,
             hold: None,
@@ -2591,5 +2624,52 @@ mod tests {
             )])),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn resolve_action_handles_fallback_flag_and_harness_selection() {
+        let base = |action: Action, harness: Option<StepHarness>, fallback: bool| Args {
+            action: Some(action),
+            positional: Vec::new(),
+            dir: None,
+            prompt: None,
+            flow: None,
+            interactive: false,
+            harness,
+            fallback,
+            effort: None,
+            skills: None,
+            hold: None,
+            land_after: None,
+            start_after: None,
+            order: OrderArgs::default(),
+            clear: false,
+            timeout_secs: None,
+            idle_secs: None,
+            project: None,
+            from: None,
+        };
+
+        let auto_args = base(Action::Start, None, false);
+        let ResolvedAction::Start(auto) = resolve_action(&auto_args).unwrap() else {
+            panic!("expected Start");
+        };
+        assert_eq!(auto.harness_selection, HarnessSelection::Auto);
+
+        let pinned_args = base(Action::Start, Some(StepHarness::Claude), false);
+        let ResolvedAction::Start(pinned) = resolve_action(&pinned_args).unwrap() else {
+            panic!("expected Start");
+        };
+        assert_eq!(pinned.harness_selection, HarnessSelection::Pinned);
+
+        let fallback_args = base(Action::Start, Some(StepHarness::Claude), true);
+        let ResolvedAction::Start(fallback) = resolve_action(&fallback_args).unwrap() else {
+            panic!("expected Start");
+        };
+        assert_eq!(fallback.harness_selection, HarnessSelection::Fallback);
+
+        assert!(resolve_action(&base(Action::Start, None, true)).is_err());
+        assert!(resolve_action(&base(Action::Status, None, true)).is_err());
+        assert!(resolve_action(&base(Action::Resume, Some(StepHarness::Claude), true)).is_err());
     }
 }

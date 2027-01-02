@@ -314,6 +314,7 @@ impl ClockOffset {
             stage_kind: _,
             place: _,
             label: _,
+            harness_reason: _,
         } = flow;
         if let Some(since_secs) = since_secs.as_mut() {
             *since_secs = self.rebase_unix_secs(*since_secs);

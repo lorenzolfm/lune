@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
     CI_SETTLE_SECS_DEFAULT, Effort, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FLOWS_MAX,
     FlowPolicy, FlowSlots, FlowSpec, InteractiveLandPolicy, MergeMethod,
@@ -8,6 +9,7 @@ use lune_domain::flows::{
     STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SharedRepository, SkillName, StageKind,
     StageSpec, StepIdle, StepTimeout, default_review_skills, default_skill_label,
 };
+use lune_domain::harnesses::{HarnessConfig, LeaveAtPercent, harness_index};
 use serde::Deserialize;
 use toml::Value;
 
@@ -28,6 +30,12 @@ const RUNNING_FLOWS_KEYS: [&str; 2] = ["machine_max", "project_max"];
 const REVIEW_KEYS: [&str; 2] = ["skills", "voice_skill"];
 
 const LANDING_KEYS: [&str; 1] = ["shared_turns"];
+
+const HARNESSES_KEYS: [&str; 2] = ["order", "leave_at_percent"];
+
+const HARNESSES_LEAVE_ENTRIES_MAX: usize = 32;
+
+const _: () = assert!(HARNESSES_LEAVE_ENTRIES_MAX >= FlowHarness::ALL.len());
 
 const _: () = assert!(FLOWS_DEFINED_MAX > 0);
 const _: () = assert!(FLOWS_TABLE_ENTRIES_MAX >= FLOWS_DEFINED_MAX);
@@ -98,10 +106,35 @@ impl LoadedSharedTurns {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadedHarnesses {
+    Resolved(HarnessConfig),
+    Fallback,
+}
+
+impl LoadedHarnesses {
+    #[must_use]
+    pub fn effective(&self) -> HarnessConfig {
+        match self {
+            LoadedHarnesses::Resolved(config) => config.clone(),
+            LoadedHarnesses::Fallback => HarnessConfig::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn or_keep(&self, previous: &HarnessConfig) -> HarnessConfig {
+        match self {
+            LoadedHarnesses::Resolved(config) => config.clone(),
+            LoadedHarnesses::Fallback => previous.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFlows {
     pub(super) specs: BTreeMap<String, Result<FlowSpec, String>>,
     pub slots: LoadedSlots,
     pub shared_turns: LoadedSharedTurns,
+    pub harnesses: LoadedHarnesses,
     pub review: ReviewConfig,
     pub prune: LoadedPrune,
     pub warnings: Vec<String>,
@@ -115,6 +148,7 @@ impl Default for LoadedFlows {
             specs,
             slots: LoadedSlots::Resolved(FlowSlots::UNLIMITED),
             shared_turns: LoadedSharedTurns::Resolved(BTreeSet::new()),
+            harnesses: LoadedHarnesses::Resolved(HarnessConfig::default()),
             review: ReviewConfig::default(),
             prune: LoadedPrune::Resolved(prune_config::PruneConfig::default()),
             warnings: Vec::new(),
@@ -206,6 +240,7 @@ pub fn load_from_with_stamp(path: &Path) -> StampedConfig {
             loaded: LoadedFlows {
                 slots: LoadedSlots::Fallback,
                 shared_turns: LoadedSharedTurns::Fallback,
+                harnesses: LoadedHarnesses::Fallback,
                 prune: LoadedPrune::Fallback,
                 warnings: vec![format!(
                     "{}: {}",
@@ -227,6 +262,7 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
         Err(error) => {
             loaded.slots = LoadedSlots::Fallback;
             loaded.shared_turns = LoadedSharedTurns::Fallback;
+            loaded.harnesses = LoadedHarnesses::Fallback;
             loaded.prune = LoadedPrune::Fallback;
             loaded
                 .warnings
@@ -249,6 +285,15 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
             Err(why) => {
                 loaded.shared_turns = LoadedSharedTurns::Fallback;
                 push_warning(&mut loaded.warnings, format!("[landing] {why}"));
+            }
+        }
+    }
+    if let Some(harnesses) = table.get("harnesses") {
+        match parse_harnesses_config(harnesses) {
+            Ok(config) => loaded.harnesses = LoadedHarnesses::Resolved(config),
+            Err(why) => {
+                loaded.harnesses = LoadedHarnesses::Fallback;
+                push_warning(&mut loaded.warnings, format!("[harnesses] {why}"));
             }
         }
     }
@@ -364,6 +409,89 @@ fn parse_landing_shared_turns(value: &Value) -> Result<BTreeSet<SharedRepository
     }
     assert!(repositories.len() <= SHARED_TURNS_REPOS_MAX);
     Ok(repositories)
+}
+
+fn parse_harnesses_config(value: &Value) -> Result<HarnessConfig, String> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| "must be a table".to_owned())?;
+    if let Some(unknown) = table
+        .keys()
+        .find(|key| !HARNESSES_KEYS.contains(&key.as_str()))
+    {
+        return Err(format!(
+            "has {unknown:?}, which is neither order nor leave_at_percent"
+        ));
+    }
+    let order = match table.get("order") {
+        None => Vec::new(),
+        Some(raw) => {
+            let items = raw
+                .as_array()
+                .ok_or_else(|| "order must be an array of harness names".to_owned())?;
+            if items.is_empty() {
+                return Err("order must list at least one harness".to_owned());
+            }
+            if items.len() > FlowHarness::ALL.len() {
+                return Err(format!(
+                    "order lists {} harnesses, exceeding {}",
+                    items.len(),
+                    FlowHarness::ALL.len()
+                ));
+            }
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                let name = item
+                    .as_str()
+                    .ok_or_else(|| "order entries must be harness strings".to_owned())?;
+                let harness = Harness::from_config_key(name).ok_or_else(|| {
+                    format!(
+                        "order has unknown harness {name:?}; expected claude, pi, agy, or codex"
+                    )
+                })?;
+                let flow_harness = FlowHarness::of(harness)?;
+                if parsed.contains(&flow_harness) {
+                    return Err(format!("order lists {:?} twice", flow_harness.program()));
+                }
+                parsed.push(flow_harness);
+            }
+            parsed
+        }
+    };
+    let mut leave = [LeaveAtPercent::DEFAULT; FlowHarness::ALL.len()];
+    if let Some(raw) = table.get("leave_at_percent") {
+        let leave_table = raw
+            .as_table()
+            .ok_or_else(|| "leave_at_percent must be a table keyed by harness".to_owned())?;
+        if leave_table.len() > HARNESSES_LEAVE_ENTRIES_MAX {
+            return Err(format!(
+                "leave_at_percent has more than {HARNESSES_LEAVE_ENTRIES_MAX} entries"
+            ));
+        }
+        let mut seen = [None::<&str>; FlowHarness::ALL.len()];
+        for (key, entry) in leave_table {
+            let harness = Harness::from_config_key(key).ok_or_else(|| {
+                format!(
+                    "leave_at_percent has unknown harness {key:?}; expected claude, pi, agy, or codex"
+                )
+            })?;
+            let flow_harness = FlowHarness::of(harness)?;
+            let idx = harness_index(flow_harness);
+            if let Some(first) = seen[idx].replace(key) {
+                return Err(format!(
+                    "leave_at_percent.{key}: {first:?} already names this harness"
+                ));
+            }
+            let raw_int = entry
+                .as_integer()
+                .ok_or_else(|| format!("leave_at_percent.{key} must be an integer in 1..=100"))?;
+            let raw_u64 = u64::try_from(raw_int)
+                .map_err(|_| format!("leave_at_percent.{key} {raw_int} must be in 1..=100"))?;
+            leave[idx] = LeaveAtPercent::parse(raw_u64)
+                .map_err(|why| format!("leave_at_percent.{key}: {why}"))?;
+        }
+    }
+    HarnessConfig::new(order, leave)
 }
 
 fn parse_review_config(value: &Value) -> Result<ReviewConfig, String> {
@@ -1024,6 +1152,73 @@ shared_turns = [
             );
             assert_eq!(loaded.shared_turns, LoadedSharedTurns::Fallback, "{broken}");
             assert!(loaded.shared_turns.effective().is_empty(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn harnesses_config_parses_order_and_leave_thresholds_or_warns_and_keeps_defaults() {
+        let empty = parse_flows_toml("");
+        assert!(empty.warnings.is_empty(), "{:?}", empty.warnings);
+        assert_eq!(
+            empty.harnesses,
+            LoadedHarnesses::Resolved(HarnessConfig::default())
+        );
+        assert!(!empty.harnesses.effective().is_ordered());
+        for harness in FlowHarness::ALL {
+            assert_eq!(empty.harnesses.effective().leave_at(harness).get(), 100);
+        }
+
+        let loaded = parse_flows_toml(
+            r#"
+[harnesses]
+order = ["agy", "codex", "claude"]
+
+[harnesses.leave_at_percent]
+claude = 99
+codex = 97
+"#,
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let cfg = loaded.harnesses.effective();
+        assert_eq!(
+            cfg.order(),
+            &[
+                FlowHarness::Antigravity,
+                FlowHarness::Codex,
+                FlowHarness::ClaudeCode,
+            ]
+        );
+        assert_eq!(cfg.leave_at(FlowHarness::ClaudeCode).get(), 99);
+        assert_eq!(cfg.leave_at(FlowHarness::Codex).get(), 97);
+        assert_eq!(cfg.leave_at(FlowHarness::Antigravity).get(), 100);
+        assert_eq!(cfg.leave_at(FlowHarness::Pi).get(), 100);
+
+        for broken in [
+            "harnesses = true\n",
+            "[harnesses]\nunknown = 1\n",
+            "[harnesses]\norder = \"claude\"\n",
+            "[harnesses]\norder = []\n",
+            "[harnesses]\norder = [42]\n",
+            "[harnesses]\norder = [\"bogus\"]\n",
+            "[harnesses]\norder = [\"claude\", \"claude-code\"]\n",
+            "[harnesses]\nleave_at_percent = 99\n",
+            "[harnesses.leave_at_percent]\nbogus = 99\n",
+            "[harnesses.leave_at_percent]\nclaude = 0\n",
+            "[harnesses.leave_at_percent]\nclaude = 101\n",
+            "[harnesses.leave_at_percent]\nclaude = -5\n",
+            "[harnesses.leave_at_percent]\nclaude = \"99\"\n",
+            "[harnesses.leave_at_percent]\nclaude = 99.5\n",
+            "[harnesses.leave_at_percent]\nclaude = 99\nclaude-code = 98\n",
+        ] {
+            let loaded = parse_flows_toml(broken);
+            assert_eq!(loaded.warnings.len(), 1, "{broken}: {:?}", loaded.warnings);
+            assert!(
+                loaded.warnings[0].starts_with("[harnesses] "),
+                "{broken}: {:?}",
+                loaded.warnings
+            );
+            assert_eq!(loaded.harnesses, LoadedHarnesses::Fallback, "{broken}");
+            assert_eq!(loaded.harnesses.effective(), HarnessConfig::default());
         }
     }
 }
