@@ -47,6 +47,7 @@ const MESSAGE_FRAMING_BYTES_MAX: usize = 4096;
 
 pub(crate) const MESSAGE_BYTES_MAX: usize = TYPED_BYTES_MAX + MESSAGE_FRAMING_BYTES_MAX;
 
+const _: () = assert!(MESSAGE_FRAMING_BYTES_MAX > 0);
 const _: () = assert!(MESSAGE_BYTES_MAX < lune_protocol::RPC_MESSAGE_BYTES_MAX);
 
 struct Service {

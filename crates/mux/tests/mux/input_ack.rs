@@ -335,6 +335,85 @@ fn ctrl_c_interrupts_behind_child_and_resumes_input_ack() {
 }
 
 #[test]
+fn ctrl_c_under_noflsh_raises_signal_without_acking_dropped_input() {
+    run(async {
+        let server = Server::start().await;
+        let mut mux = server.client().await;
+        let program = "stty -icanon -echo noflsh; \
+            trap 'echo interrupted-noflsh; cat >/dev/null' INT; \
+            echo ready; \
+            while :; do sleep 1 & wait; done";
+        let terminal = new_terminal(
+            &mut mux,
+            script(program, api::Ends::Holds),
+            b"ctrl-c-noflsh",
+            size(80, 24),
+        )
+        .await;
+
+        let greeting = api::Greeting {
+            client_session_id: Some("sess-ctrl-c-noflsh".to_owned()),
+            ..api::Greeting::default()
+        };
+        let mut viewer1 = Viewer::hello(&mut mux, greeting.clone()).await.unwrap();
+        viewer1.show(&[terminal]).await;
+        viewer1.until_row(terminal.id, "ready").await;
+
+        let chunk = "a".repeat(256 * 1024);
+        let mut seq = 0u64;
+        for _ in 0..10 {
+            seq += 1;
+            send_sequenced(&viewer1, terminal, seq, paste_event(&chunk)).await;
+        }
+        seq += 1;
+        let ctrl_c_seq = seq;
+        send_sequenced(&viewer1, terminal, ctrl_c_seq, ctrl_key('c')).await;
+
+        let patience = Patience::begun();
+        let status = loop {
+            match viewer1
+                .next(patience, "stream aborts without acking ctrl-c under noflsh")
+                .await
+            {
+                Ok(Some(api::to_viewer::Event::InputAck(ack)))
+                    if ack.terminal == Some(terminal) =>
+                {
+                    assert!(
+                        ack.ack_seq < ctrl_c_seq,
+                        "noflsh ctrl-c must not ack dropped input, got {}",
+                        ack.ack_seq
+                    );
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("stream ended cleanly instead of Status::aborted"),
+                Err(status) => break status,
+            }
+        };
+        assert_eq!(status.code(), tonic::Code::Aborted);
+
+        let mut viewer2 = Viewer::hello(&mut mux, greeting).await.unwrap();
+        viewer2.show(&[terminal]).await;
+        let resumed_ack = match viewer2
+            .next(Patience::begun(), "reconnect watermark after noflsh ctrl-c")
+            .await
+            .unwrap()
+            .expect("reconnect emits initial input ack")
+        {
+            api::to_viewer::Event::InputAck(ack) => {
+                assert_eq!(ack.terminal, Some(terminal));
+                ack.ack_seq
+            }
+            other => panic!("expected InputAck on reconnect, got {other:?}"),
+        };
+        assert!(
+            resumed_ack < ctrl_c_seq,
+            "reconnect watermark must stay below ctrl-c seq {ctrl_c_seq}, got {resumed_ack}"
+        );
+        viewer2.until_row(terminal.id, "interrupted-noflsh").await;
+    });
+}
+
+#[test]
 fn unread_drain_after_refused_behind_aborts_stream_and_replays_on_reconnect() {
     run(async {
         let server = Server::start().await;
