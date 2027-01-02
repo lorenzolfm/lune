@@ -146,7 +146,7 @@ pub struct StartArgs {
     start_after: Option<String>,
     #[arg(
         long,
-        requires = "ship",
+        requires_all = ["ship", "harness"],
         help = "With `--ship --harness`, allow moving to another harness from `[harnesses].order` \
                 when this harness runs out of quota"
     )]

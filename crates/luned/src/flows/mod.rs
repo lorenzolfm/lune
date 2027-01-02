@@ -27,23 +27,25 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentQuotaLimit, AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome,
     DependencySummary, Effort, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX,
-    FetchedChecks, FlowBadgeKind, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode,
-    FlowPhase, FlowPlace, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary,
-    GitHubLimit, GitOid, Handoff, HarnessSwitch, LAND_BATCH_MAX, LandHold, LandHoldChange,
-    LateView, MergeMethod, MergeOutcome, MoveTo, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
-    PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, PullNamed, RebaseOutcome, RemoteHeadOutcome,
-    ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
-    STEP_SUBJECT_ENV, SessionId, SharedRepository, ShipReviewSkills, StackedMember, StartGate,
-    StartTerms, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp,
-    TakeOverConfirmed, TakeOverOpens, TerminalExit, TurnHeard, TurnNeed, TurnStanding, TurnWait,
-    UnattendedStage, review_stages_for, step_and_skill, utc_day_clock,
+    FlowBadgeKind, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPlace,
+    FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid,
+    Handoff, HarnessSwitch, LAND_BATCH_MAX, LandHold, LandHoldChange, LateView, MergeMethod,
+    MergeOutcome, MoveTo, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
+    PauseReason, PullNamed, RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext,
+    ReviewSkills, ReviewStage, STEP_STAMP_ENV, STEP_SUBJECT_ENV, SessionId, SharedRepository,
+    ShipReviewSkills, StackedMember, StartGate, StartTerms, StepFailure, StepLimits,
+    StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
+    TerminalExit, TurnHeard, TurnNeed, TurnStanding, TurnWait, UnattendedStage, review_stages_for,
+    step_and_skill, utc_day_clock,
 };
 use lune_domain::harnesses::{
-    AGENT_QUOTA_FALLBACK_WAIT_SECS, AGENT_QUOTA_RESET_SPARE_SECS, AGENT_QUOTA_WAIT_SECS_MAX,
-    HarnessChoice, HarnessConfig, HarnessPolicy, HarnessQuotaSnapshot, HarnessStatus,
-    QuotaMoveDecision, QuotaWakeDecision, choose_after_quota_wait, choose_for_next_step,
-    choose_for_quota_move, choose_for_start,
+    AGENT_QUOTA_FALLBACK_WAIT_SECS, HarnessChoice, HarnessConfig, HarnessPolicy,
+    HarnessQuotaSnapshot, HarnessStatus, QuotaMoveDecision, QuotaWakeDecision,
+    choose_after_quota_wait, choose_for_next_step, choose_for_quota_move, choose_for_start,
+    wait_until_for,
 };
+#[cfg(test)]
+use lune_domain::harnesses::{AGENT_QUOTA_RESET_SPARE_SECS, AGENT_QUOTA_WAIT_SECS_MAX};
 use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
 use lune_protocol::env::{MuxEnv, MuxEnvVar};
@@ -2198,6 +2200,10 @@ impl Actor {
         if self.registry.is_empty() {
             return;
         }
+        self.reload_config_if_stale();
+    }
+
+    fn reload_config_if_stale(&mut self) {
         let stamp = self
             .resolved_config_path()
             .as_deref()
@@ -2345,8 +2351,18 @@ impl Actor {
             return;
         }
         let now_secs = unix_now_secs();
-        for &worktree in &queued {
-            self.maybe_prefer_earlier_harness_for_next_step(worktree, now_secs);
+        let admittable = self.registry.admittable_queued();
+        if self.harnesses_config.is_ordered()
+            && admittable.iter().any(|&worktree| {
+                self.registry.get(worktree).is_some_and(|run| {
+                    run.harness_policy().allows_move() && run.harness_next().is_none()
+                })
+            })
+        {
+            let snapshot = self.harness_snapshot(now_secs);
+            for worktree in admittable {
+                self.prepare_queued_harness_for_admission(worktree, &snapshot);
+            }
         }
         let (admitted, effects) = self.registry.change_if(|registry| {
             let effects = registry.admit_at(now_secs);
@@ -2490,6 +2506,100 @@ impl Actor {
             .collect()
     }
 
+    fn prepare_queued_harness_for_admission(
+        &mut self,
+        worktree: WorktreeId,
+        snapshot: &HarnessQuotaSnapshot,
+    ) {
+        let Some(run) = self.registry.get(worktree) else {
+            return;
+        };
+        if !run.harness_policy().allows_move() || run.harness_next().is_some() {
+            return;
+        }
+        let policy = run.harness_policy();
+        let current = run.harness();
+        let overnight = run.is_overnight();
+        match policy {
+            HarnessPolicy::Auto => {
+                if let HarnessChoice::Use { harness: to, why } =
+                    choose_for_start(&self.harnesses_config, snapshot, |candidate| {
+                        (!overnight || candidate.allowed_for_overnight())
+                            && self
+                                .registry
+                                .get(worktree)
+                                .is_some_and(|r| r.efforts_compatible(candidate))
+                    })
+                {
+                    if to != current {
+                        let switch_reason = format!("{} chosen at admission", to.program());
+                        self.apply_next_step_harness_switch(worktree, to, why, &switch_reason);
+                    } else if self
+                        .registry
+                        .change()
+                        .set_flow_harness_reason(worktree, why)
+                    {
+                        self.dirty = true;
+                    }
+                }
+            }
+            HarnessPolicy::Fallback { .. } => {
+                if let Some(next) = choose_for_next_step(
+                    policy,
+                    current,
+                    overnight,
+                    &self.harnesses_config,
+                    snapshot,
+                    |candidate| {
+                        self.registry
+                            .get(worktree)
+                            .is_some_and(|r| r.efforts_compatible(candidate))
+                    },
+                ) {
+                    self.apply_next_step_harness_switch(
+                        worktree,
+                        next.to,
+                        next.harness_reason,
+                        &next.switch_reason,
+                    );
+                }
+            }
+            HarnessPolicy::Pinned => {}
+        }
+    }
+
+    fn apply_next_step_harness_switch(
+        &mut self,
+        worktree: WorktreeId,
+        to: FlowHarness,
+        harness_reason: Option<String>,
+        switch_reason: &str,
+    ) {
+        let noted_switch = self.noted(worktree, Kind::FlowSwitched);
+        match self
+            .registry
+            .change()
+            .switch_harness_for_next_step(worktree, to, harness_reason)
+        {
+            Ok(Some(from)) => {
+                self.dirty = true;
+                let said = format!(
+                    "switched from {} to {}: {switch_reason}",
+                    from.program(),
+                    to.program()
+                );
+                self.say_noted(worktree, &said, noted_switch.detail(&said));
+            }
+            Ok(None) => {}
+            Err(why) => {
+                self.say(
+                    worktree,
+                    &format!("next-step harness switch skipped: {why}"),
+                );
+            }
+        }
+    }
+
     fn maybe_prefer_earlier_harness_for_next_step(&mut self, worktree: WorktreeId, now_secs: u64) {
         if !self.harnesses_config.is_ordered() {
             return;
@@ -2518,30 +2628,12 @@ impl Actor {
         ) else {
             return;
         };
-        let noted_switch = self.noted(worktree, Kind::FlowSwitched);
-        match self.registry.change().switch_harness_for_next_step(
+        self.apply_next_step_harness_switch(
             worktree,
             next.to,
             next.harness_reason,
-        ) {
-            Ok(Some(from)) => {
-                self.dirty = true;
-                let said = format!(
-                    "switched from {} to {}: {}",
-                    from.program(),
-                    next.to.program(),
-                    next.switch_reason
-                );
-                self.say_noted(worktree, &said, noted_switch.detail(&said));
-            }
-            Ok(None) => {}
-            Err(why) => {
-                self.say(
-                    worktree,
-                    &format!("next-step harness switch skipped: {why}"),
-                );
-            }
-        }
+            &next.switch_reason,
+        );
     }
 
     #[expect(
@@ -2589,18 +2681,18 @@ impl Actor {
                         resets_at_secs,
                         why,
                     } => {
-                        let wait_until = resets_at_secs
-                            .filter(|&secs| secs > now_secs)
-                            .map_or_else(
-                                || now_secs.saturating_add(AGENT_QUOTA_FALLBACK_WAIT_SECS),
-                                |secs| secs.saturating_add(AGENT_QUOTA_RESET_SPARE_SECS),
-                            )
-                            .clamp(
-                                now_secs.saturating_add(1),
-                                now_secs.saturating_add(AGENT_QUOTA_WAIT_SECS_MAX),
-                            );
+                        let wait_until = wait_until_for(
+                            resets_at_secs,
+                            now_secs.saturating_add(AGENT_QUOTA_FALLBACK_WAIT_SECS),
+                            now_secs,
+                        );
                         let detail = format!("all harnesses out of quota ({why})");
                         (earliest, Some(why), Some((wait_until, detail)))
+                    }
+                    HarnessChoice::NoneCompatible { why } => {
+                        return Err(format!(
+                            "none of the configured harnesses support the requested effort ({why})"
+                        ));
                     }
                     HarnessChoice::NoneInstalled => {
                         let names: Vec<&str> = self
@@ -3685,7 +3777,7 @@ impl Actor {
                 let _ = answer.send(response);
             }
             Command::HarnessQuotas { answer } => {
-                self.load_config();
+                self.reload_config_if_stale();
                 let _ = answer.send(self.api_harness_statuses(unix_now_secs()));
             }
             Command::ActiveCleanups { answer } => {
@@ -4083,12 +4175,11 @@ impl Actor {
             self.shared_turns
                 .on_turn_lost(worktree, wait, Instant::now());
         }
-        if matches!(
-            &event,
-            FlowEvent::StagePostConditionsChecked(Ok(_))
-                | FlowEvent::RebaseFinished(RebaseOutcome::Stopped { .. })
-                | FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable { .. }))
-        ) {
+        if self
+            .registry
+            .get(worktree)
+            .is_some_and(|run| run.enters_agent_step_on(&event))
+        {
             self.maybe_prefer_earlier_harness_for_next_step(worktree, now_secs);
         }
         let prev_network_attempts = self
@@ -5643,23 +5734,22 @@ impl Actor {
     ) {
         self.harness_refusals
             .record(harness, resets_at_secs, now_secs);
+        let mut merged_snapshot = snapshot.clone();
+        self.harness_refusals
+            .apply_to_snapshot(&mut merged_snapshot, now_secs);
         #[cfg(test)]
         let overridden_snapshot = self
             .harness_snapshot_override
             .as_ref()
             .map(|override_snap| {
                 let mut overridden = override_snap.clone();
-                overridden.set(
-                    harness,
-                    true,
-                    lune_domain::harnesses::HarnessQuotaState::Out {
-                        resets_at_secs: Some(resets_at_secs),
-                    },
-                );
+                overridden.mark_refused(harness, resets_at_secs);
                 overridden
             });
         #[cfg(test)]
-        let snapshot = overridden_snapshot.as_ref().unwrap_or(snapshot);
+        let snapshot = overridden_snapshot.as_ref().unwrap_or(&merged_snapshot);
+        #[cfg(not(test))]
+        let snapshot = &merged_snapshot;
         let Some(run) = self.registry.get(worktree) else {
             return;
         };
@@ -5864,9 +5954,13 @@ impl Actor {
                 }
             }
             QuotaWakeDecision::ResumeCurrent { harness_reason } => {
-                self.registry
+                if self
+                    .registry
                     .change()
-                    .set_flow_harness_reason(worktree, harness_reason);
+                    .set_flow_harness_reason(worktree, harness_reason)
+                {
+                    self.dirty = true;
+                }
                 self.resume_after_limit(
                     worktree,
                     "the wait for agent quota ended, so the flow resumes itself",
@@ -6396,7 +6490,7 @@ impl Actor {
         };
         let core = self.core.clone();
         let harnesses_config = self.harnesses_config.clone();
-        let mut refusals = self.harness_refusals.clone();
+        let mut refusals = self.harness_refusals.detached();
         let folders = self.folders.clone();
         let stopped_dir = dir.clone();
         self.dispatch_poll_worker(
@@ -14633,8 +14727,7 @@ mod tests {
         .unwrap();
         h.actor.harnesses_config = order_cfg.clone();
         let all_avail = HarnessQuotaSnapshot::uniform(
-            true,
-            lune_domain::harnesses::HarnessQuotaState::Available,
+            lune_domain::harnesses::HarnessAvailability::Available,
             &order_cfg,
         );
         h.actor.harness_snapshot_override = Some(all_avail.clone());
@@ -14715,8 +14808,7 @@ mod tests {
         let mut snap = all_avail.clone();
         snap.set(
             FlowHarness::Antigravity,
-            true,
-            lune_domain::harnesses::HarnessQuotaState::Out {
+            lune_domain::harnesses::HarnessAvailability::Out {
                 resets_at_secs: Some(now_secs + 3600),
             },
         );
@@ -14807,8 +14899,7 @@ mod tests {
         h.actor.harnesses_config = order_cfg.clone();
         let now_secs = unix_now_secs();
         let mut snap = HarnessQuotaSnapshot::uniform(
-            true,
-            lune_domain::harnesses::HarnessQuotaState::Available,
+            lune_domain::harnesses::HarnessAvailability::Available,
             &order_cfg,
         );
         h.actor.harness_snapshot_override = Some(snap.clone());
@@ -14842,22 +14933,19 @@ mod tests {
         let earliest_codex = now_secs + 600;
         snap.set(
             FlowHarness::Antigravity,
-            true,
-            lune_domain::harnesses::HarnessQuotaState::Out {
+            lune_domain::harnesses::HarnessAvailability::Out {
                 resets_at_secs: Some(now_secs + 7200),
             },
         );
         snap.set(
             FlowHarness::Codex,
-            true,
-            lune_domain::harnesses::HarnessQuotaState::Out {
+            lune_domain::harnesses::HarnessAvailability::Out {
                 resets_at_secs: Some(earliest_codex),
             },
         );
         snap.set(
             FlowHarness::ClaudeCode,
-            true,
-            lune_domain::harnesses::HarnessQuotaState::Out {
+            lune_domain::harnesses::HarnessAvailability::Out {
                 resets_at_secs: Some(now_secs + 3600),
             },
         );
@@ -14914,8 +15002,7 @@ mod tests {
 
         snap.set(
             FlowHarness::Codex,
-            true,
-            lune_domain::harnesses::HarnessQuotaState::Available,
+            lune_domain::harnesses::HarnessAvailability::Available,
         );
         h.actor.harness_snapshot_override = Some(snap);
         h.actor
@@ -14941,8 +15028,7 @@ mod tests {
             .unwrap();
             h.actor.harnesses_config = order_cfg.clone();
             h.actor.harness_snapshot_override = Some(HarnessQuotaSnapshot::uniform(
-                true,
-                lune_domain::harnesses::HarnessQuotaState::Available,
+                lune_domain::harnesses::HarnessAvailability::Available,
                 &order_cfg,
             ));
             let folder = h.folder_at(Revision::default());
@@ -14998,21 +15084,18 @@ mod tests {
         let order_cfg = h.actor.harnesses_config.clone();
         let now_secs = unix_now_secs();
         let mut snap = HarnessQuotaSnapshot::uniform(
-            true,
-            lune_domain::harnesses::HarnessQuotaState::Unknown,
+            lune_domain::harnesses::HarnessAvailability::Unknown,
             &order_cfg,
         );
         snap.set(
             FlowHarness::Antigravity,
-            true,
-            lune_domain::harnesses::HarnessQuotaState::Out {
+            lune_domain::harnesses::HarnessAvailability::Out {
                 resets_at_secs: Some(now_secs + 3600),
             },
         );
         snap.set(
             FlowHarness::Codex,
-            true,
-            lune_domain::harnesses::HarnessQuotaState::Available,
+            lune_domain::harnesses::HarnessAvailability::Available,
         );
         h.actor.harness_snapshot_override = Some(snap);
 
@@ -15066,5 +15149,79 @@ mod tests {
             listed.harnesses[2].availability,
             api::HarnessAvailability::Unknown as i32
         );
+    }
+
+    #[test]
+    fn finishing_final_stage_does_not_switch_harness_when_earlier_resets() {
+        let spec = FlowSpec {
+            effort_override: None,
+            name: "review_only".to_owned(),
+            stages: vec![StageSpec {
+                effort: None,
+                label: "review".to_owned(),
+                kind: StageKind::ReviewSkill(ReviewSkills::single(
+                    SkillName::parse("tigerstyle").unwrap(),
+                )),
+            }],
+            policy: FlowPolicy::default_policy(),
+        };
+        let mut h = harnessed(spec);
+        let order_cfg = HarnessConfig::new(
+            vec![FlowHarness::Antigravity, FlowHarness::Codex],
+            [lune_domain::harnesses::LeaveAtPercent::DEFAULT; FlowHarness::ALL.len()],
+        )
+        .unwrap();
+        h.actor.harnesses_config = order_cfg.clone();
+        let now_secs = unix_now_secs();
+        let mut snap = HarnessQuotaSnapshot::uniform(
+            lune_domain::harnesses::HarnessAvailability::Available,
+            &order_cfg,
+        );
+        snap.set(
+            FlowHarness::Antigravity,
+            lune_domain::harnesses::HarnessAvailability::Out {
+                resets_at_secs: Some(now_secs + 3600),
+            },
+        );
+        h.actor.harness_snapshot_override = Some(snap);
+
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow_on_terms(
+                wt(1),
+                folder,
+                Some("review_only"),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                HarnessPolicy::Auto,
+                FlowEntry::PullRequest,
+                &ShipReviewSkills::Default,
+                None,
+                StartTerms::default(),
+                &h.worker_tx,
+            )
+            .unwrap();
+        assert_eq!(
+            h.actor.registry.get(wt(1)).unwrap().harness(),
+            FlowHarness::Codex
+        );
+
+        let review_view = h.open_the_step();
+        h.step_ended(review_view, TerminalExit::Code(0));
+        let _ = h.next_worker_done();
+
+        h.actor.harness_snapshot_override = Some(HarnessQuotaSnapshot::uniform(
+            lune_domain::harnesses::HarnessAvailability::Available,
+            &order_cfg,
+        ));
+        let gate_pass = worker_done(
+            &h,
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean)),
+        );
+        h.actor.handle_worker_done(gate_pass, &h.worker_tx);
+
+        let finished = h.actor.registry.get(wt(1)).unwrap();
+        assert_eq!(finished.harness(), FlowHarness::Codex);
+        assert!(finished.harness_reason().is_some());
     }
 }

@@ -146,7 +146,10 @@ impl Mode {
                 FlowHarness::of(named.into_harness())?,
                 luned::api::HarnessSelection::Pinned,
             ),
-            (None, _) => (flow::picked()?, luned::api::HarnessSelection::Auto),
+            (None, false) => (flow::picked()?, luned::api::HarnessSelection::Auto),
+            (None, true) => {
+                return Err("--fallback requires --harness".to_owned());
+            }
         };
         if harness_selection != luned::api::HarnessSelection::Auto
             && let Some(level) = effort

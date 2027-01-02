@@ -32,13 +32,14 @@ const HARNESS_COUNT: usize = FlowHarness::ALL.len();
 const _: () = assert!(HARNESS_COUNT == 4);
 const _: () = assert!(LEAVE_AT_PERCENT_MIN >= 1);
 const _: () = assert!(LEAVE_AT_PERCENT_DEFAULT == LEAVE_AT_PERCENT_MAX);
-const _: () = assert!(STEP_HARNESS_MOVES_MAX as usize >= HARNESS_COUNT - 1);
+const _: () = assert!(STEP_HARNESS_MOVES_MAX >= 3);
 const _: () = assert!(AGENT_QUOTA_RESET_SPARE_SECS > 0);
 const _: () = assert!(AGENT_QUOTA_FALLBACK_WAIT_SECS <= AGENT_QUOTA_GUESS_WAIT_SECS_MAX);
 const _: () = assert!(AGENT_QUOTA_GUESS_WAIT_SECS_MAX <= AGENT_QUOTA_WAIT_SECS_MAX);
 const _: () = assert!(AGENT_QUOTA_NEARLY_SPENT_PERMILLE < AGENT_QUOTA_SPENT_PERMILLE);
 
-const fn harness_index(harness: FlowHarness) -> usize {
+#[must_use]
+pub const fn harness_index(harness: FlowHarness) -> usize {
     match harness {
         FlowHarness::ClaudeCode => 0,
         FlowHarness::Pi => 1,
@@ -46,6 +47,14 @@ const fn harness_index(harness: FlowHarness) -> usize {
         FlowHarness::Codex => 3,
     }
 }
+
+const _: () = {
+    let mut index = 0;
+    while index < HARNESS_COUNT {
+        assert!(harness_index(FlowHarness::ALL[index]) == index);
+        index += 1;
+    }
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LeaveAtPercent(u8);
@@ -71,7 +80,8 @@ impl LeaveAtPercent {
     #[must_use]
     pub const fn permille(self) -> u16 {
         let permille = (self.0 as u16) * 10;
-        assert!(permille >= 10 && permille <= 1000);
+        assert!(permille >= 10);
+        assert!(permille <= 1000);
         permille
     }
 }
@@ -159,6 +169,7 @@ impl HarnessConfig {
                         list.push(harness);
                     }
                 }
+                assert_eq!(list[0], preferred);
                 assert!(list.len() <= HARNESS_COUNT);
                 list
             }
@@ -278,25 +289,80 @@ impl HarnessQuotaState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HarnessAvailability {
+    Available,
+    Out { resets_at_secs: Option<u64> },
+    Unknown,
+    NotInstalled,
+}
+
+impl HarnessAvailability {
+    #[must_use]
+    pub const fn of(installed: bool, quota: HarnessQuotaState) -> Self {
+        if !installed {
+            return HarnessAvailability::NotInstalled;
+        }
+        match quota {
+            HarnessQuotaState::Available => HarnessAvailability::Available,
+            HarnessQuotaState::Out { resets_at_secs } => {
+                HarnessAvailability::Out { resets_at_secs }
+            }
+            HarnessQuotaState::Unknown => HarnessAvailability::Unknown,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_installed(self) -> bool {
+        !matches!(self, HarnessAvailability::NotInstalled)
+    }
+
+    #[must_use]
+    pub const fn has_quota(self) -> bool {
+        matches!(
+            self,
+            HarnessAvailability::Available | HarnessAvailability::Unknown
+        )
+    }
+
+    #[must_use]
+    pub const fn resets_at_secs(self) -> Option<u64> {
+        match self {
+            HarnessAvailability::Out { resets_at_secs } => resets_at_secs,
+            HarnessAvailability::Available
+            | HarnessAvailability::Unknown
+            | HarnessAvailability::NotInstalled => None,
+        }
+    }
+
+    #[must_use]
+    pub fn describe(self) -> String {
+        match self {
+            HarnessAvailability::Available => HarnessQuotaState::Available.describe(),
+            HarnessAvailability::Out { resets_at_secs } => {
+                HarnessQuotaState::Out { resets_at_secs }.describe()
+            }
+            HarnessAvailability::Unknown => HarnessQuotaState::Unknown.describe(),
+            HarnessAvailability::NotInstalled => "not installed".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HarnessStatus {
     pub harness: FlowHarness,
-    pub installed: bool,
-    pub quota: HarnessQuotaState,
+    pub availability: HarnessAvailability,
     pub leave_at_percent: LeaveAtPercent,
 }
 
 impl HarnessStatus {
     #[must_use]
     pub const fn available_for_ship(self) -> bool {
-        self.installed && self.quota.has_quota()
+        self.availability.has_quota()
     }
 
     #[must_use]
     pub fn describe(self) -> String {
-        if !self.installed {
-            return "not installed".to_owned();
-        }
-        self.quota.describe()
+        self.availability.describe()
     }
 
     #[must_use]
@@ -306,16 +372,13 @@ impl HarnessStatus {
 
     #[must_use]
     pub fn to_api(self) -> api::HarnessQuotaStatus {
-        let (availability, resets_at_secs) = if self.installed {
-            match self.quota {
-                HarnessQuotaState::Available => (api::HarnessAvailability::Available, None),
-                HarnessQuotaState::Out { resets_at_secs } => {
-                    (api::HarnessAvailability::Out, resets_at_secs)
-                }
-                HarnessQuotaState::Unknown => (api::HarnessAvailability::Unknown, None),
+        let (availability, resets_at_secs) = match self.availability {
+            HarnessAvailability::Available => (api::HarnessAvailability::Available, None),
+            HarnessAvailability::Out { resets_at_secs } => {
+                (api::HarnessAvailability::Out, resets_at_secs)
             }
-        } else {
-            (api::HarnessAvailability::NotInstalled, None)
+            HarnessAvailability::Unknown => (api::HarnessAvailability::Unknown, None),
+            HarnessAvailability::NotInstalled => (api::HarnessAvailability::NotInstalled, None),
         };
         api::HarnessQuotaStatus {
             harness: self.harness.harness().to_api().into(),
@@ -331,25 +394,39 @@ impl HarnessStatus {
             Some(value) => LeaveAtPercent::parse(u64::from(value))?,
             None => LeaveAtPercent::DEFAULT,
         };
-        let availability = api::HarnessAvailability::try_from(wire.availability)
+        let wire_availability = api::HarnessAvailability::try_from(wire.availability)
             .map_err(|_| "an unknown harness availability".to_owned())?;
-        let (installed, quota) = match availability {
-            api::HarnessAvailability::Available => (true, HarnessQuotaState::Available),
-            api::HarnessAvailability::Out => (
-                true,
-                HarnessQuotaState::Out {
-                    resets_at_secs: wire.resets_at_secs,
-                },
-            ),
-            api::HarnessAvailability::Unknown | api::HarnessAvailability::Unspecified => {
-                (true, HarnessQuotaState::Unknown)
+        let availability = match wire_availability {
+            api::HarnessAvailability::Unspecified => {
+                return Err("harness availability is unspecified".to_owned());
             }
-            api::HarnessAvailability::NotInstalled => (false, HarnessQuotaState::Unknown),
+            api::HarnessAvailability::Available => {
+                if wire.resets_at_secs.is_some() {
+                    return Err("available harness must not carry resets_at_secs".to_owned());
+                }
+                HarnessAvailability::Available
+            }
+            api::HarnessAvailability::Out => HarnessAvailability::Out {
+                resets_at_secs: wire.resets_at_secs,
+            },
+            api::HarnessAvailability::Unknown => {
+                if wire.resets_at_secs.is_some() {
+                    return Err(
+                        "unknown harness availability must not carry resets_at_secs".to_owned()
+                    );
+                }
+                HarnessAvailability::Unknown
+            }
+            api::HarnessAvailability::NotInstalled => {
+                if wire.resets_at_secs.is_some() {
+                    return Err("not-installed harness must not carry resets_at_secs".to_owned());
+                }
+                HarnessAvailability::NotInstalled
+            }
         };
         Ok(Self {
             harness,
-            installed,
-            quota,
+            availability,
             leave_at_percent,
         })
     }
@@ -645,11 +722,10 @@ impl HarnessQuotaSnapshot {
     }
 
     #[must_use]
-    pub fn uniform(installed: bool, quota: HarnessQuotaState, config: &HarnessConfig) -> Self {
+    pub fn uniform(availability: HarnessAvailability, config: &HarnessConfig) -> Self {
         let statuses = FlowHarness::ALL.map(|harness| HarnessStatus {
             harness,
-            installed,
-            quota,
+            availability,
             leave_at_percent: config.leave_at(harness),
         });
         Self::from_statuses(statuses)
@@ -660,10 +736,25 @@ impl HarnessQuotaSnapshot {
         self.statuses[harness_index(harness)]
     }
 
-    pub fn set(&mut self, harness: FlowHarness, installed: bool, quota: HarnessQuotaState) {
+    pub fn set(&mut self, harness: FlowHarness, availability: HarnessAvailability) {
         let slot = &mut self.statuses[harness_index(harness)];
-        slot.installed = installed;
-        slot.quota = quota;
+        assert_eq!(slot.harness, harness);
+        slot.availability = availability;
+    }
+
+    pub fn mark_refused(&mut self, harness: FlowHarness, resets_at_secs: u64) {
+        let slot = &mut self.statuses[harness_index(harness)];
+        assert_eq!(slot.harness, harness);
+        if !slot.availability.is_installed() {
+            return;
+        }
+        let merged_reset = match slot.availability.resets_at_secs() {
+            Some(existing) => Some(existing.max(resets_at_secs)),
+            None => Some(resets_at_secs),
+        };
+        slot.availability = HarnessAvailability::Out {
+            resets_at_secs: merged_reset,
+        };
     }
 
     #[must_use]
@@ -687,6 +778,9 @@ pub enum HarnessChoice {
         resets_at_secs: Option<u64>,
         why: String,
     },
+    NoneCompatible {
+        why: String,
+    },
     NoneInstalled,
 }
 
@@ -702,18 +796,20 @@ pub fn choose_for_start(
     );
     let mut skipped = Vec::new();
     let mut installed_out: Vec<(FlowHarness, Option<u64>)> = Vec::new();
+    let mut any_installed = false;
 
     for (position, &harness) in config.order().iter().enumerate() {
         let status = snapshot.status(harness);
-        if !status.installed {
+        if !status.availability.is_installed() {
             skipped.push(status.skip_reason());
             continue;
         }
+        any_installed = true;
         if !compatible(harness) {
             skipped.push(format!("{} incompatible effort", harness.program()));
             continue;
         }
-        if status.quota.has_quota() {
+        if status.availability.has_quota() {
             let why = if position == 0 {
                 None
             } else {
@@ -721,11 +817,16 @@ pub fn choose_for_start(
             };
             return HarnessChoice::Use { harness, why };
         }
-        installed_out.push((harness, status.quota.resets_at_secs()));
+        installed_out.push((harness, status.availability.resets_at_secs()));
         skipped.push(status.skip_reason());
     }
 
     if installed_out.is_empty() {
+        if any_installed {
+            return HarnessChoice::NoneCompatible {
+                why: skipped.join(", "),
+            };
+        }
         return HarnessChoice::NoneInstalled;
     }
     let (earliest, resets_at_secs) = earliest_reset(&installed_out);
@@ -751,15 +852,19 @@ fn earliest_reset(candidates: &[(FlowHarness, Option<u64>)]) -> (FlowHarness, Op
     best
 }
 
-fn wait_until_for(resets_at_secs: Option<u64>, fallback_secs: u64, now_secs: u64) -> u64 {
+#[must_use]
+pub fn wait_until_for(resets_at_secs: Option<u64>, fallback_secs: u64, now_secs: u64) -> u64 {
     let raw = match resets_at_secs {
         Some(secs) if secs > now_secs => secs.saturating_add(AGENT_QUOTA_RESET_SPARE_SECS),
         _ => fallback_secs,
     };
-    raw.clamp(
+    let bounded = raw.clamp(
         now_secs.saturating_add(1),
         now_secs.saturating_add(AGENT_QUOTA_WAIT_SECS_MAX),
-    )
+    );
+    assert!(bounded > now_secs);
+    assert!(bounded <= now_secs.saturating_add(AGENT_QUOTA_WAIT_SECS_MAX));
+    bounded
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -821,15 +926,16 @@ pub fn choose_for_quota_move(
 
     for candidate in &search_order {
         let status = snapshot.status(*candidate);
-        if !status.installed || !can_use(*candidate, &mut compatible) {
+        if !status.availability.is_installed() || !can_use(*candidate, &mut compatible) {
             continue;
         }
-        if status.quota.has_quota() {
+        if status.availability.has_quota() {
+            assert_ne!(*candidate, current);
             let from_status = snapshot.status(current);
             let switch_reason = format!(
                 "{} {}",
                 current.program(),
-                match from_status.quota.resets_at_secs() {
+                match from_status.availability.resets_at_secs() {
                     Some(at) => format!("out of quota until {} UTC", utc_day_clock(at)),
                     None => format!(
                         "out of quota until {} UTC",
@@ -837,7 +943,14 @@ pub fn choose_for_quota_move(
                     ),
                 }
             );
-            let harness_reason = reason_for_position(&order, *candidate, snapshot);
+            let harness_reason = reason_for_position(
+                &order,
+                *candidate,
+                overnight,
+                snapshot,
+                &mut compatible,
+                Some((current, current_reset_secs)),
+            );
             return QuotaMoveDecision::Switch {
                 to: *candidate,
                 switch_reason,
@@ -849,13 +962,13 @@ pub fn choose_for_quota_move(
     let mut installed_out: Vec<(FlowHarness, Option<u64>)> = Vec::new();
     for &harness in &order {
         let status = snapshot.status(harness);
-        if !status.installed || !can_use(harness, &mut compatible) {
+        if !status.availability.is_installed() || !can_use(harness, &mut compatible) {
             continue;
         }
         let reset = if harness == current {
             Some(current_reset_secs)
         } else {
-            status.quota.resets_at_secs()
+            status.availability.resets_at_secs()
         };
         installed_out.push((harness, reset));
     }
@@ -904,13 +1017,20 @@ pub fn choose_for_next_step(
             continue;
         }
         let status = snapshot.status(candidate);
-        if !status.installed || !compatible(candidate) {
+        if !status.availability.is_installed() || !compatible(candidate) {
             continue;
         }
-        if status.quota.has_quota() {
+        if status.availability.has_quota() {
             let switch_reason =
                 format!("{} has quota again for the next step", candidate.program());
-            let harness_reason = reason_for_position(&order, candidate, snapshot);
+            let harness_reason = reason_for_position(
+                &order,
+                candidate,
+                overnight,
+                snapshot,
+                &mut compatible,
+                None,
+            );
             return Some(NextStepHarness {
                 to: candidate,
                 switch_reason,
@@ -962,36 +1082,70 @@ pub fn choose_after_quota_wait(
             harness_reason: None,
         };
     }
+    let fallback = now_secs.saturating_add(AGENT_QUOTA_FALLBACK_WAIT_SECS);
+    if step_moves >= STEP_HARNESS_MOVES_MAX {
+        let current_status = snapshot.status(current);
+        if current_status.availability.has_quota() {
+            let harness_reason =
+                reason_for_position(&order, current, overnight, snapshot, &mut compatible, None);
+            return QuotaWakeDecision::ResumeCurrent { harness_reason };
+        }
+        return QuotaWakeDecision::KeepWaiting {
+            resets_at_secs: wait_until_for(
+                current_status.availability.resets_at_secs(),
+                fallback,
+                now_secs,
+            ),
+        };
+    }
     let mut installed_out: Vec<(FlowHarness, Option<u64>)> = Vec::new();
     for &candidate in &order {
         if overnight && !candidate.allowed_for_overnight() {
             continue;
         }
         let status = snapshot.status(candidate);
-        if !status.installed || !compatible(candidate) {
+        if !status.availability.is_installed() || !compatible(candidate) {
             continue;
         }
-        if status.quota.has_quota() {
+        if status.availability.has_quota() {
             if candidate == current {
-                let harness_reason = reason_for_position(&order, current, snapshot);
+                let harness_reason = reason_for_position(
+                    &order,
+                    current,
+                    overnight,
+                    snapshot,
+                    &mut compatible,
+                    None,
+                );
                 return QuotaWakeDecision::ResumeCurrent { harness_reason };
             }
-            if step_moves < STEP_HARNESS_MOVES_MAX {
-                let switch_reason = format!("{} quota reset while waiting", candidate.program());
-                let harness_reason = reason_for_position(&order, candidate, snapshot);
-                return QuotaWakeDecision::SwitchAndResume {
-                    to: candidate,
-                    switch_reason,
-                    harness_reason,
-                };
-            }
-        } else {
-            installed_out.push((candidate, status.quota.resets_at_secs()));
+            let switch_reason = format!("{} quota reset while waiting", candidate.program());
+            let harness_reason = reason_for_position(
+                &order,
+                candidate,
+                overnight,
+                snapshot,
+                &mut compatible,
+                None,
+            );
+            return QuotaWakeDecision::SwitchAndResume {
+                to: candidate,
+                switch_reason,
+                harness_reason,
+            };
         }
+        installed_out.push((candidate, status.availability.resets_at_secs()));
     }
-    if snapshot.status(current).quota.has_quota() {
-        let harness_reason = reason_for_position(&order, current, snapshot);
+    let current_status = snapshot.status(current);
+    if current_status.availability.has_quota() {
+        let harness_reason =
+            reason_for_position(&order, current, overnight, snapshot, &mut compatible, None);
         return QuotaWakeDecision::ResumeCurrent { harness_reason };
+    }
+    if current_status.availability.is_installed()
+        && !installed_out.iter().any(|(h, _)| *h == current)
+    {
+        installed_out.push((current, current_status.availability.resets_at_secs()));
     }
     if installed_out.is_empty() {
         return QuotaWakeDecision::ResumeCurrent {
@@ -999,7 +1153,6 @@ pub fn choose_after_quota_wait(
         };
     }
     let (_, earliest_secs) = earliest_reset(&installed_out);
-    let fallback = now_secs.saturating_add(AGENT_QUOTA_FALLBACK_WAIT_SECS);
     QuotaWakeDecision::KeepWaiting {
         resets_at_secs: wait_until_for(earliest_secs, fallback, now_secs),
     }
@@ -1008,16 +1161,36 @@ pub fn choose_after_quota_wait(
 fn reason_for_position(
     order: &[FlowHarness],
     chosen: FlowHarness,
+    overnight: bool,
     snapshot: &HarnessQuotaSnapshot,
+    compatible: &mut dyn FnMut(FlowHarness) -> bool,
+    exhausted_current: Option<(FlowHarness, u64)>,
 ) -> Option<String> {
     let pos = order.iter().position(|&h| h == chosen)?;
     if pos == 0 {
         return None;
     }
-    let skipped: Vec<String> = order[..pos]
-        .iter()
-        .map(|&h| snapshot.status(h).skip_reason())
-        .collect();
+    let mut skipped = Vec::new();
+    for &harness in &order[..pos] {
+        let status = snapshot.status(harness);
+        if !status.availability.is_installed() {
+            skipped.push(status.skip_reason());
+        } else if overnight && !harness.allowed_for_overnight() {
+            skipped.push(format!("{} not allowed overnight", harness.program()));
+        } else if !compatible(harness) {
+            skipped.push(format!("{} incompatible effort", harness.program()));
+        } else if !status.availability.has_quota() {
+            skipped.push(status.skip_reason());
+        } else if let Some((current, resets_at_secs)) = exhausted_current
+            && harness == current
+        {
+            skipped.push(format!(
+                "{} out until {} UTC",
+                harness.program(),
+                utc_day_clock(resets_at_secs)
+            ));
+        }
+    }
     if skipped.is_empty() {
         None
     } else {
@@ -1066,7 +1239,7 @@ mod tests {
             FlowHarness::Codex,
             FlowHarness::ClaudeCode,
         ]);
-        let mut snap = HarnessQuotaSnapshot::uniform(true, HarnessQuotaState::Available, &config);
+        let mut snap = HarnessQuotaSnapshot::uniform(HarnessAvailability::Available, &config);
 
         assert_eq!(
             choose_for_start(&config, &snap, |_| true),
@@ -1078,8 +1251,7 @@ mod tests {
 
         snap.set(
             FlowHarness::Antigravity,
-            true,
-            HarnessQuotaState::Out {
+            HarnessAvailability::Out {
                 resets_at_secs: Some(NOW + 3600),
             },
         );
@@ -1093,8 +1265,8 @@ mod tests {
             other => panic!("expected Codex, got {other:?}"),
         }
 
-        snap.set(FlowHarness::Codex, false, HarnessQuotaState::Unknown);
-        snap.set(FlowHarness::ClaudeCode, true, HarnessQuotaState::Unknown);
+        snap.set(FlowHarness::Codex, HarnessAvailability::NotInstalled);
+        snap.set(FlowHarness::ClaudeCode, HarnessAvailability::Unknown);
         let choice = choose_for_start(&config, &snap, |_| true);
         match choice {
             HarnessChoice::Use { harness, why } => {
@@ -1110,7 +1282,7 @@ mod tests {
     #[test]
     fn unknown_quota_counts_as_available() {
         let config = ordered(&[FlowHarness::Antigravity, FlowHarness::ClaudeCode]);
-        let snap = HarnessQuotaSnapshot::uniform(true, HarnessQuotaState::Unknown, &config);
+        let snap = HarnessQuotaSnapshot::uniform(HarnessAvailability::Unknown, &config);
         assert_eq!(
             choose_for_start(&config, &snap, |_| true),
             HarnessChoice::Use {
@@ -1127,25 +1299,22 @@ mod tests {
             FlowHarness::Codex,
             FlowHarness::ClaudeCode,
         ]);
-        let mut snap = HarnessQuotaSnapshot::uniform(true, HarnessQuotaState::Available, &config);
+        let mut snap = HarnessQuotaSnapshot::uniform(HarnessAvailability::Available, &config);
         snap.set(
             FlowHarness::Antigravity,
-            true,
-            HarnessQuotaState::Out {
+            HarnessAvailability::Out {
                 resets_at_secs: Some(NOW + 7200),
             },
         );
         snap.set(
             FlowHarness::Codex,
-            true,
-            HarnessQuotaState::Out {
+            HarnessAvailability::Out {
                 resets_at_secs: Some(NOW + 600),
             },
         );
         snap.set(
             FlowHarness::ClaudeCode,
-            true,
-            HarnessQuotaState::Out {
+            HarnessAvailability::Out {
                 resets_at_secs: Some(NOW + 3600),
             },
         );
@@ -1187,11 +1356,10 @@ mod tests {
             FlowHarness::Codex,
             FlowHarness::ClaudeCode,
         ]);
-        let mut snap = HarnessQuotaSnapshot::uniform(true, HarnessQuotaState::Available, &config);
+        let mut snap = HarnessQuotaSnapshot::uniform(HarnessAvailability::Available, &config);
         snap.set(
             FlowHarness::ClaudeCode,
-            true,
-            HarnessQuotaState::Out {
+            HarnessAvailability::Out {
                 resets_at_secs: Some(NOW + 1800),
             },
         );
@@ -1251,11 +1419,10 @@ mod tests {
     #[test]
     fn maximum_moves_per_step_stops_ping_pong() {
         let config = ordered(&[FlowHarness::Antigravity, FlowHarness::Codex]);
-        let mut snap = HarnessQuotaSnapshot::uniform(true, HarnessQuotaState::Available, &config);
+        let mut snap = HarnessQuotaSnapshot::uniform(HarnessAvailability::Available, &config);
         snap.set(
             FlowHarness::Antigravity,
-            true,
-            HarnessQuotaState::Out {
+            HarnessAvailability::Out {
                 resets_at_secs: Some(NOW + 1200),
             },
         );
@@ -1305,7 +1472,7 @@ mod tests {
             FlowHarness::Codex,
             FlowHarness::ClaudeCode,
         ]);
-        let mut snap = HarnessQuotaSnapshot::uniform(true, HarnessQuotaState::Available, &config);
+        let mut snap = HarnessQuotaSnapshot::uniform(HarnessAvailability::Available, &config);
 
         let back = choose_for_next_step(
             HarnessPolicy::Auto,
@@ -1333,8 +1500,7 @@ mod tests {
 
         snap.set(
             FlowHarness::Antigravity,
-            true,
-            HarnessQuotaState::Out {
+            HarnessAvailability::Out {
                 resets_at_secs: Some(NOW + 600),
             },
         );
@@ -1491,28 +1657,24 @@ mod tests {
         let statuses = [
             HarnessStatus {
                 harness: FlowHarness::Antigravity,
-                installed: true,
-                quota: HarnessQuotaState::Out {
+                availability: HarnessAvailability::Out {
                     resets_at_secs: Some(0),
                 },
                 leave_at_percent: LeaveAtPercent::DEFAULT,
             },
             HarnessStatus {
                 harness: FlowHarness::Codex,
-                installed: true,
-                quota: HarnessQuotaState::Available,
+                availability: HarnessAvailability::Available,
                 leave_at_percent: LeaveAtPercent::parse(97).unwrap(),
             },
             HarnessStatus {
                 harness: FlowHarness::ClaudeCode,
-                installed: true,
-                quota: HarnessQuotaState::Unknown,
+                availability: HarnessAvailability::Unknown,
                 leave_at_percent: LeaveAtPercent::parse(99).unwrap(),
             },
             HarnessStatus {
                 harness: FlowHarness::Pi,
-                installed: false,
-                quota: HarnessQuotaState::Unknown,
+                availability: HarnessAvailability::NotInstalled,
                 leave_at_percent: LeaveAtPercent::DEFAULT,
             },
         ];
@@ -1520,5 +1682,136 @@ mod tests {
             format_harness_statuses(&statuses).unwrap(),
             "agy (out until Thu 00:00 UTC), codex (available), claude (unknown), pi (not installed)"
         );
+    }
+
+    #[test]
+    fn choose_for_start_separates_none_compatible_from_none_installed() {
+        let config = ordered(&[FlowHarness::Antigravity, FlowHarness::Pi]);
+        let installed = HarnessQuotaSnapshot::uniform(HarnessAvailability::Available, &config);
+        assert_eq!(
+            choose_for_start(&config, &installed, |_| false),
+            HarnessChoice::NoneCompatible {
+                why: "agy incompatible effort, pi incompatible effort".to_owned(),
+            }
+        );
+
+        let missing = HarnessQuotaSnapshot::uniform(HarnessAvailability::NotInstalled, &config);
+        assert_eq!(
+            choose_for_start(&config, &missing, |_| true),
+            HarnessChoice::NoneInstalled
+        );
+    }
+
+    #[test]
+    fn reason_for_position_never_reports_available_as_a_skip_reason() {
+        let config = ordered(&[
+            FlowHarness::Antigravity,
+            FlowHarness::Codex,
+            FlowHarness::ClaudeCode,
+        ]);
+        let mut snap = HarnessQuotaSnapshot::uniform(HarnessAvailability::Available, &config);
+        snap.set(
+            FlowHarness::Codex,
+            HarnessAvailability::Out {
+                resets_at_secs: Some(NOW + 1800),
+            },
+        );
+        let moved = choose_for_quota_move(
+            HarnessPolicy::Auto,
+            FlowHarness::Codex,
+            0,
+            false,
+            &config,
+            &snap,
+            |_| true,
+            NOW + 1800,
+            NOW,
+        );
+        match moved {
+            QuotaMoveDecision::Switch {
+                to, harness_reason, ..
+            } => {
+                assert_eq!(to, FlowHarness::ClaudeCode);
+                let why = harness_reason.unwrap();
+                assert!(!why.contains("agy available"), "{why}");
+                assert!(why.contains("codex out until"), "{why}");
+            }
+            other => panic!("expected switch to claude, got {other:?}"),
+        }
+
+        let incompatible_reason = choose_for_next_step(
+            HarnessPolicy::Auto,
+            FlowHarness::ClaudeCode,
+            false,
+            &config,
+            &HarnessQuotaSnapshot::uniform(HarnessAvailability::Available, &config),
+            |h| h != FlowHarness::Antigravity,
+        )
+        .unwrap();
+        assert_eq!(incompatible_reason.to, FlowHarness::Codex);
+        assert_eq!(
+            incompatible_reason.harness_reason.as_deref(),
+            Some("agy incompatible effort")
+        );
+    }
+
+    #[test]
+    fn choose_after_quota_wait_at_move_cap_waits_for_current_harness_only() {
+        let config = ordered(&[FlowHarness::Antigravity, FlowHarness::Codex]);
+        let mut snap = HarnessQuotaSnapshot::uniform(HarnessAvailability::Available, &config);
+        snap.set(
+            FlowHarness::Antigravity,
+            HarnessAvailability::Out {
+                resets_at_secs: Some(NOW + 60),
+            },
+        );
+        snap.set(
+            FlowHarness::Codex,
+            HarnessAvailability::Out {
+                resets_at_secs: Some(NOW + 3600),
+            },
+        );
+        assert_eq!(
+            choose_after_quota_wait(
+                HarnessPolicy::Auto,
+                FlowHarness::Codex,
+                STEP_HARNESS_MOVES_MAX,
+                false,
+                &config,
+                &snap,
+                |_| true,
+                NOW,
+            ),
+            QuotaWakeDecision::KeepWaiting {
+                resets_at_secs: NOW + 3600 + AGENT_QUOTA_RESET_SPARE_SECS,
+            }
+        );
+    }
+
+    #[test]
+    fn harness_status_of_api_rejects_unspecified_and_stale_resets() {
+        let unspecified = api::HarnessQuotaStatus {
+            harness: api::Harness::ClaudeCode.into(),
+            availability: api::HarnessAvailability::Unspecified.into(),
+            resets_at_secs: None,
+            leave_at_percent: Some(100),
+        };
+        assert!(HarnessStatus::of_api(&unspecified).is_err());
+
+        let available_with_reset = api::HarnessQuotaStatus {
+            harness: api::Harness::ClaudeCode.into(),
+            availability: api::HarnessAvailability::Available.into(),
+            resets_at_secs: Some(NOW + 60),
+            leave_at_percent: Some(100),
+        };
+        assert!(HarnessStatus::of_api(&available_with_reset).is_err());
+
+        let not_installed_with_reset = api::HarnessQuotaStatus {
+            harness: api::Harness::Pi.into(),
+            availability: api::HarnessAvailability::NotInstalled.into(),
+            resets_at_secs: Some(NOW + 60),
+            leave_at_percent: Some(100),
+        };
+        assert!(HarnessStatus::of_api(&not_installed_with_reset).is_err());
     }
 }

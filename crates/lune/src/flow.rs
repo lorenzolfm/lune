@@ -330,7 +330,10 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
                 first: args.order.first,
             })?;
             let harness_selection = match (args.harness, args.fallback) {
-                (None, _) => HarnessSelection::Auto,
+                (None, false) => HarnessSelection::Auto,
+                (None, true) => {
+                    return Err("--fallback requires --harness".to_owned());
+                }
                 (Some(_), true) => HarnessSelection::Fallback,
                 (Some(_), false) => HarnessSelection::Pinned,
             };
@@ -2665,6 +2668,7 @@ mod tests {
         };
         assert_eq!(fallback.harness_selection, HarnessSelection::Fallback);
 
+        assert!(resolve_action(&base(Action::Start, None, true)).is_err());
         assert!(resolve_action(&base(Action::Status, None, true)).is_err());
         assert!(resolve_action(&base(Action::Resume, Some(StepHarness::Claude), true)).is_err());
     }

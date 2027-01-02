@@ -9,7 +9,7 @@ use lune_domain::flows::{
     STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SharedRepository, SkillName, StageKind,
     StageSpec, StepIdle, StepTimeout, default_review_skills, default_skill_label,
 };
-use lune_domain::harnesses::{HarnessConfig, LeaveAtPercent};
+use lune_domain::harnesses::{HarnessConfig, LeaveAtPercent, harness_index};
 use serde::Deserialize;
 use toml::Value;
 
@@ -476,10 +476,7 @@ fn parse_harnesses_config(value: &Value) -> Result<HarnessConfig, String> {
                 )
             })?;
             let flow_harness = FlowHarness::of(harness)?;
-            let idx = FlowHarness::ALL
-                .iter()
-                .position(|&h| h == flow_harness)
-                .expect("every FlowHarness is in FlowHarness::ALL");
+            let idx = harness_index(flow_harness);
             if let Some(first) = seen[idx].replace(key) {
                 return Err(format!(
                     "leave_at_percent.{key}: {first:?} already names this harness"

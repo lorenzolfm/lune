@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::harnesses::{
-    HarnessConfig, HarnessQuotaSnapshot, HarnessStatus, UsageReading, estimate_refusal_reset_secs,
-    evaluate_harness_quota,
+    AGENT_QUOTA_WAIT_SECS_MAX, HarnessAvailability, HarnessConfig, HarnessQuotaSnapshot,
+    HarnessStatus, UsageReading, estimate_refusal_reset_secs, evaluate_harness_quota,
+    harness_index,
 };
 use lune_protocol::telemetry::AgentUsage;
 use serde::{Deserialize, Serialize};
@@ -23,13 +24,16 @@ const REFUSALS_FILE: &str = "harness-refusals.json";
 
 const REFUSALS_BYTES_MAX: usize = 8 * 1024;
 
-const SETTINGS_BYTES_MAX: u64 = 64 * 1024;
+const SETTINGS_BYTES_MAX: usize = 64 * 1024;
+
+const PATH_ENTRIES_MAX: usize = 512;
 
 const REFUSALS_SPEC: PrivateFileSpec =
     PrivateFileSpec::new("harness quota refusals", "lune", REFUSALS_BYTES_MAX);
 
 const _: () = assert!(REFUSALS_BYTES_MAX >= 512);
 const _: () = assert!(SETTINGS_BYTES_MAX > 0);
+const _: () = assert!(PATH_ENTRIES_MAX > 0);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct HarnessRefusals {
@@ -41,15 +45,6 @@ pub(super) struct HarnessRefusals {
 #[serde(deny_unknown_fields)]
 struct RefusalsOnDisk {
     until: BTreeMap<String, u64>,
-}
-
-const fn harness_slot(harness: FlowHarness) -> usize {
-    match harness {
-        FlowHarness::ClaudeCode => 0,
-        FlowHarness::Pi => 1,
-        FlowHarness::Antigravity => 2,
-        FlowHarness::Codex => 3,
-    }
 }
 
 impl HarnessRefusals {
@@ -72,8 +67,19 @@ impl HarnessRefusals {
     }
 
     #[must_use]
+    pub(super) fn detached(&self) -> Self {
+        Self {
+            path: None,
+            until: self.until,
+        }
+    }
+
+    #[must_use]
     pub(super) fn until(&self, harness: FlowHarness, now_secs: u64) -> Option<u64> {
-        self.until[harness_slot(harness)].filter(|&at| at > now_secs)
+        let max_until = now_secs.saturating_add(AGENT_QUOTA_WAIT_SECS_MAX);
+        self.until[harness_index(harness)]
+            .filter(|&at| at > now_secs)
+            .map(|at| at.min(max_until))
     }
 
     pub(super) fn record(&mut self, harness: FlowHarness, resets_at_secs: u64, now_secs: u64) {
@@ -81,13 +87,23 @@ impl HarnessRefusals {
         if resets_at_secs <= now_secs {
             return;
         }
-        let slot = &mut self.until[harness_slot(harness)];
-        let next = Some(slot.map_or(resets_at_secs, |prev| prev.max(resets_at_secs)));
+        let bounded = resets_at_secs.min(now_secs.saturating_add(AGENT_QUOTA_WAIT_SECS_MAX));
+        assert!(bounded > now_secs);
+        let slot = &mut self.until[harness_index(harness)];
+        let next = Some(slot.map_or(bounded, |prev| prev.max(bounded)));
         if *slot == next {
             return;
         }
         *slot = next;
         self.save(now_secs);
+    }
+
+    pub(super) fn apply_to_snapshot(&self, snapshot: &mut HarnessQuotaSnapshot, now_secs: u64) {
+        for harness in FlowHarness::ALL {
+            if let Some(at) = self.until(harness, now_secs) {
+                snapshot.mark_refused(harness, at);
+            }
+        }
     }
 
     fn prune_expired(&mut self, now_secs: u64) {
@@ -144,7 +160,13 @@ fn read_refusals(path: &Path) -> Result<[Option<u64>; FlowHarness::ALL.len()], S
         else {
             return Err(format!("{}: unknown harness {name:?}", path.display()));
         };
-        out[harness_slot(harness)] = Some(at);
+        if at == 0 {
+            return Err(format!(
+                "{}: harness {name:?} has zero reset timestamp",
+                path.display()
+            ));
+        }
+        out[harness_index(harness)] = Some(at);
     }
     Ok(out)
 }
@@ -155,7 +177,7 @@ pub(super) fn is_installed(harness: FlowHarness) -> bool {
         return false;
     };
     let program = harness.program();
-    for dir in env::split_paths(&paths) {
+    for dir in env::split_paths(&paths).take(PATH_ENTRIES_MAX) {
         let candidate = dir.join(program);
         if let Ok(meta) = fs::metadata(&candidate)
             && meta.is_file()
@@ -170,14 +192,15 @@ pub(super) fn is_installed(harness: FlowHarness) -> bool {
 fn read_small_text(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > SETTINGS_BYTES_MAX {
+    let limit = u64::try_from(SETTINGS_BYTES_MAX).expect("settings limit fits u64");
+    if !meta.is_file() || meta.len() > limit {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(SETTINGS_BYTES_MAX + 1)
+    file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > SETTINGS_BYTES_MAX {
+    if bytes.len() > SETTINGS_BYTES_MAX {
         return None;
     }
     String::from_utf8(bytes).ok()
@@ -221,7 +244,7 @@ impl ShipModels {
             .map(Path::to_path_buf)
             .or_else(|| crate::agy::folder().map(|f| f.as_path().to_path_buf()));
         if let Some(dir) = agy_dir {
-            models[harness_slot(FlowHarness::Antigravity)] =
+            models[harness_index(FlowHarness::Antigravity)] =
                 read_json_model(&dir.join("settings.json"));
         }
         let codex_dir = folders
@@ -231,7 +254,7 @@ impl ShipModels {
             .map(Path::to_path_buf)
             .or_else(|| crate::codex::folder().map(|f| f.as_path().to_path_buf()));
         if let Some(dir) = codex_dir {
-            models[harness_slot(FlowHarness::Codex)] = read_codex_model(&dir.join("config.toml"));
+            models[harness_index(FlowHarness::Codex)] = read_codex_model(&dir.join("config.toml"));
         }
         let claude_dir = folders
             .claude
@@ -240,7 +263,7 @@ impl ShipModels {
             .map(Path::to_path_buf)
             .or_else(|| crate::claude::folder().map(|f| f.as_path().to_path_buf()));
         if let Some(dir) = claude_dir {
-            models[harness_slot(FlowHarness::ClaudeCode)] =
+            models[harness_index(FlowHarness::ClaudeCode)] =
                 read_json_model(&dir.join("settings.json"));
         }
         Self { models }
@@ -248,7 +271,7 @@ impl ShipModels {
 
     #[must_use]
     pub(super) fn get(&self, harness: FlowHarness) -> Option<&str> {
-        self.models[harness_slot(harness)].as_deref()
+        self.models[harness_index(harness)].as_deref()
     }
 }
 
@@ -307,21 +330,73 @@ pub(super) fn build_snapshot(
     let statuses = FlowHarness::ALL.map(|harness| {
         let installed = installed_check(harness);
         let leave_at_percent = config.leave_at(harness);
-        let readings = readings_for(harness, agents, cached_claude);
-        let quota = evaluate_harness_quota(
-            harness,
-            ship_models.get(harness),
-            &readings,
-            refusals.until(harness, now_secs),
-            leave_at_percent,
-            now_secs,
-        );
+        let availability = if installed {
+            let readings = readings_for(harness, agents, cached_claude);
+            let quota = evaluate_harness_quota(
+                harness,
+                ship_models.get(harness),
+                &readings,
+                refusals.until(harness, now_secs),
+                leave_at_percent,
+                now_secs,
+            );
+            HarnessAvailability::of(true, quota)
+        } else {
+            HarnessAvailability::NotInstalled
+        };
         HarnessStatus {
             harness,
-            installed,
-            quota,
+            availability,
             leave_at_percent,
         }
     });
     HarnessQuotaSnapshot::from_statuses(statuses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detached_refusals_never_write_disk_and_bounds_apply_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owned = HarnessRefusals::open(Some(dir.path()));
+        owned.record(FlowHarness::Antigravity, 1_700_000_600, 1_700_000_000);
+        let file = dir.path().join(REFUSALS_FILE);
+        assert!(file.exists());
+        let before = fs::read(&file).unwrap();
+
+        let mut detached = owned.detached();
+        detached.record(FlowHarness::Codex, 1_700_000_900, 1_700_000_000);
+        assert_eq!(
+            detached.until(FlowHarness::Codex, 1_700_000_000),
+            Some(1_700_000_900)
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        let mut snap = HarnessQuotaSnapshot::uniform(
+            HarnessAvailability::Available,
+            &HarnessConfig::default(),
+        );
+        detached.apply_to_snapshot(&mut snap, 1_700_000_000);
+        assert_eq!(
+            snap.status(FlowHarness::Antigravity).availability,
+            HarnessAvailability::Out {
+                resets_at_secs: Some(1_700_000_600),
+            }
+        );
+        assert_eq!(
+            snap.status(FlowHarness::Codex).availability,
+            HarnessAvailability::Out {
+                resets_at_secs: Some(1_700_000_900),
+            }
+        );
+
+        let mut unbounded = HarnessRefusals::default();
+        unbounded.record(FlowHarness::Pi, u64::MAX, 1_700_000_000);
+        assert_eq!(
+            unbounded.until(FlowHarness::Pi, 1_700_000_000),
+            Some(1_700_000_000 + AGENT_QUOTA_WAIT_SECS_MAX)
+        );
+    }
 }

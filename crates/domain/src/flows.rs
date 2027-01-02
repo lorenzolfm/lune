@@ -146,7 +146,7 @@ const AGENT_QUOTA_SAID: [&str; 5] = [
 
 const DISK_QUOTA_SAID: &str = "disk quota exceeded";
 
-const AGENT_QUOTA_EXCLUSIONS: [&str; 31] = [
+const AGENT_QUOTA_EXCLUSIONS: [&str; 37] = [
     "not logged in",
     "login failed",
     "login required",
@@ -162,9 +162,15 @@ const AGENT_QUOTA_EXCLUSIONS: [&str; 31] = [
     "oauth",
     "credentials",
     "http 401",
-    "401 ",
+    "401 unauthorized",
+    "status 401",
+    "status code 401",
+    "error 401",
     "http 403",
-    "403 ",
+    "403 forbidden",
+    "status 403",
+    "status code 403",
+    "error 403",
     "forbidden",
     "permission denied",
     "quota project",
@@ -8207,6 +8213,9 @@ impl FlowRun {
                 self.step_harness_moves
             ));
         }
+        if self.harness_policy.is_pinned() && self.step_harness_moves > 0 {
+            return Err("pinned flow cannot record step_harness_moves".to_owned());
+        }
         if let Some(reason) = &self.harness_reason {
             if reason.trim().is_empty() {
                 return Err("flow harness_reason must not be empty".to_owned());
@@ -8463,6 +8472,7 @@ impl FlowRun {
             || self.merge_race_repolls != 0
             || self.daemon_restart_attempts != 0
             || self.agent_quota_attempts != 0
+            || self.step_harness_moves != 0
         {
             return Err("a queued flow has not tried to land or restart yet".to_owned());
         }
@@ -8786,12 +8796,16 @@ impl FlowRun {
         assert!(self.daemon_restart_attempts <= DAEMON_RESTART_RESUMES_MAX);
         assert!(self.agent_quota_attempts <= AGENT_QUOTA_RESUMES_MAX);
         assert!(self.step_harness_moves <= STEP_HARNESS_MOVES_MAX);
-        assert!(
-            self.harness_reason
-                .as_ref()
-                .is_none_or(|reason| !reason.trim().is_empty() && reason.len() <= REASON_BYTES_MAX),
-            "harness_reason is non-empty and bounded"
-        );
+        if self.harness_policy.is_pinned() {
+            assert_eq!(self.step_harness_moves, 0);
+        }
+        if let Some(reason) = &self.harness_reason {
+            assert!(!reason.trim().is_empty(), "harness_reason is non-empty");
+            assert!(
+                reason.len() <= REASON_BYTES_MAX,
+                "harness_reason is bounded"
+            );
+        }
         assert!(self.past_steps.len() <= PAST_STEPS_MAX);
         assert_ne!(
             self.harness_next,
@@ -9341,10 +9355,40 @@ impl FlowRun {
         self.overnight.is_some()
     }
 
-    fn set_harness_reason(&mut self, reason: Option<String>) {
-        self.harness_reason = reason
+    #[must_use]
+    pub fn enters_agent_step_on(&self, event: &FlowEvent) -> bool {
+        match event {
+            FlowEvent::StagePostConditionsChecked(Ok(_)) => {
+                if !matches!(self.phase, FlowPhase::CheckingStage(_)) {
+                    return false;
+                }
+                let next_offset = self.stage_offset().saturating_add(1);
+                self.stages
+                    .get(next_offset)
+                    .is_some_and(|stage| matches!(stage.kind, RunStageKind::Agent(_)))
+            }
+            FlowEvent::RebaseFinished(RebaseOutcome::Stopped { .. }) => {
+                matches!(self.phase, FlowPhase::Landing(LandState::Rebasing { .. }))
+            }
+            FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable { .. })) => {
+                matches!(
+                    self.phase,
+                    FlowPhase::Landing(LandState::FetchingChecks { .. })
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn set_harness_reason(&mut self, reason: Option<String>) -> bool {
+        let next = reason
             .map(|text| clamp_reason(&text))
             .filter(|text| !text.is_empty());
+        if self.harness_reason == next {
+            return false;
+        }
+        self.harness_reason = next;
+        true
     }
 
     #[must_use]
@@ -12003,6 +12047,7 @@ impl FlowRun {
             Ok(new_head) => {
                 self.daemon_restart_attempts = 0;
                 self.agent_quota_attempts = 0;
+                self.step_harness_moves = 0;
                 self.push_rebase(new_head, turn, effects);
             }
             Err(why) => {
@@ -12106,6 +12151,7 @@ impl FlowRun {
                 self.network_wait = None;
                 self.daemon_restart_attempts = 0;
                 self.agent_quota_attempts = 0;
+                self.step_harness_moves = 0;
                 if let FixedChecks::Committed { new_head } = fixed {
                     assert_ne!(new_head, previous_head, "a committed CI fix moved the head");
                 }
@@ -12263,6 +12309,7 @@ impl FlowRun {
                 }
                 self.daemon_restart_attempts = 0;
                 self.agent_quota_attempts = 0;
+                self.step_harness_moves = 0;
                 if self.has_not_started() {
                     self.return_to_queue(StartGate::CatchUp);
                     return;
@@ -12441,6 +12488,7 @@ impl FlowRun {
             ) if self.network_wait.is_some() => PauseState::bare_restart(reason, detail),
             FlowPhase::Paused(paused) if paused.agent_quota_limit().is_some() => {
                 self.agent_quota_attempts = 0;
+                self.step_harness_moves = 0;
                 paused.clone().cancel_agent_quota_wait(detail)
             }
             _ => unreachable!("Pause is only available while a step runs or a PR is awaited"),
@@ -12790,6 +12838,7 @@ impl FlowRun {
             PauseReason::AgentQuotaLimited | PauseReason::DaemonRestarted
         ) {
             self.agent_quota_attempts = 0;
+            self.step_harness_moves = 0;
         }
         match paused.body {
             PauseBody::Continuing {
@@ -14083,6 +14132,30 @@ impl FlowRegistry {
     #[must_use]
     pub fn waiting_for_slot(&self) -> Vec<WorktreeId> {
         self.in_order(FlowRun::is_waiting_slot_after_hold)
+    }
+
+    #[must_use]
+    pub fn admittable_queued(&self) -> Vec<WorktreeId> {
+        let mut running = self.running();
+        for worktree in self.waiting_for_slot() {
+            match self.full_for(&running, worktree) {
+                Some(Full::Machine { .. } | Full::Unplaced) => break,
+                Some(Full::Project { .. }) => continue,
+                None => {}
+            }
+            running.take(self.project_of(worktree));
+        }
+        let mut admittable = Vec::new();
+        for worktree in self.in_order(FlowRun::can_start) {
+            match self.full_for(&running, worktree) {
+                Some(Full::Machine { .. } | Full::Unplaced) => break,
+                Some(Full::Project { .. }) => continue,
+                None => {}
+            }
+            admittable.push(worktree);
+            running.take(self.project_of(worktree));
+        }
+        admittable
     }
 
     fn admit_impl(&mut self, now_secs: Option<u64>) -> Vec<FlowEffect> {
@@ -16198,7 +16271,13 @@ impl FlowRegistry {
             FlowRun::queued(worktree, spec, mode, harness, entry, place, gate, land_hold)?;
         run.harness_policy = harness_policy;
         run.set_harness_reason(harness_reason);
-        let pause_now = initial_quota_wait.filter(|_| run.can_start());
+        let can_pause_immediately = matches!(
+            run.phase,
+            FlowPhase::Queued {
+                gate: StartGate::Open
+            }
+        ) && self.full_for(&self.running(), worktree).is_none();
+        let pause_now = initial_quota_wait.filter(|_| can_pause_immediately);
         let mut initial_effects = Vec::new();
         if let Some((resets_at_secs, detail)) = pause_now {
             let mut paused = PauseState::bare_restart(PauseReason::AgentQuotaLimited, detail);
@@ -16237,11 +16316,17 @@ impl FlowRegistry {
         true
     }
 
-    pub fn set_flow_harness_reason(&mut self, worktree: WorktreeId, reason: Option<String>) {
-        if let Some(run) = self.flows.get_mut(&worktree) {
-            run.set_harness_reason(reason);
-            run.assert_invariants();
-        }
+    pub fn set_flow_harness_reason(
+        &mut self,
+        worktree: WorktreeId,
+        reason: Option<String>,
+    ) -> bool {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return false;
+        };
+        let changed = run.set_harness_reason(reason);
+        run.assert_invariants();
+        changed
     }
 
     pub fn switch_harness_for_quota(
@@ -30899,8 +30984,16 @@ mod tests {
     #[test]
     fn login_failure_and_content_filter_are_never_agent_quota() {
         for failure in [
+            StepFailure::said("Usage limit reached; retry in 403 seconds"),
+            StepFailure::said("Quota resets in 401 minutes"),
+        ] {
+            assert!(failure.is_agent_quota(), "{failure:?}");
+        }
+        for failure in [
             StepFailure::auth("Please log in to agy"),
             StepFailure::said("401 Unauthorized: login failed for quota project"),
+            StepFailure::said("Error 401: login failed while checking usage limit"),
+            StepFailure::said("Status 403: access denied for quota"),
             StepFailure::said("not logged in; please run claude login (usage limit unknown)"),
             StepFailure::said("OAuth token expired while checking quota"),
             StepFailure::said("Output blocked by content filtering policy"),
@@ -31026,6 +31119,143 @@ mod tests {
             pinned
                 .switch_harness_for_quota(wt(2), FlowHarness::Codex, None, 101)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn initial_quota_wait_respects_slot_limits_and_catch_up_gate() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(1, 1).unwrap());
+        let project = ProjectId::of(1).unwrap();
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        registry
+            .start_at(
+                wt(1),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::Antigravity,
+                FlowEntry::PullRequest,
+                100,
+            )
+            .unwrap();
+        registry
+            .start_with_harness_policy(
+                wt(2),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::Codex,
+                FlowEntry::PullRequest,
+                100,
+                StartTerms::default(),
+                HarnessPolicy::Auto,
+                Some("agy out".to_owned()),
+                Some((500, "all harnesses out".to_owned())),
+            )
+            .unwrap();
+        assert!(
+            registry.get(wt(2)).unwrap().is_queued(),
+            "full slot keeps new flow queued instead of grabbing an extra slot"
+        );
+
+        let mut catchup_reg = FlowRegistry::default();
+        catchup_reg
+            .start_with_harness_policy(
+                wt(3),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::Codex,
+                FlowEntry::PullRequest,
+                100,
+                StartTerms {
+                    gate: StartGate::CatchUp,
+                    land_hold: None,
+                    first: false,
+                },
+                HarnessPolicy::Auto,
+                Some("agy out".to_owned()),
+                Some((500, "all harnesses out".to_owned())),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                catchup_reg.get(wt(3)).unwrap().phase(),
+                FlowPhase::CatchingUp
+            ),
+            "StartGate::CatchUp must not be skipped by initial_quota_wait"
+        );
+    }
+
+    #[test]
+    fn enters_agent_step_on_distinguishes_next_agent_stage_from_completion_and_land() {
+        let single_stage = FlowSpec {
+            effort_override: None,
+            name: "review_only".to_owned(),
+            stages: vec![StageSpec {
+                effort: None,
+                label: "review".to_owned(),
+                kind: StageKind::ReviewSkill(ReviewSkills::single(
+                    SkillName::parse("tigerstyle").unwrap(),
+                )),
+            }],
+            policy: FlowPolicy::default_policy(),
+        };
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            single_stage,
+            FlowMode::Unattended,
+            FlowHarness::Codex,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(1) });
+        run.handle(FlowEvent::TerminalExited {
+            view: view(1),
+            exit: TerminalExit::Code(0),
+            failure: None,
+        });
+        assert!(
+            !run.enters_agent_step_on(&FlowEvent::StagePostConditionsChecked(Ok(
+                StageGatePass::Clean
+            )))
+        );
+
+        let review_then_land = FlowSpec {
+            effort_override: None,
+            name: "review_land".to_owned(),
+            stages: vec![
+                StageSpec {
+                    effort: None,
+                    label: "review".to_owned(),
+                    kind: StageKind::ReviewSkill(ReviewSkills::single(
+                        SkillName::parse("tigerstyle").unwrap(),
+                    )),
+                },
+                StageSpec {
+                    effort: None,
+                    label: "land".to_owned(),
+                    kind: StageKind::Land,
+                },
+            ],
+            policy: FlowPolicy::default_policy(),
+        };
+        let (mut run2, _) = FlowRun::start(
+            wt(2),
+            review_then_land,
+            FlowMode::Unattended,
+            FlowHarness::Codex,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        run2.handle(FlowEvent::ViewOpened { view: view(2) });
+        run2.handle(FlowEvent::TerminalExited {
+            view: view(2),
+            exit: TerminalExit::Code(0),
+            failure: None,
+        });
+        assert!(
+            !run2.enters_agent_step_on(&FlowEvent::StagePostConditionsChecked(Ok(
+                StageGatePass::Clean
+            )))
         );
     }
 }
