@@ -254,6 +254,35 @@ impl ViewerOut {
         }
     }
 
+    pub fn try_send_refused(&self, reason: String) -> Result<(), TrySendError<()>> {
+        fn map_error<M>(error: &TrySendError<M>) -> TrySendError<()> {
+            match error {
+                TrySendError::Full(_) => TrySendError::Full(()),
+                TrySendError::Closed(_) => TrySendError::Closed(()),
+            }
+        }
+        match &self.tx {
+            OutgoingTx::Legacy(tx) => tx
+                .try_send(Outgoing {
+                    message: Ok(api::ToViewer {
+                        event: Some(api::to_viewer::Event::Refused(api::Refused { reason })),
+                    }),
+                    _permit: None,
+                })
+                .map_err(|error| map_error(&error)),
+            OutgoingTx::Packed(tx) => tx
+                .try_send(Outgoing {
+                    message: Ok(api::PackedToViewer {
+                        event: Some(api::packed_to_viewer::Event::Refused(api::Refused {
+                            reason,
+                        })),
+                    }),
+                    _permit: None,
+                })
+                .map_err(|error| map_error(&error)),
+        }
+    }
+
     pub fn try_send_error(&self, status: Status) -> Result<(), TrySendError<Status>> {
         fn map_error<M>(error: TrySendError<Outgoing<M>>) -> TrySendError<Status> {
             match error {
@@ -731,6 +760,7 @@ struct Watcher {
     copied: Option<Arc<ClipboardText>>,
     pending_ack: Option<u64>,
     dropped_seq: Option<NonZeroU64>,
+    dropped_abort_sent: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1428,6 +1458,7 @@ impl Thread {
             if let Some(title) = self.titles.take_due(Instant::now()) {
                 self.mux.titled(self.key.id, MetaUpdate::Title(title));
             }
+            self.abort_dropped_watchers();
             self.tell_input_acks();
             self.frame()?;
             self.tell_copied(false);
@@ -1445,12 +1476,22 @@ impl Thread {
             self.framing(),
             self.copying(),
             self.acking(),
+            self.aborting(),
             due(look),
             due(self.titles.due()),
         ]
         .into_iter()
         .flatten()
         .min()
+    }
+
+    fn aborting(&self) -> Option<Duration> {
+        (!self.program.owed()
+            && self
+                .watchers
+                .iter()
+                .any(|watcher| watcher.dropped_seq.is_some() && !watcher.dropped_abort_sent))
+        .then_some(OWED_RETRY)
     }
 
     fn acking(&self) -> Option<Duration> {
@@ -1537,6 +1578,7 @@ impl Thread {
                     watcher.shown = None;
                     watcher.focused = false;
                     watcher.dropped_seq = None;
+                    watcher.dropped_abort_sent = false;
                     self.dirty = true;
                 }
                 watcher.viewer = viewer;
@@ -1565,6 +1607,7 @@ impl Thread {
                 copied: None,
                 pending_ack: initial_ack,
                 dropped_seq: None,
+                dropped_abort_sent: false,
             });
             self.dirty = true;
         }
@@ -1704,8 +1747,9 @@ impl Thread {
             let ended = format!("terminal {terminal}'s program ended");
             return Err(Status::failed_precondition(ended));
         };
-        let wrote =
-            type_into(terminal, &running.pty, &mut running.unread, &bytes).map_err(|refused| {
+        let wrote = type_into(terminal, &running.pty, &mut running.unread, &bytes)
+            .map(|_| ())
+            .map_err(|refused| {
                 let told = refused_text(terminal, refused);
                 match refused {
                     Refused::Behind { .. } => Status::resource_exhausted(told),
@@ -1831,20 +1875,99 @@ impl Thread {
         }
     }
 
+    fn abort_dropped_watchers(&mut self) {
+        if self.program.owed() {
+            return;
+        }
+        let terminal = self.key.id;
+        for watcher in &mut self.watchers {
+            if watcher.dropped_seq.is_none() || watcher.dropped_abort_sent {
+                continue;
+            }
+            let status = Status::aborted(format!(
+                "terminal {terminal} input buffer drained after dropped input"
+            ));
+            match watcher.viewer.frames.try_send_error(status) {
+                Ok(()) | Err(TrySendError::Closed(_)) => {
+                    watcher.dropped_abort_sent = true;
+                }
+                Err(TrySendError::Full(_)) => {}
+            }
+        }
+    }
+
+    fn signal_while_dropped(
+        &mut self,
+        client: ClientId,
+        session_id: ClientSessionId,
+        input: Input,
+        seq: NonZeroU64,
+        now: Instant,
+    ) -> io::Result<()> {
+        let Input::Key {
+            action,
+            key,
+            mods,
+            text,
+            unshifted,
+        } = input
+        else {
+            return Ok(());
+        };
+        let bytes = self
+            .screen
+            .key(action, key, mods, text.as_deref(), unshifted)
+            .map_err(io::Error::other)?;
+        let [byte] = *bytes else {
+            return Ok(());
+        };
+        let terminal = self.key.id;
+        let Program::Runs(running) = &mut self.program else {
+            return Ok(());
+        };
+        if !matches!(key_behind(&running.pty, &running.unread, byte), Ok(Some(_))) {
+            return Ok(());
+        }
+        let outcome = type_into(terminal, &running.pty, &mut running.unread, &bytes);
+        self.back(client, None);
+        match outcome {
+            Ok(Typed::Raised { flushed: true }) => {
+                self.note_input();
+                if let Some(watcher) = self.watcher(client) {
+                    watcher.dropped_seq = None;
+                    watcher.dropped_abort_sent = false;
+                }
+                let ack = self.input_watermarks.record(session_id, seq, now);
+                self.queue_input_ack(client, ack.get());
+            }
+            Ok(Typed::Raised { flushed: false } | Typed::Queued) => {
+                self.note_input();
+            }
+            Err(refused) => {
+                eprintln!(
+                    "lune-mux: {}: input dropped",
+                    refused_text(terminal, refused)
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn input(&mut self, client: ClientId, input: Input, seq: Option<NonZeroU64>) -> io::Result<()> {
         let now = Instant::now();
-        let (session_id, dropped_seq) = match self.watcher(client) {
+        let (session_id, dropped_seq, dropped_abort_sent) = match self.watcher(client) {
             Some(watcher) => (
                 watcher.viewer.client_session_id.clone(),
                 watcher.dropped_seq,
+                watcher.dropped_abort_sent,
             ),
-            None => (None, None),
+            None => (None, None, false),
         };
         if let Some(seq) = seq {
             let Some(session_id) = session_id.as_ref() else {
                 return Ok(());
             };
-            if dropped_seq.is_some_and(|dropped| seq >= dropped) {
+            if dropped_abort_sent {
                 return Ok(());
             }
             if let Some(highest) = self.input_watermarks.highest(session_id, now)
@@ -1852,6 +1975,9 @@ impl Thread {
             {
                 self.queue_input_ack(client, highest.get());
                 return Ok(());
+            }
+            if dropped_seq.is_some_and(|dropped| seq >= dropped) {
+                return self.signal_while_dropped(client, session_id.clone(), input, seq, now);
             }
         }
         let typed = input.types();
@@ -1862,21 +1988,46 @@ impl Thread {
             Does::Write(bytes) => {
                 let terminal = self.key.id;
                 let mut wrote = false;
-                if let Program::Runs(running) = &mut self.program {
-                    match type_into(terminal, &running.pty, &mut running.unread, &bytes) {
-                        Ok(()) => wrote = true,
-                        Err(refused) => {
-                            eprintln!(
-                                "lune-mux: {}: input dropped",
-                                refused_text(terminal, refused)
-                            );
+                let mut acked = false;
+                let mut refused_reason = None;
+                match &mut self.program {
+                    Program::Runs(running) => {
+                        match type_into(terminal, &running.pty, &mut running.unread, &bytes) {
+                            Ok(_) => {
+                                wrote = true;
+                                acked = true;
+                            }
+                            Err(refused @ Refused::Larger { .. }) => {
+                                let reason = refused_text(terminal, refused);
+                                eprintln!("lune-mux: {reason}: input dropped");
+                                if dropped_seq.is_none() {
+                                    refused_reason = Some(reason);
+                                    acked = true;
+                                }
+                            }
+                            Err(refused @ Refused::Behind { .. }) => {
+                                eprintln!(
+                                    "lune-mux: {}: input dropped",
+                                    refused_text(terminal, refused)
+                                );
+                            }
                         }
                     }
+                    Program::Gone => {
+                        if dropped_seq.is_none() {
+                            acked = true;
+                        }
+                    }
+                }
+                if let Some(reason) = refused_reason
+                    && let Some(watcher) = self.watcher(client)
+                {
+                    let _ = watcher.viewer.frames.try_send_refused(reason);
                 }
                 if typed && wrote {
                     self.note_input();
                 }
-                wrote
+                acked
             }
             Does::Scroll(rows) => {
                 self.back(client, Some(rows));
@@ -2139,6 +2290,9 @@ impl Thread {
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if running.unread.is_empty() {
+            self.abort_dropped_watchers();
         }
         Ok(())
     }
@@ -2720,21 +2874,27 @@ fn back_since(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Typed {
+    Queued,
+    Raised { flushed: bool },
+}
+
 fn type_into(
     terminal: TerminalId,
     pty: &Pty,
     unread: &mut Unread,
     bytes: &[u8],
-) -> Result<(), Refused> {
+) -> Result<Typed, Refused> {
     let [byte] = *bytes else {
-        return unread.type_in(bytes);
+        return unread.type_in(bytes).map(|()| Typed::Queued);
     };
     let key = match key_behind(pty, unread, byte) {
         Ok(Some(key)) => key,
-        Ok(None) => return unread.type_in(bytes),
+        Ok(None) => return unread.type_in(bytes).map(|()| Typed::Queued),
         Err(error) => {
             eprintln!("lune-mux: terminal {terminal}'s input could not be read: {error}");
-            return unread.type_in(bytes);
+            return unread.type_in(bytes).map(|()| Typed::Queued);
         }
     };
     let signal = key.signal.name();
@@ -2746,14 +2906,16 @@ fn type_into(
         eprintln!(
             "lune-mux: terminal {terminal}'s program is behind on its input: {signal} raised"
         );
-        return Ok(());
+        return Ok(Typed::Raised {
+            flushed: queue == Queue::Flushed,
+        });
     };
     let queue = queue.name();
     eprintln!(
         "lune-mux: terminal {terminal}'s {signal} could not be raised, its input {queue}: {error}: \
         typed"
     );
-    unread.type_in(bytes)
+    unread.type_in(bytes).map(|()| Typed::Queued)
 }
 
 fn key_behind(pty: &Pty, unread: &Unread, byte: u8) -> io::Result<Option<SignalKey>> {
@@ -3197,6 +3359,7 @@ mod tests {
             copied: None,
             pending_ack: None,
             dropped_seq: None,
+            dropped_abort_sent: false,
         });
         rx
     }
@@ -4096,6 +4259,7 @@ mod tests {
             copied: None,
             pending_ack: None,
             dropped_seq: None,
+            dropped_abort_sent: false,
         });
         rx
     }
@@ -4450,14 +4614,12 @@ mod tests {
         assert_eq!(out.capacity(), FOR_WORDS);
     }
 
-    #[test]
-    fn dropped_sequenced_input_blocks_later_cumulative_ack() {
-        let mut thread = test_thread(Size::new(80, 24).unwrap(), 0);
-        let client = ClientId::next(&mut None);
-        let (out, _rx) = viewer_channel();
-        let session = ClientSessionId::parse("client_session_id", Some("sess-drop".to_owned()))
-            .unwrap()
-            .unwrap();
+    fn add_session_watcher(
+        thread: &mut Thread,
+        client: ClientId,
+        session: ClientSessionId,
+    ) -> ViewerGoing {
+        let (out, rx) = viewer_channel();
         thread.watchers.push(Watcher {
             viewer: Viewer {
                 client,
@@ -4465,7 +4627,7 @@ mod tests {
                 colours: Colours::default(),
                 came: Arrival::next(&mut None),
                 scroll_frames: true,
-                client_session_id: Some(session.clone()),
+                client_session_id: Some(session),
             },
             back: 0,
             shown: None,
@@ -4474,7 +4636,26 @@ mod tests {
             copied: None,
             pending_ack: None,
             dropped_seq: None,
+            dropped_abort_sent: false,
         });
+        rx
+    }
+
+    #[test]
+    fn dropped_sequenced_input_blocks_later_cumulative_ack() {
+        let (mut thread, _wanted) = running_test_thread(Size::new(80, 24).unwrap());
+        let Program::Runs(running) = &mut thread.program else {
+            panic!("expected running program");
+        };
+        running
+            .unread
+            .type_in(&vec![b'x'; TYPED_BYTES_MAX])
+            .unwrap();
+        let client = ClientId::next(&mut None);
+        let session = ClientSessionId::parse("client_session_id", Some("sess-drop".to_owned()))
+            .unwrap()
+            .unwrap();
+        let mut rx = add_session_watcher(&mut thread, client, session.clone());
 
         let seq1 = NonZeroU64::new(1).unwrap();
         let seq2 = NonZeroU64::new(2).unwrap();
@@ -4483,6 +4664,7 @@ mod tests {
             .unwrap();
         assert_eq!(thread.watchers[0].dropped_seq, Some(seq1));
         assert_eq!(thread.watchers[0].pending_ack, None);
+        assert!(rx.try_recv().is_err());
 
         thread.input(client, Input::Scroll(1), Some(seq2)).unwrap();
         assert_eq!(thread.watchers[0].pending_ack, None);
@@ -4490,6 +4672,117 @@ mod tests {
             thread.input_watermarks.highest(&session, Instant::now()),
             None
         );
+    }
+
+    #[test]
+    fn refused_larger_sends_refused_and_acknowledges_seq() {
+        let (mut thread, _wanted) = running_test_thread(Size::new(80, 24).unwrap());
+        let client = ClientId::next(&mut None);
+        let session = ClientSessionId::parse("client_session_id", Some("sess-larger".to_owned()))
+            .unwrap()
+            .unwrap();
+        let mut rx = add_session_watcher(&mut thread, client, session.clone());
+
+        let seq1 = NonZeroU64::new(1).unwrap();
+        let oversized = "x".repeat(TYPED_BYTES_MAX + 1);
+        thread
+            .input(client, Input::Paste(oversized), Some(seq1))
+            .unwrap();
+        assert_eq!(thread.watchers[0].dropped_seq, None);
+        assert_eq!(thread.watchers[0].pending_ack, Some(seq1.get()));
+        assert_eq!(
+            thread.input_watermarks.highest(&session, Instant::now()),
+            Some(seq1)
+        );
+        let event = rx
+            .try_recv()
+            .unwrap()
+            .into_message()
+            .unwrap()
+            .event
+            .unwrap();
+        let expected = refused_text(
+            thread.key.id,
+            Refused::Larger {
+                bytes: TYPED_BYTES_MAX + 1,
+            },
+        );
+        assert!(
+            matches!(
+                event,
+                api::to_viewer::Event::Refused(api::Refused { ref reason }) if reason == &expected
+            ),
+            "expected Refused event with {expected:?}, got {event:?}"
+        );
+    }
+
+    #[test]
+    fn program_gone_acknowledges_seq_without_refused_or_dropped_seq() {
+        let mut thread = test_thread(Size::new(80, 24).unwrap(), 0);
+        let client = ClientId::next(&mut None);
+        let session = ClientSessionId::parse("client_session_id", Some("sess-gone".to_owned()))
+            .unwrap()
+            .unwrap();
+        let mut rx = add_session_watcher(&mut thread, client, session.clone());
+
+        let seq1 = NonZeroU64::new(1).unwrap();
+        thread
+            .input(client, Input::Paste("after-exit".to_owned()), Some(seq1))
+            .unwrap();
+        assert_eq!(thread.watchers[0].dropped_seq, None);
+        assert_eq!(thread.watchers[0].pending_ack, Some(seq1.get()));
+        assert_eq!(
+            thread.input_watermarks.highest(&session, Instant::now()),
+            Some(seq1)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn abort_dropped_watchers_retries_after_full_channel() {
+        let (mut thread, _wanted) = running_test_thread(Size::new(80, 24).unwrap());
+        let client = ClientId::next(&mut None);
+        let session = ClientSessionId::parse("client_session_id", Some("sess-abort".to_owned()))
+            .unwrap()
+            .unwrap();
+        let mut rx = add_session_watcher(&mut thread, client, session.clone());
+
+        let seq1 = NonZeroU64::new(1).unwrap();
+        let seq2 = NonZeroU64::new(2).unwrap();
+        thread.watchers[0].dropped_seq = Some(seq1);
+        for _ in 0..CLIENT_MESSAGES {
+            thread.watchers[0]
+                .viewer
+                .frames
+                .try_send(Ok(api::ToViewer { event: None }))
+                .unwrap();
+        }
+
+        thread.write().unwrap();
+        assert_eq!(thread.watchers[0].dropped_seq, Some(seq1));
+        assert!(!thread.watchers[0].dropped_abort_sent);
+        assert_eq!(thread.aborting(), Some(OWED_RETRY));
+
+        let _ = rx.try_recv().unwrap();
+        thread.abort_dropped_watchers();
+        assert!(thread.watchers[0].dropped_abort_sent);
+        assert_eq!(thread.aborting(), None);
+
+        thread.input(client, Input::Scroll(1), Some(seq2)).unwrap();
+        assert_eq!(thread.watchers[0].pending_ack, None);
+        assert_eq!(
+            thread.input_watermarks.highest(&session, Instant::now()),
+            None
+        );
+
+        let mut aborted = None;
+        while let Ok(outgoing) = rx.try_recv() {
+            if let Err(status) = outgoing.into_message() {
+                aborted = Some(status);
+            }
+        }
+        let status = aborted.expect("watcher received Status::aborted after retry");
+        assert_eq!(status.code(), tonic::Code::Aborted);
     }
 }
 
