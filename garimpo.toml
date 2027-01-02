@@ -18,7 +18,7 @@ timeout_seconds = 10
 default_duration_seconds = 1800
 cpu_millicores = 1000
 memory_mib = 1024
-idle_eligible = true
+idle_eligible = false
 stop_on_crash = true
 
 [[fuzz_targets]]
@@ -31,7 +31,7 @@ timeout_seconds = 10
 default_duration_seconds = 1800
 cpu_millicores = 1000
 memory_mib = 1024
-idle_eligible = true
+idle_eligible = false
 stop_on_crash = true
 
 [[mutation_targets]]
