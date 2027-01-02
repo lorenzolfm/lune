@@ -996,18 +996,25 @@ const LOCAL_REPO_CACHE_TTL: Duration = Duration::from_secs(30);
 const LOCAL_REPO_CACHE_MAX: usize = 256;
 const GIT_POINTER_BYTES_MAX: usize = lune_domain::projects::PATH_BYTES_MAX + "gitdir: \r\n".len();
 
+const _: () = assert!(!LOCAL_REPO_CACHE_TTL.is_zero());
+const _: () = assert!(LOCAL_REPO_CACHE_MAX > 0);
+
 enum LocalRepository {
-    Shared(RepositoryName),
+    Shared(Option<RepositoryName>),
     Uncached(Option<RepositoryName>),
 }
 
 impl LocalRepository {
     fn into_repo(self) -> Option<RepositoryName> {
         match self {
-            Self::Shared(repo) => Some(repo),
-            Self::Uncached(repo) => repo,
+            Self::Shared(repo) | Self::Uncached(repo) => repo,
         }
     }
+}
+
+enum CachedRepository {
+    Shared(Option<RepositoryName>),
+    Uncached,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1034,7 +1041,7 @@ impl ConfigStamp {
 struct LocalRepoEntry {
     config: ConfigStamp,
     cached_at: Instant,
-    repo: OnceLock<Option<RepositoryName>>,
+    repo: OnceLock<CachedRepository>,
 }
 
 struct LocalRepositoryCache {
@@ -1097,17 +1104,17 @@ impl LocalRepositoryCache {
         };
         let entry = self.entry(common_dir, config, now);
         let mut unshared = None;
-        let shared = entry.repo.get_or_init(|| match load() {
+        let cached = entry.repo.get_or_init(|| match load() {
             LocalRepository::Shared(repo) if ConfigStamp::read(common_dir) == Some(config) => {
-                Some(repo)
+                CachedRepository::Shared(repo)
             }
             other => {
                 unshared = Some(other);
-                None
+                CachedRepository::Uncached
             }
         });
-        if let Some(repo) = shared {
-            return Some(repo.clone());
+        if let CachedRepository::Shared(repo) = cached {
+            return repo.clone();
         }
         {
             let mut entries = locked(&self.entries);
@@ -1176,6 +1183,7 @@ fn repository_from_url(url: &str) -> Option<RepositoryName> {
 }
 
 fn repository_from_config(listed: &str) -> LocalRepository {
+    assert_ne!(listed, "");
     let entries = listed
         .split_terminator('\0')
         .map(|entry| entry.split_once('\n').unwrap_or((entry, "")));
@@ -1186,16 +1194,21 @@ fn repository_from_config(listed: &str) -> LocalRepository {
         let only = urls.next()?;
         urls.next().is_none().then_some(only)
     });
-    match selected.and_then(|(_, url)| repository_from_url(url)) {
-        Some(repo) if shared => LocalRepository::Shared(repo),
-        other => LocalRepository::Uncached(other),
+    let repo = selected.and_then(|(_, url)| repository_from_url(url));
+    if shared {
+        LocalRepository::Shared(repo)
+    } else {
+        LocalRepository::Uncached(repo)
     }
 }
 
 fn uncached_local_repository(dir: &Dir) -> LocalRepository {
     match links::repository_config(dir) {
-        Remotes::Listed(listed) | Remotes::InBare(listed) => repository_from_config(&listed),
-        Remotes::Unlisted | Remotes::Unsaid(_) => LocalRepository::Uncached(None),
+        links::RepositoryConfig::Listed(listed) => repository_from_config(&listed),
+        links::RepositoryConfig::SharedEmpty => LocalRepository::Shared(None),
+        links::RepositoryConfig::UnsharedEmpty | links::RepositoryConfig::Unread => {
+            LocalRepository::Uncached(None)
+        }
     }
 }
 
@@ -4134,10 +4147,15 @@ fn ask_issues(
     }
 }
 
+const LOCATION_DUE_TTL: Duration = LOCAL_REPO_CACHE_TTL;
+
+const _: () = assert!(!LOCATION_DUE_TTL.is_zero());
+
 struct Locations {
     rests: Rests,
     seen: BTreeMap<Dir, said::Said>,
     on: BTreeMap<Branch, Vec<Dir>>,
+    checked_while_due: HashMap<Branch, Instant>,
     failed: BTreeMap<Dir, u32>,
     retry_at: Option<Instant>,
 }
@@ -4148,6 +4166,7 @@ impl Locations {
             rests,
             seen: BTreeMap::new(),
             on: BTreeMap::new(),
+            checked_while_due: HashMap::new(),
             failed: BTreeMap::new(),
             retry_at: None,
         }
@@ -4188,8 +4207,19 @@ impl Locations {
         mut common: impl FnMut(&Dir) -> git::Common,
     ) {
         assert!(branches.len() <= core::FOLLOW_DIRS_MAX);
+        assert!(self.checked_while_due.len() <= self.on.len());
+        debug_assert!(
+            self.checked_while_due
+                .keys()
+                .all(|branch| self.on.contains_key(branch))
+        );
+        self.checked_while_due.retain(|branch, &mut at| {
+            due(branch) && now.saturating_duration_since(at) < LOCATION_DUE_TTL
+        });
+        let needs_refresh =
+            |branch: &Branch| due(branch) && !self.checked_while_due.contains_key(branch);
         let groups = self.on.len();
-        self.on.retain(|branch, _| !due(branch));
+        self.on.retain(|branch, _| !needs_refresh(branch));
         if self.on.len() == groups
             && branches == self.seen
             && self.retry_at.is_none_or(|at| now < at)
@@ -4208,7 +4238,13 @@ impl Locations {
             let branch = match cached.get(dir) {
                 Some(&branch) if &branch.1 == name => branch.clone(),
                 _ => match common(dir) {
-                    git::Common::Of(repository) => (repository, name.clone()),
+                    git::Common::Of(repository) => {
+                        let branch = (repository, name.clone());
+                        if due(&branch) {
+                            self.checked_while_due.entry(branch.clone()).or_insert(now);
+                        }
+                        branch
+                    }
                     git::Common::NoRepository
                     | git::Common::BareUnread(_)
                     | git::Common::Gone
@@ -4221,11 +4257,20 @@ impl Locations {
             };
             on.entry(branch).or_default().push(dir.clone());
         }
+        self.checked_while_due
+            .retain(|branch, _| on.contains_key(branch));
         let fewest = failed.values().min();
         self.retry_at = fewest.map(|&failed| Instant::now() + self.rests.after_failures(failed));
         self.failed = failed;
         self.on = on;
         self.seen = branches;
+        assert!(self.on.len() <= self.seen.len());
+        assert!(self.checked_while_due.len() <= self.on.len());
+        debug_assert!(
+            self.checked_while_due
+                .keys()
+                .all(|branch| self.on.contains_key(branch))
+        );
     }
 }
 
@@ -5777,6 +5822,133 @@ mod tests {
     }
 
     #[test]
+    fn due_branches_waiting_for_a_slot_are_not_reprobed_every_poll() {
+        let count = 32usize;
+        let dirs: Vec<Dir> = (0..count)
+            .map(|i| Dir::parse(&format!("/tmp/due-wait-{i:02}")).unwrap())
+            .collect();
+        let repos: Vec<OsDir> = (0..count)
+            .map(|i| OsDir::parse(&format!("/tmp/due-wait-{i:02}/.git")).unwrap())
+            .collect();
+        let repo_of: HashMap<Dir, OsDir> =
+            dirs.iter().cloned().zip(repos.iter().cloned()).collect();
+        let branches: BTreeMap<Dir, said::Said> = dirs
+            .iter()
+            .enumerate()
+            .map(|(i, dir)| (dir.clone(), said::Said::new(format!("b{i:02}")).unwrap()))
+            .collect();
+        let now = Instant::now();
+        let mut locations = Locations::new(issue_rests());
+        locations.update(
+            branches.clone(),
+            |_| false,
+            now,
+            |dir| git::Common::Of(repo_of[dir].clone()),
+        );
+
+        let mut asked: HashMap<super::Branch, super::Ask> = locations
+            .on
+            .keys()
+            .map(|branch| {
+                let resting =
+                    super::Ask::Resting(answered(None, Ok(Answer::Stayed(None)), issue_rests()));
+                (branch.clone(), resting)
+            })
+            .collect();
+        let next = |_: &super::Branch, ask: &super::Ask| match ask {
+            super::Ask::Resting(_) => Some(now),
+            super::Ask::Asking(_) => None,
+        };
+
+        let mut lookups = 0usize;
+        for round in 0..(count / ASKS_AT_ONCE) {
+            let polls = locations.polls(branches.clone(), &asked, now, next, |dir| {
+                lookups += 1;
+                git::Common::Of(repo_of[dir].clone())
+            });
+            assert_eq!(polls.len(), count - round * ASKS_AT_ONCE);
+            for branch in polls.into_iter().take(ASKS_AT_ONCE) {
+                asked.insert(branch, super::Ask::Asking(None));
+            }
+        }
+        assert_eq!(lookups, count);
+
+        let first = (repos[0].clone(), branches[&dirs[0]].clone());
+        asked.insert(
+            first.clone(),
+            super::Ask::Resting(answered(None, Ok(Answer::Stayed(None)), issue_rests())),
+        );
+        let polls = locations.polls(branches, &asked, now, next, |dir| {
+            lookups += 1;
+            git::Common::Of(repo_of[dir].clone())
+        });
+        assert_eq!(polls, vec![first]);
+        assert_eq!(lookups, count + 1);
+    }
+
+    #[test]
+    fn due_branch_location_refreshes_after_ttl_even_when_sibling_worktree_joins() {
+        let old_repo = OsDir::parse("/tmp/ttl-old/.git").unwrap();
+        let new_repo = OsDir::parse("/tmp/ttl-new/.git").unwrap();
+        let dir_a = Dir::parse("/tmp/ttl-a").unwrap();
+        let dir_b = Dir::parse("/tmp/ttl-b").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let t0 = Instant::now();
+        let mut locations = Locations::new(issue_rests());
+
+        let only_a = BTreeMap::from([(dir_a.clone(), main.clone())]);
+        let mut probed = Vec::new();
+        locations.update(
+            only_a,
+            |_| true,
+            t0,
+            |dir| {
+                probed.push(dir.clone());
+                git::Common::Of(old_repo.clone())
+            },
+        );
+        assert_eq!(probed, vec![dir_a.clone()]);
+
+        let t1 = t0 + super::LOCATION_DUE_TTL / 2;
+        let both = BTreeMap::from([(dir_a.clone(), main.clone()), (dir_b.clone(), main.clone())]);
+        probed.clear();
+        locations.update(
+            both.clone(),
+            |_| true,
+            t1,
+            |dir| {
+                probed.push(dir.clone());
+                git::Common::Of(old_repo.clone())
+            },
+        );
+        assert_eq!(probed, vec![dir_b.clone()]);
+
+        let t2 = t0 + super::LOCATION_DUE_TTL;
+        probed.clear();
+        locations.update(
+            both,
+            |_| true,
+            t2,
+            |dir| {
+                probed.push(dir.clone());
+                if dir == &dir_a {
+                    git::Common::Of(new_repo.clone())
+                } else {
+                    git::Common::Of(old_repo.clone())
+                }
+            },
+        );
+        assert_eq!(probed, vec![dir_a.clone(), dir_b.clone()]);
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([
+                ((new_repo, main.clone()), vec![dir_a]),
+                ((old_repo, main), vec![dir_b]),
+            ])
+        );
+    }
+
+    #[test]
     fn located_refreshes_branch_changes_and_evicts_removed_directories() {
         let repo_a = OsDir::parse("/tmp/repo-a/.git").unwrap();
         let repo_b = OsDir::parse("/tmp/repo-b/.git").unwrap();
@@ -6564,7 +6736,7 @@ mod tests {
         let lookup = || {
             let repo = cache.get_or_load_at(&common, now, || {
                 loads.fetch_add(1, Ordering::SeqCst);
-                super::LocalRepository::Shared(expected.clone())
+                super::LocalRepository::Shared(Some(expected.clone()))
             });
             assert_eq!(repo.as_ref(), Some(&expected));
         };
@@ -6578,7 +6750,9 @@ mod tests {
             make_worktrees_sharing_repo(1, "https://github.com/acme/other.git");
         let name = RepositoryName::parse("github.com", "acme", "other").unwrap();
         assert_eq!(
-            cache.get_or_load_at(&other, now, || super::LocalRepository::Shared(name.clone())),
+            cache.get_or_load_at(&other, now, || {
+                super::LocalRepository::Shared(Some(name.clone()))
+            }),
             Some(name)
         );
         lookup();
@@ -6586,7 +6760,7 @@ mod tests {
         cache.retain(|_| false);
         let loaded = cache.get_or_load_at(&common, now, || {
             cache.retain(|_| false);
-            super::LocalRepository::Shared(expected.clone())
+            super::LocalRepository::Shared(Some(expected.clone()))
         });
         assert_eq!(loaded.as_ref(), Some(&expected));
         lookup();
@@ -6666,6 +6840,133 @@ mod tests {
         let other = RepositoryName::parse("github.com", "acme", "other").unwrap();
         assert_eq!(super::local_repository(&dirs[1]), Some(other));
         assert_eq!(super::local_repository_in(&common, &dirs[0]), None);
+    }
+
+    #[test]
+    fn repository_cache_caches_empty_and_non_github_repos_until_config_changes() {
+        let (_root, common, dirs) =
+            make_worktrees_sharing_repo(2, "https://github.com/acme/widget.git");
+        git::scratch(&dirs[0], &["remote", "remove", "origin"]).unwrap();
+
+        let cache = LocalRepositoryCache::new(Duration::from_secs(30), 8);
+        let lookups = AtomicUsize::new(0);
+        let lookup = |dir: &Dir, now| {
+            cache.get_or_load_at(&common, now, || {
+                lookups.fetch_add(1, Ordering::SeqCst);
+                super::uncached_local_repository(dir)
+            })
+        };
+        let t0 = Instant::now();
+        assert_eq!(lookup(&dirs[0], t0), None);
+        assert_eq!(lookup(&dirs[1], t0), None);
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+
+        let bump_config = |common: &OsDir| {
+            let config_path = common.as_path().join("config");
+            let next_mtime = ConfigStamp::read(common)
+                .unwrap()
+                .modified
+                .checked_add(Duration::from_secs(2))
+                .unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&config_path)
+                .unwrap()
+                .set_modified(next_mtime)
+                .unwrap();
+        };
+
+        git::scratch(
+            &dirs[0],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://ghe.example.com/acme/widget.git",
+            ],
+        )
+        .unwrap();
+        bump_config(&common);
+        assert_eq!(lookup(&dirs[0], t0), None);
+        assert_eq!(lookup(&dirs[1], t0), None);
+        assert_eq!(lookups.load(Ordering::SeqCst), 2);
+
+        git::scratch(
+            &dirs[0],
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/acme/widget.git",
+            ],
+        )
+        .unwrap();
+        bump_config(&common);
+        let expected = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+        assert_eq!(lookup(&dirs[0], t0), Some(expected));
+        assert_eq!(lookups.load(Ordering::SeqCst), 3);
+
+        let (cond_root, cond_common, cond_dirs) =
+            make_worktrees_sharing_repo(2, "https://github.com/acme/widget.git");
+        git::scratch(&cond_dirs[0], &["remote", "remove", "origin"]).unwrap();
+        let include = cond_root.path().join("branch-config");
+        fs::write(
+            &include,
+            "[remote \"origin\"]\nurl = https://github.com/acme/other.git\n",
+        )
+        .unwrap();
+        git::scratch(
+            &cond_dirs[0],
+            &[
+                "config",
+                "includeIf.onbranch:branch-1.path",
+                include.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let cond_lookups = AtomicUsize::new(0);
+        let cond_lookup = |dir: &Dir| {
+            cache.get_or_load_at(&cond_common, t0, || {
+                cond_lookups.fetch_add(1, Ordering::SeqCst);
+                super::uncached_local_repository(dir)
+            })
+        };
+        assert_eq!(cond_lookup(&cond_dirs[0]), None);
+        assert_eq!(cond_lookup(&cond_dirs[0]), None);
+        assert_eq!(cond_lookups.load(Ordering::SeqCst), 2);
+        let other = RepositoryName::parse("github.com", "acme", "other").unwrap();
+        assert_eq!(cond_lookup(&cond_dirs[1]), Some(other));
+
+        let (_wt_root, wt_common, wt_dirs) =
+            make_worktrees_sharing_repo(2, "https://github.com/acme/widget.git");
+        git::scratch(&wt_dirs[0], &["remote", "remove", "origin"]).unwrap();
+        git::scratch(
+            &wt_dirs[0],
+            &["config", "extensions.worktreeConfig", "true"],
+        )
+        .unwrap();
+        git::scratch(
+            &wt_dirs[1],
+            &[
+                "config",
+                "--worktree",
+                "remote.origin.url",
+                "https://github.com/acme/worktree-only.git",
+            ],
+        )
+        .unwrap();
+        let wt_lookups = AtomicUsize::new(0);
+        let wt_lookup = |dir: &Dir| {
+            cache.get_or_load_at(&wt_common, t0, || {
+                wt_lookups.fetch_add(1, Ordering::SeqCst);
+                super::uncached_local_repository(dir)
+            })
+        };
+        assert_eq!(wt_lookup(&wt_dirs[0]), None);
+        assert_eq!(wt_lookup(&wt_dirs[0]), None);
+        assert_eq!(wt_lookups.load(Ordering::SeqCst), 2);
+        let wt_only = RepositoryName::parse("github.com", "acme", "worktree-only").unwrap();
+        assert_eq!(wt_lookup(&wt_dirs[1]), Some(wt_only));
     }
 
     #[test]
