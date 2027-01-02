@@ -32,8 +32,8 @@ use luned::api::{
     SearchSessionsRequest, SendInputRequest, SetReviewHiddenRequest, ShowAutomationRequest,
     ShowAutomationResponse, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
     StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
-    UnwatchReviewRequest, UpdateAutomationRequest, UpdateMuxRequest, UpdateMuxResponse,
-    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
+    UnwatchReviewRequest, UpdateAutomationRequest, UpdateMuxRequest, WaitingRequest,
+    WatchReviewRequest, answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -361,11 +361,13 @@ impl Luned {
         self.ask(|daemon, patience| async move { daemon.builds(patience, request).await })
     }
 
-    pub fn update_mux(&mut self) -> Result<UpdateMuxResponse, String> {
+    pub fn update_mux(&mut self) -> Result<crate::update::MuxUpdated, String> {
         let request = UpdateMuxRequest {
             on: self.asked_on(),
         };
-        self.ask(|daemon, patience| async move { daemon.update_mux(patience, request).await })
+        let response =
+            self.ask(|daemon, patience| async move { daemon.update_mux(patience, request).await })?;
+        crate::update::MuxUpdated::parse(&response)
     }
 
     pub fn listening_ports(&mut self) -> Result<Vec<ListeningPort>, String> {

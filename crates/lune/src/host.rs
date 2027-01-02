@@ -42661,8 +42661,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             lune: PathBuf::from("/bin/lune"),
             worktree: Some(worktree),
             dir: PathBuf::from("/"),
-            luned: None,
-            mux: false,
+            services: update::RestartServices::None,
         };
         guarded.ask_to_quit(Some(restart.clone()), now.system);
         assert!(matches!(guarded.over, Some(Over::QuitConfirm(_))));

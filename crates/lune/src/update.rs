@@ -21,7 +21,7 @@ use lune_domain::projects::WorktreeId;
 use lune_protocol::copy::{CatalogEntry, UpdateState, format as copy_format};
 
 use crate::brief::BoxRoom;
-use crate::daemon;
+use crate::daemon::{self, PreUpdateMux};
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
@@ -825,12 +825,18 @@ pub fn said_of(item: &Item) -> Vec<String> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestartServices {
+    None,
+    Luned(Installed),
+    LunedAndMux(Installed),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Restart {
     pub lune: PathBuf,
     pub worktree: Option<WorktreeId>,
     pub dir: PathBuf,
-    pub luned: Option<Installed>,
-    pub mux: bool,
+    pub services: RestartServices,
 }
 
 impl Restart {
@@ -839,22 +845,40 @@ impl Restart {
         if !plan.has(Program::Lune) {
             return None;
         }
+        if plan.has(Program::Mux) {
+            assert!(
+                plan.has(Program::Luned),
+                "a restart plan with lune-mux always includes luned"
+            );
+        }
         let lune = plan.installed(Program::Lune)?.path.clone();
-        let luned = if plan.has(Program::Luned) {
-            Some(plan.installed(Program::Luned)?.clone())
+        assert!(
+            !lune.as_os_str().is_empty(),
+            "installed lune path is not empty"
+        );
+        let services = if plan.has(Program::Luned) {
+            let installed = plan.installed(Program::Luned)?.clone();
+            if plan.has(Program::Mux) {
+                RestartServices::LunedAndMux(installed)
+            } else {
+                RestartServices::Luned(installed)
+            }
         } else {
-            None
+            RestartServices::None
         };
         Some(Restart {
             lune,
             worktree,
             dir,
-            luned,
-            mux: plan.has(Program::Mux),
+            services,
         })
     }
 
     pub fn exec(self, folder: &Path) -> io::Error {
+        assert!(
+            !folder.as_os_str().is_empty(),
+            "daemon folder path is not empty"
+        );
         let dir = self
             .worktree
             .and_then(|worktree| worktrees::folder_of(folder, worktree).ok())
@@ -865,7 +889,7 @@ impl Restart {
             &dir,
             || tasks.block_on(daemon::update_mux(folder)),
             |installed| tasks.block_on(daemon::update_luned(folder, installed)),
-            || Luned::at(folder, &Machine::Local, daemon::ASKING)?.update_mux(),
+            || tasks.block_on(daemon::start_and_update_mux(folder)),
             |lune, dir| {
                 log::say(&format!(
                     "lune starts again from {} in {}",
@@ -880,36 +904,49 @@ impl Restart {
     fn exec_with(
         &self,
         dir: &Path,
-        update_mux_before: impl FnOnce() -> Result<Option<UpdateMuxResponse>, String>,
+        update_mux_before: impl FnOnce() -> Result<PreUpdateMux, String>,
         update_luned: impl FnOnce(&Installed) -> Result<String, String>,
-        update_mux_after: impl FnOnce() -> Result<UpdateMuxResponse, String>,
+        update_mux_after: impl FnOnce() -> Result<Option<MuxUpdated>, String>,
         exec_lune: impl FnOnce(&Path, &Path) -> io::Error,
     ) -> io::Error {
-        let mux_before = if self.mux {
-            match update_mux_before() {
-                Ok(Some(updated)) => match mux_said(&updated) {
-                    Ok(said) => {
-                        eprintln!("lune: {said}");
+        assert!(
+            !self.lune.as_os_str().is_empty(),
+            "restart lune path is not empty"
+        );
+        assert!(
+            !dir.as_os_str().is_empty(),
+            "restart working dir is not empty"
+        );
+        match &self.services {
+            RestartServices::None => {}
+            RestartServices::Luned(installed) => match update_luned(installed) {
+                Ok(said) => eprintln!("lune: {said}"),
+                Err(why) => return io::Error::other(why),
+            },
+            RestartServices::LunedAndMux(installed) => {
+                let stopped_before = match update_mux_before() {
+                    Ok(PreUpdateMux::Updated(updated)) if updated.was_stopped() => {
+                        eprintln!("lune: {}", updated.said());
                         true
                     }
+                    Ok(
+                        PreUpdateMux::Updated(_)
+                        | PreUpdateMux::NotRunning
+                        | PreUpdateMux::Unimplemented,
+                    ) => false,
                     Err(why) => return io::Error::other(why),
-                },
-                Ok(None) => false,
-                Err(why) => return io::Error::other(why),
-            }
-        } else {
-            false
-        };
-        if let Some(installed) = &self.luned {
-            match update_luned(installed) {
-                Ok(said) => eprintln!("lune: {said}"),
-                Err(why) => return io::Error::other(why),
-            }
-        }
-        if self.mux && !mux_before && self.luned.is_none() {
-            match update_mux_after().and_then(|updated| mux_said(&updated)) {
-                Ok(said) => eprintln!("lune: {said}"),
-                Err(why) => return io::Error::other(why),
+                };
+                match update_luned(installed) {
+                    Ok(said) => eprintln!("lune: {said}"),
+                    Err(why) => return io::Error::other(why),
+                }
+                if !stopped_before {
+                    match update_mux_after() {
+                        Ok(Some(updated)) => eprintln!("lune: {}", updated.said()),
+                        Ok(None) => {}
+                        Err(why) => return io::Error::other(why),
+                    }
+                }
             }
         }
         exec_lune(&self.lune, dir)
@@ -946,11 +983,39 @@ pub fn perform(folder: &Path, on: &Machine, plan: Plan, events: &Events) -> Resu
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum LocalUpdate<'a> {
+    Luned(&'a Installed),
+    Mux,
+    LunedAndMux(&'a Installed),
+}
+
+impl<'a> LocalUpdate<'a> {
+    fn of(plan: &'a Plan) -> Result<LocalUpdate<'a>, String> {
+        assert!(
+            !plan.has(Program::Lune),
+            "this lune restarts itself as it ends"
+        );
+        assert!(
+            plan.has(Program::Luned) || plan.has(Program::Mux),
+            "local update plan updates at least one service"
+        );
+        if plan.has(Program::Luned) {
+            let installed = plan
+                .installed(Program::Luned)
+                .ok_or_else(|| "no luned is installed".to_owned())?;
+            if plan.has(Program::Mux) {
+                Ok(LocalUpdate::LunedAndMux(installed))
+            } else {
+                Ok(LocalUpdate::Luned(installed))
+            }
+        } else {
+            Ok(LocalUpdate::Mux)
+        }
+    }
+}
+
 fn updated(folder: &Path, on: &Machine, plan: &Plan) -> Result<String, String> {
-    assert!(
-        !(on.destination().is_none() && plan.has(Program::Lune)),
-        "this lune restarts itself as it ends"
-    );
     if let Some(destination) = on.destination() {
         let mut ssh = Command::new("ssh");
         ssh.args(remote_args(plan, destination));
@@ -963,9 +1028,10 @@ fn updated(folder: &Path, on: &Machine, plan: &Plan) -> Result<String, String> {
         let said = said.trim();
         return Ok(format!("{destination}: {said}"));
     }
+    let local = LocalUpdate::of(plan)?;
     let tasks = luned::tasks::shared();
     updated_local_with(
-        plan,
+        local,
         || tasks.block_on(daemon::update_mux(folder)),
         |installed| tasks.block_on(daemon::update_luned(folder, installed)),
         || tasks.block_on(daemon::current(folder)).map(|_| ()),
@@ -975,71 +1041,135 @@ fn updated(folder: &Path, on: &Machine, plan: &Plan) -> Result<String, String> {
 }
 
 fn updated_local_with(
-    plan: &Plan,
-    update_mux_before: impl FnOnce() -> Result<Option<UpdateMuxResponse>, String>,
+    local: LocalUpdate<'_>,
+    update_mux_before: impl FnOnce() -> Result<PreUpdateMux, String>,
     update_luned: impl FnOnce(&Installed) -> Result<String, String>,
     start_luned: impl FnOnce() -> Result<(), String>,
     not_installed: impl FnOnce(Build) -> Option<String>,
-    update_mux_after: impl FnOnce() -> Result<UpdateMuxResponse, String>,
+    update_mux_after: impl FnOnce() -> Result<MuxUpdated, String>,
 ) -> Result<String, String> {
-    let installed = if plan.has(Program::Luned) {
-        Some(
-            plan.installed(Program::Luned)
-                .ok_or_else(|| "no luned is installed".to_owned())?,
-        )
-    } else {
-        None
-    };
-    let mut said = Vec::new();
-    let mux_before = if installed.is_some() && plan.has(Program::Mux) {
-        update_mux_before()?
-            .map(|updated| mux_said(&updated))
-            .transpose()?
-    } else {
-        None
-    };
-    if let Some(installed) = installed {
-        said.push(update_luned(installed)?);
-        start_luned()?;
-        if let Some(why) = not_installed(installed.build) {
-            said.push(why);
+    let mut said = Vec::with_capacity(3);
+    match local {
+        LocalUpdate::Luned(installed) => {
+            said.push(update_luned(installed)?);
+            start_luned()?;
+            if let Some(why) = not_installed(installed.build) {
+                said.push(why);
+            }
+            assert!(matches!(said.len(), 1 | 2));
         }
-    }
-    if plan.has(Program::Mux) {
-        if let Some(line) = mux_before {
-            said.push(line);
-        } else {
+        LocalUpdate::Mux => {
             let updated = update_mux_after()?;
-            said.push(mux_said(&updated)?);
+            said.push(updated.said());
+            assert_eq!(said.len(), 1);
+        }
+        LocalUpdate::LunedAndMux(installed) => {
+            let stopped_before = match update_mux_before()? {
+                PreUpdateMux::Updated(updated) if updated.was_stopped() => Some(updated),
+                PreUpdateMux::Updated(_)
+                | PreUpdateMux::NotRunning
+                | PreUpdateMux::Unimplemented => None,
+            };
+            said.push(update_luned(installed)?);
+            start_luned()?;
+            if let Some(why) = not_installed(installed.build) {
+                said.push(why);
+            }
+            let mux = match stopped_before {
+                Some(updated) => updated,
+                None => update_mux_after()?,
+            };
+            said.push(mux.said());
+            assert!(said.len() >= 2);
+            assert!(said.len() <= 3);
         }
     }
     Ok(said.join("; "))
 }
 
-pub fn mux_said(updated: &UpdateMuxResponse) -> Result<String, String> {
-    let to = &updated.to;
-    match &updated.did {
-        Some(Did::Stopped(stopped)) => {
-            let from = stopped
-                .from
-                .as_ref()
-                .map_or_else(String::new, |from| format!("{from} → "));
-            Ok(format!(
-                "{} ({from}{to})",
-                copy_format(CatalogEntry::Update(UpdateState::TerminalsUpdated)).summary()
-            ))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MuxUpdated {
+    Stopped { from: Option<String>, to: String },
+    Kept { to: String },
+    NoneRan { to: String },
+}
+
+impl MuxUpdated {
+    pub fn parse(updated: &UpdateMuxResponse) -> Result<MuxUpdated, String> {
+        let to = updated.to.trim();
+        if to.is_empty() {
+            luned::log::say("luned gave no target build for lune-mux update");
+            return Err(
+                copy_format(CatalogEntry::Update(UpdateState::TerminalsStatusUnknown)).render(),
+            );
         }
-        Some(Did::Kept(())) => Ok(format!(
-            "{} ({to})",
-            copy_format(CatalogEntry::Update(UpdateState::TerminalsUpToDate)).summary()
-        )),
-        Some(Did::NoneRan(())) => Ok(format!(
-            "{} ({to})",
-            copy_format(CatalogEntry::Update(UpdateState::TerminalsNotRunning)).summary()
-        )),
-        None => {
-            luned::log::say(&format!("luned said not what it did to lune-mux {to}"));
-            Err(copy_format(CatalogEntry::Update(UpdateState::TerminalsStatusUnknown)).render())
+        let to = to.to_owned();
+        match &updated.did {
+            Some(Did::Stopped(stopped)) => {
+                let from = stopped
+                    .from
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|from| !from.is_empty())
+                    .map(str::to_owned);
+                Ok(MuxUpdated::Stopped { from, to })
+            }
+            Some(Did::Kept(())) => Ok(MuxUpdated::Kept { to }),
+            Some(Did::NoneRan(())) => Ok(MuxUpdated::NoneRan { to }),
+            None => {
+                luned::log::say(&format!("luned said not what it did to lune-mux {to}"));
+                Err(copy_format(CatalogEntry::Update(UpdateState::TerminalsStatusUnknown)).render())
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn was_stopped(&self) -> bool {
+        matches!(self, MuxUpdated::Stopped { .. })
+    }
+
+    #[must_use]
+    pub fn said(&self) -> String {
+        match self {
+            MuxUpdated::Stopped { from, to } => {
+                assert!(
+                    !to.trim().is_empty(),
+                    "parsed mux target build is not empty"
+                );
+                if let Some(from) = from {
+                    assert!(
+                        !from.trim().is_empty(),
+                        "parsed mux source build is not empty"
+                    );
+                }
+                let from = from
+                    .as_deref()
+                    .map_or_else(String::new, |from| format!("{from} → "));
+                format!(
+                    "{} ({from}{to})",
+                    copy_format(CatalogEntry::Update(UpdateState::TerminalsUpdated)).summary()
+                )
+            }
+            MuxUpdated::Kept { to } => {
+                assert!(
+                    !to.trim().is_empty(),
+                    "parsed mux target build is not empty"
+                );
+                format!(
+                    "{} ({to})",
+                    copy_format(CatalogEntry::Update(UpdateState::TerminalsUpToDate)).summary()
+                )
+            }
+            MuxUpdated::NoneRan { to } => {
+                assert!(
+                    !to.trim().is_empty(),
+                    "parsed mux target build is not empty"
+                );
+                format!(
+                    "{} ({to})",
+                    copy_format(CatalogEntry::Update(UpdateState::TerminalsNotRunning)).summary()
+                )
+            }
         }
     }
 }
@@ -1358,11 +1488,10 @@ mod tests {
                 lune: PathBuf::from("/profile/bin/x"),
                 worktree: None,
                 dir: PathBuf::from("/work"),
-                luned: Some(Installed {
+                services: RestartServices::LunedAndMux(Installed {
                     build: build("0.3.0+2"),
                     path: PathBuf::from("/profile/bin/x"),
                 }),
-                mux: true,
             }
         );
     }
@@ -1881,10 +2010,62 @@ mod tests {
     }
 
     #[test]
+    fn mux_updated_parse_validates_target_build_and_did_variant() {
+        use luned::api::update_mux_response::Stopped;
+
+        let stopped = MuxUpdated::parse(&UpdateMuxResponse {
+            to: "0.3.0+2".to_owned(),
+            did: Some(Did::Stopped(Stopped {
+                from: Some("0.3.0+1".to_owned()),
+                pid: 42,
+            })),
+        })
+        .unwrap();
+        assert!(stopped.was_stopped());
+        assert!(stopped.said().contains("0.3.0+1 → 0.3.0+2"));
+
+        let blank_from = MuxUpdated::parse(&UpdateMuxResponse {
+            to: "0.3.0+2".to_owned(),
+            did: Some(Did::Stopped(Stopped {
+                from: Some("   ".to_owned()),
+                pid: 42,
+            })),
+        })
+        .unwrap();
+        assert_eq!(
+            blank_from,
+            MuxUpdated::Stopped {
+                from: None,
+                to: "0.3.0+2".to_owned()
+            }
+        );
+
+        let kept = MuxUpdated::parse(&UpdateMuxResponse {
+            to: "0.3.0+2".to_owned(),
+            did: Some(Did::Kept(())),
+        })
+        .unwrap();
+        assert!(!kept.was_stopped());
+
+        assert!(
+            MuxUpdated::parse(&UpdateMuxResponse {
+                to: "0.3.0+2".to_owned(),
+                did: None,
+            })
+            .is_err()
+        );
+        assert!(
+            MuxUpdated::parse(&UpdateMuxResponse {
+                to: String::new(),
+                did: Some(Did::Kept(())),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
     fn local_tui_combined_update_updates_mux_before_stopping_luned_and_captures_snapshots() {
         use std::cell::RefCell;
-
-        use luned::api::update_mux_response::Stopped;
 
         struct MockDaemon {
             events: Vec<&'static str>,
@@ -1901,6 +2082,7 @@ mod tests {
         let plan = here("0.3.0+2", &behind).plan(Program::Luned).unwrap();
         assert!(plan.has(Program::Luned));
         assert!(plan.has(Program::Mux));
+        let local = LocalUpdate::of(&plan).unwrap();
 
         let state = RefCell::new(MockDaemon {
             events: Vec::new(),
@@ -1910,15 +2092,15 @@ mod tests {
         });
 
         let summary = updated_local_with(
-            &plan,
+            local,
             || {
                 let mut state = state.borrow_mut();
                 state.events.push("update_mux(old)");
                 state.snapshots = state.live_terminals.clone();
                 let from = state.mux_running.take().map(str::to_owned);
-                Ok(Some(UpdateMuxResponse {
+                Ok(PreUpdateMux::Updated(MuxUpdated::Stopped {
+                    from,
                     to: "0.3.0+2".to_owned(),
-                    did: Some(Did::Stopped(Stopped { from, pid: 42 })),
                 }))
             },
             |_| {
@@ -1936,10 +2118,7 @@ mod tests {
             || {
                 let mut state = state.borrow_mut();
                 state.events.push("update_mux(new)");
-                Ok(UpdateMuxResponse {
-                    to: "0.3.0+2".to_owned(),
-                    did: Some(Did::NoneRan(())),
-                })
+                unreachable!("must not run fallback when old luned stopped mux")
             },
         )
         .unwrap();
@@ -1956,7 +2135,7 @@ mod tests {
     }
 
     #[test]
-    fn local_tui_combined_update_falls_back_when_no_luned_ran_before_restart() {
+    fn local_tui_combined_update_falls_back_when_old_luned_absent_or_kept() {
         use std::cell::RefCell;
 
         let behind = said(
@@ -1965,13 +2144,13 @@ mod tests {
             "0.3.0+2",
         );
         let plan = here("0.3.0+2", &behind).plan(Program::Luned).unwrap();
-        let events = RefCell::new(Vec::new());
 
+        let events = RefCell::new(Vec::new());
         let summary = updated_local_with(
-            &plan,
+            LocalUpdate::of(&plan).unwrap(),
             || {
-                events.borrow_mut().push("update_mux(old):none");
-                Ok(None)
+                events.borrow_mut().push("update_mux(old):absent");
+                Ok(PreUpdateMux::NotRunning)
             },
             |_| {
                 events.borrow_mut().push("stop_luned");
@@ -1984,31 +2163,65 @@ mod tests {
             |_| None,
             || {
                 events.borrow_mut().push("update_mux(new)");
-                Ok(UpdateMuxResponse {
+                Ok(MuxUpdated::NoneRan {
                     to: "0.3.0+2".to_owned(),
-                    did: Some(Did::NoneRan(())),
                 })
             },
         )
         .unwrap();
-
         assert_eq!(
             events.into_inner(),
             vec![
-                "update_mux(old):none",
+                "update_mux(old):absent",
                 "stop_luned",
                 "start_luned",
                 "update_mux(new)"
             ]
         );
         assert!(summary.contains("0.3.0+2"), "{summary}");
+
+        let events = RefCell::new(Vec::new());
+        let summary = updated_local_with(
+            LocalUpdate::of(&plan).unwrap(),
+            || {
+                events.borrow_mut().push("update_mux(old):kept");
+                Ok(PreUpdateMux::Updated(MuxUpdated::Kept {
+                    to: "0.3.0+1".to_owned(),
+                }))
+            },
+            |_| {
+                events.borrow_mut().push("stop_luned");
+                Ok("luned 0.3.0+1 → 0.3.0+2".to_owned())
+            },
+            || {
+                events.borrow_mut().push("start_luned");
+                Ok(())
+            },
+            |_| None,
+            || {
+                events.borrow_mut().push("update_mux(new)");
+                Ok(MuxUpdated::Stopped {
+                    from: Some("0.3.0+1".to_owned()),
+                    to: "0.3.0+2".to_owned(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "update_mux(old):kept",
+                "stop_luned",
+                "start_luned",
+                "update_mux(new)"
+            ]
+        );
+        assert!(summary.contains("0.3.0+1 → 0.3.0+2"), "{summary}");
     }
 
     #[test]
-    fn restart_exec_runs_update_mux_before_update_luned_and_aborts_on_failure() {
+    fn restart_exec_runs_update_mux_before_update_luned_falls_back_and_aborts_on_failure() {
         use std::cell::RefCell;
-
-        use luned::api::update_mux_response::Stopped;
 
         let all_old = said(
             ("0.3.0+1", "0.3.0+2"),
@@ -2017,8 +2230,7 @@ mod tests {
         );
         let plan = here("0.3.0+1", &all_old).plan(Program::Lune).unwrap();
         let restart = Restart::of(&plan, None, PathBuf::from("/work")).unwrap();
-        assert!(restart.mux);
-        assert!(restart.luned.is_some());
+        assert!(matches!(restart.services, RestartServices::LunedAndMux(_)));
 
         let events = RefCell::new(Vec::new());
         let exec_called = RefCell::new(false);
@@ -2026,22 +2238,16 @@ mod tests {
             Path::new("/work"),
             || {
                 events.borrow_mut().push("update_mux(old)");
-                Ok(Some(UpdateMuxResponse {
+                Ok(PreUpdateMux::Updated(MuxUpdated::Stopped {
+                    from: Some("0.3.0+1".to_owned()),
                     to: "0.3.0+2".to_owned(),
-                    did: Some(Did::Stopped(Stopped {
-                        from: Some("0.3.0+1".to_owned()),
-                        pid: 42,
-                    })),
                 }))
             },
             |_| {
                 events.borrow_mut().push("stop_luned");
                 Ok("luned 0.3.0+1 → 0.3.0+2".to_owned())
             },
-            || {
-                events.borrow_mut().push("update_mux(new)");
-                unreachable!("must not run fallback when old luned updated mux")
-            },
+            || unreachable!("must not run fallback when old luned stopped mux"),
             |_, _| {
                 *exec_called.borrow_mut() = true;
                 events.borrow_mut().push("exec");
@@ -2060,13 +2266,86 @@ mod tests {
         let error = restart.exec_with(
             Path::new("/work"),
             || {
-                events.borrow_mut().push("update_mux(old)");
-                Ok(Some(UpdateMuxResponse {
+                events.borrow_mut().push("update_mux(old):unimplemented");
+                Ok(PreUpdateMux::Unimplemented)
+            },
+            |_| {
+                events.borrow_mut().push("stop_luned");
+                Ok("luned 0.3.0+1 → 0.3.0+2".to_owned())
+            },
+            || {
+                events.borrow_mut().push("update_mux(new)");
+                Ok(Some(MuxUpdated::Stopped {
+                    from: Some("0.3.0+1".to_owned()),
                     to: "0.3.0+2".to_owned(),
-                    did: Some(Did::Stopped(Stopped {
-                        from: Some("0.3.0+1".to_owned()),
-                        pid: 42,
-                    })),
+                }))
+            },
+            |_, _| {
+                *exec_called.borrow_mut() = true;
+                events.borrow_mut().push("exec");
+                io::Error::other("exec sentinel")
+            },
+        );
+        assert_eq!(error.to_string(), "exec sentinel");
+        assert!(*exec_called.borrow());
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "update_mux(old):unimplemented",
+                "stop_luned",
+                "update_mux(new)",
+                "exec"
+            ]
+        );
+
+        let events = RefCell::new(Vec::new());
+        let exec_called = RefCell::new(false);
+        let error = restart.exec_with(
+            Path::new("/work"),
+            || {
+                events.borrow_mut().push("update_mux(old):kept");
+                Ok(PreUpdateMux::Updated(MuxUpdated::Kept {
+                    to: "0.3.0+1".to_owned(),
+                }))
+            },
+            |_| {
+                events.borrow_mut().push("stop_luned");
+                Ok("luned 0.3.0+1 → 0.3.0+2".to_owned())
+            },
+            || {
+                events.borrow_mut().push("update_mux(new)");
+                Ok(Some(MuxUpdated::Stopped {
+                    from: Some("0.3.0+1".to_owned()),
+                    to: "0.3.0+2".to_owned(),
+                }))
+            },
+            |_, _| {
+                *exec_called.borrow_mut() = true;
+                events.borrow_mut().push("exec");
+                io::Error::other("exec sentinel")
+            },
+        );
+        assert_eq!(error.to_string(), "exec sentinel");
+        assert!(*exec_called.borrow());
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "update_mux(old):kept",
+                "stop_luned",
+                "update_mux(new)",
+                "exec"
+            ]
+        );
+
+        let events = RefCell::new(Vec::new());
+        let exec_called = RefCell::new(false);
+        let error = restart.exec_with(
+            Path::new("/work"),
+            || {
+                events.borrow_mut().push("update_mux(old)");
+                Ok(PreUpdateMux::Updated(MuxUpdated::Stopped {
+                    from: Some("0.3.0+1".to_owned()),
+                    to: "0.3.0+2".to_owned(),
                 }))
             },
             |_| {
@@ -2107,5 +2386,37 @@ mod tests {
         assert_eq!(error.to_string(), "mux update refused");
         assert!(!*exec_called.borrow());
         assert_eq!(events.into_inner(), vec!["update_mux(old):err"]);
+
+        let events = RefCell::new(Vec::new());
+        let exec_called = RefCell::new(false);
+        let error = restart.exec_with(
+            Path::new("/work"),
+            || {
+                events.borrow_mut().push("update_mux(old):absent");
+                Ok(PreUpdateMux::NotRunning)
+            },
+            |_| {
+                events.borrow_mut().push("stop_luned");
+                Ok("luned 0.3.0+1 → 0.3.0+2".to_owned())
+            },
+            || {
+                events.borrow_mut().push("update_mux(new):err");
+                Err("new luned failed to update mux".to_owned())
+            },
+            |_, _| {
+                *exec_called.borrow_mut() = true;
+                io::Error::other("exec must not be called")
+            },
+        );
+        assert_eq!(error.to_string(), "new luned failed to update mux");
+        assert!(!*exec_called.borrow());
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "update_mux(old):absent",
+                "stop_luned",
+                "update_mux(new):err"
+            ]
+        );
     }
 }

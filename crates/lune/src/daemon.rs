@@ -16,9 +16,7 @@ use std::time::{Duration, Instant};
 
 use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use lune_protocol::said::Said;
-use luned::api::{
-    BuildsRequest, BuildsResponse, InfoResponse, UpdateMuxRequest, UpdateMuxResponse,
-};
+use luned::api::{BuildsRequest, BuildsResponse, InfoResponse, UpdateMuxRequest};
 use luned::builds::Installed;
 use luned::folder::{self, ANOTHER_RUNS, Claimed, Folder, LOCK, LOG, SOCKET};
 use luned::release::{self, Build, Side};
@@ -30,6 +28,7 @@ use luned::{
 use rustix::process::{Pid, Signal};
 
 use crate::commands::causes;
+use crate::update::MuxUpdated;
 
 pub const ASKING: Answer = Answer::of(Duration::from_secs(30));
 
@@ -273,10 +272,43 @@ pub async fn builds(path: &Path) -> Result<Option<BuildsResponse>, String> {
     }
 }
 
-pub async fn update_mux(path: &Path) -> Result<Option<UpdateMuxResponse>, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreUpdateMux {
+    Updated(MuxUpdated),
+    NotRunning,
+    Unimplemented,
+}
+
+fn classify_update_mux_status(
+    status: &tonic::Status,
+    wait: Duration,
+) -> Result<PreUpdateMux, String> {
+    assert!(!wait.is_zero(), "update_mux waits a positive duration");
+    assert_ne!(status.code(), tonic::Code::Ok);
+    match status.code() {
+        tonic::Code::Unimplemented => Ok(PreUpdateMux::Unimplemented),
+        tonic::Code::DeadlineExceeded => Err(format_daemon_error(
+            ServiceState::TimedOut {
+                secs: wait.as_secs(),
+            },
+            &causes(status),
+        )),
+        tonic::Code::Unavailable => Err(format_daemon_error(
+            ServiceState::Unreachable,
+            &causes(status),
+        )),
+        _ => Err(luned::Unasked::Asked(status.clone()).said(None)),
+    }
+}
+
+pub async fn update_mux(path: &Path) -> Result<PreUpdateMux, String> {
+    assert!(
+        !path.as_os_str().is_empty(),
+        "daemon folder path is not empty"
+    );
     let refused = |refusal: folder::Refusal| refusal.to_string();
     let Some(folder) = folder::open(path).map_err(refused)? else {
-        return Ok(None);
+        return Ok(PreUpdateMux::NotRunning);
     };
     let mut daemon = match luned::connect(&folder, ASKING).await {
         Ok(daemon) => daemon,
@@ -285,10 +317,11 @@ pub async fn update_mux(path: &Path) -> Result<Option<UpdateMuxResponse>, String
                 let diagnostic = format!("{}: {}", folder.socket().display(), causes(&error));
                 return Err(format_daemon_error(ServiceState::Unreachable, &diagnostic));
             }
-            return Ok(None);
+            return Ok(PreUpdateMux::NotRunning);
         }
     };
     let wait = ASKING.waits();
+    assert!(!wait.is_zero(), "update_mux waits a positive duration");
     let asked = tokio::time::timeout(wait, daemon.update_mux(UpdateMuxRequest::default())).await;
     let answered = asked.map_err(|_| {
         format_daemon_error(
@@ -299,12 +332,41 @@ pub async fn update_mux(path: &Path) -> Result<Option<UpdateMuxResponse>, String
         )
     })?;
     match answered {
-        Ok(said) => Ok(Some(said.into_inner())),
-        Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
-        Err(status) => Err(format_daemon_error(
-            ServiceState::Unreachable,
-            &causes(&status),
-        )),
+        Ok(said) => MuxUpdated::parse(&said.into_inner()).map(PreUpdateMux::Updated),
+        Err(status) => classify_update_mux_status(&status, wait),
+    }
+}
+
+pub async fn start_and_update_mux(path: &Path) -> Result<Option<MuxUpdated>, String> {
+    assert!(
+        !path.as_os_str().is_empty(),
+        "daemon folder path is not empty"
+    );
+    match current(path).await {
+        Ok(current) => {
+            let response = current
+                .daemon
+                .update_mux(ASKING, UpdateMuxRequest::default())
+                .await
+                .map_err(|error| error.said(None))?;
+            MuxUpdated::parse(&response).map(Some)
+        }
+        Err(why) => {
+            let ahead = match info(path).await {
+                Ok(info) => matches!(
+                    release::of(&info.version, info.built, info.protocol, info.protocol_min),
+                    release::Of::Incompatible(incompatible) if incompatible.side() == Side::Ahead
+                ),
+                Err(_) => false,
+            };
+            if !ahead {
+                return Err(why);
+            }
+            match update_mux(path).await? {
+                PreUpdateMux::Updated(updated) => Ok(Some(updated)),
+                PreUpdateMux::NotRunning | PreUpdateMux::Unimplemented => Ok(None),
+            }
+        }
     }
 }
 
@@ -1055,16 +1117,77 @@ mod tests {
     }
 
     #[test]
-    fn update_mux_returns_none_when_no_daemon_runs() {
+    fn update_mux_returns_not_running_when_no_daemon_runs() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let missing = tempfile::tempdir().unwrap();
         let path = missing.path().join("absent");
         let tasks = luned::tasks::shared();
-        assert_eq!(tasks.block_on(update_mux(&path)), Ok(None));
+        assert_eq!(
+            tasks.block_on(update_mux(&path)),
+            Ok(PreUpdateMux::NotRunning)
+        );
 
         let empty = tempfile::tempdir().unwrap();
         std::fs::set_permissions(empty.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(tasks.block_on(update_mux(empty.path())), Ok(None));
+        assert_eq!(
+            tasks.block_on(update_mux(empty.path())),
+            Ok(PreUpdateMux::NotRunning)
+        );
+    }
+
+    #[test]
+    fn update_mux_reports_unreachable_when_lock_is_held_without_socket() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = File::create(dir.path().join(LOCK)).unwrap();
+        lock.try_lock().unwrap();
+        let tasks = luned::tasks::shared();
+        let error = tasks.block_on(update_mux(dir.path())).unwrap_err();
+        let expected = copy_format(CatalogEntry::Service(ServiceState::Unreachable));
+        assert!(error.contains(expected.summary()), "{error}");
+    }
+
+    #[test]
+    fn classify_update_mux_status_preserves_daemon_errors_and_timeouts() {
+        let wait = Duration::from_secs(30);
+        assert_eq!(
+            classify_update_mux_status(&tonic::Status::unimplemented("old"), wait),
+            Ok(PreUpdateMux::Unimplemented)
+        );
+
+        let precondition = classify_update_mux_status(
+            &tonic::Status::failed_precondition(
+                "no lune-mux on luned's PATH says its build, so none is there to update to",
+            ),
+            wait,
+        )
+        .unwrap_err();
+        assert!(
+            precondition.contains("no lune-mux on luned's PATH"),
+            "{precondition}"
+        );
+
+        let internal = classify_update_mux_status(
+            &tonic::Status::internal("lune-mux (pid 42) is not stopped: EPERM"),
+            wait,
+        )
+        .unwrap_err();
+        assert!(internal.contains("lune-mux (pid 42)"), "{internal}");
+
+        let timed_out = classify_update_mux_status(
+            &tonic::Status::deadline_exceeded("did not answer in 30s"),
+            wait,
+        )
+        .unwrap_err();
+        assert!(timed_out.contains("30s"), "{timed_out}");
+
+        let unavailable =
+            classify_update_mux_status(&tonic::Status::unavailable("transport closed"), wait)
+                .unwrap_err();
+        let expected = copy_format(CatalogEntry::Service(ServiceState::Unreachable));
+        assert!(unavailable.contains(expected.summary()), "{unavailable}");
     }
 }
