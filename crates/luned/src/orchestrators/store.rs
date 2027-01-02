@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,62 +50,171 @@ impl BriefState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OmittedEvents {
+    count: NonZeroU32,
+    since: SystemTime,
+}
+
+impl OmittedEvents {
+    #[must_use]
+    pub const fn new(count: NonZeroU32, since: SystemTime) -> OmittedEvents {
+        OmittedEvents { count, since }
+    }
+
+    #[must_use]
+    pub const fn count(self) -> NonZeroU32 {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn since(self) -> SystemTime {
+        self.since
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingDetail {
+    FlowPaused {
+        worktree: Option<String>,
+        pr: Option<String>,
+        reason: Option<String>,
+    },
+    FlowLanded {
+        worktree: Option<String>,
+        pr: Option<String>,
+    },
+    FlowDone {
+        worktree: Option<String>,
+        pr: Option<String>,
+    },
+    FlowAborted {
+        worktree: Option<String>,
+        pr: Option<String>,
+    },
+    ChecksFailing {
+        worktree: Option<String>,
+        pr: Option<String>,
+    },
+    NeedsYouDone {
+        need: Option<String>,
+        what: Option<String>,
+    },
+    PrCommented {
+        author: Option<String>,
+        link: Option<String>,
+        pr: Option<String>,
+    },
+    PrReviewed {
+        author: Option<String>,
+        link: Option<String>,
+        pr: Option<String>,
+    },
+}
+
+impl PendingDetail {
+    #[must_use]
+    pub const fn kind(&self) -> Kind {
+        match self {
+            PendingDetail::FlowPaused { .. } => Kind::FlowPaused,
+            PendingDetail::FlowLanded { .. } => Kind::FlowLanded,
+            PendingDetail::FlowDone { .. } => Kind::FlowDone,
+            PendingDetail::FlowAborted { .. } => Kind::FlowAborted,
+            PendingDetail::ChecksFailing { .. } => Kind::ChecksFailing,
+            PendingDetail::NeedsYouDone { .. } => Kind::NeedsYouDone,
+            PendingDetail::PrCommented { .. } => Kind::PrCommented,
+            PendingDetail::PrReviewed { .. } => Kind::PrReviewed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingEvent {
     pub at: SystemTime,
-    pub kind: Kind,
     pub project: Option<String>,
-    pub worktree: Option<String>,
-    pub pr: Option<String>,
-    pub author: Option<String>,
-    pub link: Option<String>,
-    pub reason: Option<String>,
-    pub need: Option<String>,
-    pub what: Option<String>,
+    pub detail: PendingDetail,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingEvents {
-    pub events: Vec<PendingEvent>,
-    pub omitted: u32,
-    pub omitted_since: Option<SystemTime>,
+    events: Vec<PendingEvent>,
+    omitted: Option<OmittedEvents>,
 }
 
 impl PendingEvents {
+    pub fn from_parts(
+        events: Vec<PendingEvent>,
+        omitted: Option<OmittedEvents>,
+    ) -> Result<PendingEvents, String> {
+        if events.len() > PENDING_EVENTS_MAX {
+            return Err(format!(
+                "holds {} pending events, over {PENDING_EVENTS_MAX}",
+                events.len()
+            ));
+        }
+        if omitted.is_some() && events.len() != PENDING_EVENTS_MAX {
+            return Err(format!(
+                "has omitted pending events while holding only {} of {PENDING_EVENTS_MAX}",
+                events.len()
+            ));
+        }
+        Ok(PendingEvents { events, omitted })
+    }
+
+    #[must_use]
+    pub fn events(&self) -> &[PendingEvent] {
+        &self.events
+    }
+
+    #[must_use]
+    pub const fn omitted(&self) -> Option<OmittedEvents> {
+        self.omitted
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty() && self.omitted == 0
+        self.events.is_empty() && self.omitted.is_none()
     }
 
     pub fn push(&mut self, event: PendingEvent) {
         if self.events.len() < PENDING_EVENTS_MAX {
             self.events.push(event);
         } else {
-            self.omitted = self.omitted.saturating_add(1);
-            self.omitted_since = Some(
-                self.omitted_since
-                    .map_or(event.at, |since| since.min(event.at)),
-            );
+            self.omitted = Some(match self.omitted {
+                Some(prev) => OmittedEvents {
+                    count: prev.count.saturating_add(1),
+                    since: prev.since.min(event.at),
+                },
+                None => OmittedEvents {
+                    count: NonZeroU32::MIN,
+                    since: event.at,
+                },
+            });
         }
         assert!(self.events.len() <= PENDING_EVENTS_MAX);
-        assert_eq!(self.omitted > 0, self.omitted_since.is_some());
+        if self.omitted.is_some() {
+            assert_eq!(self.events.len(), PENDING_EVENTS_MAX);
+        }
     }
 
     pub fn extend_from(&mut self, other: PendingEvents) {
         for event in other.events {
             self.push(event);
         }
-        if other.omitted > 0 {
-            self.omitted = self.omitted.saturating_add(other.omitted);
-            if let Some(other_since) = other.omitted_since {
-                self.omitted_since = Some(
-                    self.omitted_since
-                        .map_or(other_since, |since| since.min(other_since)),
-                );
-            }
+        if let Some(other_omitted) = other.omitted {
+            assert_eq!(self.events.len(), PENDING_EVENTS_MAX);
+            self.omitted = Some(match self.omitted {
+                Some(prev) => OmittedEvents {
+                    count: prev.count.saturating_add(other_omitted.count.get()),
+                    since: prev.since.min(other_omitted.since),
+                },
+                None => other_omitted,
+            });
         }
         assert!(self.events.len() <= PENDING_EVENTS_MAX);
-        assert_eq!(self.omitted > 0, self.omitted_since.is_some());
+        if self.omitted.is_some() {
+            assert_eq!(self.events.len(), PENDING_EVENTS_MAX);
+        }
     }
 
     #[must_use]
@@ -323,11 +433,77 @@ impl OrchestratorStore {
     }
 }
 
+fn assert_valid_field(value: Option<&str>) {
+    if let Some(value) = value {
+        assert_ne!(value.trim(), "");
+        assert!(value.len() <= EVENT_FIELD_BYTES_MAX);
+        assert!(!value.chars().any(char::is_control));
+    }
+}
+
+fn encode_pending_event(view: ViewId, event: &PendingEvent) -> Result<DiskPendingEvent, String> {
+    assert_valid_field(event.project.as_deref());
+    let mut disk = DiskPendingEvent {
+        at_millis: to_millis(view, "pending_event.at", event.at)?,
+        kind: event.detail.kind(),
+        project: event.project.clone(),
+        worktree: None,
+        pr: None,
+        author: None,
+        link: None,
+        reason: None,
+        need: None,
+        what: None,
+    };
+    match &event.detail {
+        PendingDetail::FlowPaused {
+            worktree,
+            pr,
+            reason,
+        } => {
+            assert_valid_field(worktree.as_deref());
+            assert_valid_field(pr.as_deref());
+            assert_valid_field(reason.as_deref());
+            disk.worktree.clone_from(worktree);
+            disk.pr.clone_from(pr);
+            disk.reason.clone_from(reason);
+        }
+        PendingDetail::FlowLanded { worktree, pr }
+        | PendingDetail::FlowDone { worktree, pr }
+        | PendingDetail::FlowAborted { worktree, pr }
+        | PendingDetail::ChecksFailing { worktree, pr } => {
+            assert_valid_field(worktree.as_deref());
+            assert_valid_field(pr.as_deref());
+            disk.worktree.clone_from(worktree);
+            disk.pr.clone_from(pr);
+        }
+        PendingDetail::NeedsYouDone { need, what } => {
+            assert_valid_field(need.as_deref());
+            assert_valid_field(what.as_deref());
+            disk.need.clone_from(need);
+            disk.what.clone_from(what);
+        }
+        PendingDetail::PrCommented { author, link, pr }
+        | PendingDetail::PrReviewed { author, link, pr } => {
+            assert_valid_field(author.as_deref());
+            assert_valid_field(link.as_deref());
+            assert_valid_field(pr.as_deref());
+            disk.author.clone_from(author);
+            disk.link.clone_from(link);
+            disk.pr.clone_from(pr);
+        }
+    }
+    Ok(disk)
+}
+
 fn encode(entries: &BTreeMap<ViewId, StoredOrchestrator>) -> Result<Vec<u8>, String> {
     assert!(entries.len() <= VIEWS_MAX);
     let mut views = BTreeMap::new();
     for (&view, entry) in entries {
-        assert!(entry.pending.events.len() <= PENDING_EVENTS_MAX);
+        assert!(entry.pending.events().len() <= PENDING_EVENTS_MAX);
+        if entry.pending.omitted().is_some() {
+            assert_eq!(entry.pending.events().len(), PENDING_EVENTS_MAX);
+        }
         assert!(entry.restart_attempts <= RESTART_TRIES_MAX);
         let (brief_sent, last_pass_millis) = match entry.brief {
             BriefState::Pending => (false, None),
@@ -339,26 +515,17 @@ fn encode(entries: &BTreeMap<ViewId, StoredOrchestrator>) -> Result<Vec<u8>, Str
             .end_noted_at
             .map(|at| to_millis(view, "end_noted_at", at))
             .transpose()?;
-        let mut pending_events = Vec::with_capacity(entry.pending.events.len());
-        for event in &entry.pending.events {
-            pending_events.push(DiskPendingEvent {
-                at_millis: to_millis(view, "pending_event.at", event.at)?,
-                kind: event.kind,
-                project: event.project.clone(),
-                worktree: event.worktree.clone(),
-                pr: event.pr.clone(),
-                author: event.author.clone(),
-                link: event.link.clone(),
-                reason: event.reason.clone(),
-                need: event.need.clone(),
-                what: event.what.clone(),
-            });
+        let mut pending_events = Vec::with_capacity(entry.pending.events().len());
+        for event in entry.pending.events() {
+            pending_events.push(encode_pending_event(view, event)?);
         }
-        let pending_omitted_since_millis = entry
-            .pending
-            .omitted_since
-            .map(|at| to_millis(view, "pending_omitted_since", at))
-            .transpose()?;
+        let (pending_omitted, pending_omitted_since_millis) = match entry.pending.omitted() {
+            Some(omitted) => (
+                omitted.count().get(),
+                Some(to_millis(view, "pending_omitted_since", omitted.since())?),
+            ),
+            None => (0, None),
+        };
         views.insert(
             view.to_string(),
             DiskEntry {
@@ -368,7 +535,7 @@ fn encode(entries: &BTreeMap<ViewId, StoredOrchestrator>) -> Result<Vec<u8>, Str
                 harness: entry.harness.map(DiskHarness::from),
                 end_noted_millis,
                 pending_events,
-                pending_omitted: entry.pending.omitted,
+                pending_omitted,
                 pending_omitted_since_millis,
                 restart_attempts: entry.restart_attempts,
             },
@@ -406,6 +573,12 @@ fn checked_stored_field(
     let Some(value) = value else {
         return Ok(None);
     };
+    if value.trim().is_empty() {
+        return Err(format!(
+            "{}: view {raw_id:?}: {field} is blank",
+            path.display()
+        ));
+    }
     if value.len() > EVENT_FIELD_BYTES_MAX {
         return Err(format!(
             "{}: view {raw_id:?}: {field} exceeds {EVENT_FIELD_BYTES_MAX} bytes",
@@ -419,6 +592,120 @@ fn checked_stored_field(
         ));
     }
     Ok(Some(value))
+}
+
+fn reject_unexpected_field(
+    path: &Path,
+    raw_id: &str,
+    kind: Kind,
+    field: &str,
+    value: Option<&str>,
+) -> Result<(), String> {
+    if value.is_some() {
+        return Err(format!(
+            "{}: view {raw_id:?}: pending event {} cannot carry {field}",
+            path.display(),
+            kind.name()
+        ));
+    }
+    Ok(())
+}
+
+fn decode_pending_event(
+    path: &Path,
+    raw_id: &str,
+    raw_event: DiskPendingEvent,
+    at: impl Fn(&str, u64) -> Result<SystemTime, String>,
+) -> Result<PendingEvent, String> {
+    let kind = raw_event.kind;
+    let at_time = at("pending_events.at_millis", raw_event.at_millis)?;
+    let project = checked_stored_field(path, raw_id, "project", raw_event.project)?;
+    let worktree = checked_stored_field(path, raw_id, "worktree", raw_event.worktree)?;
+    let pr = checked_stored_field(path, raw_id, "pr", raw_event.pr)?;
+    let author = checked_stored_field(path, raw_id, "author", raw_event.author)?;
+    let link = checked_stored_field(path, raw_id, "link", raw_event.link)?;
+    let reason = checked_stored_field(path, raw_id, "reason", raw_event.reason)?;
+    let need = checked_stored_field(path, raw_id, "need", raw_event.need)?;
+    let what = checked_stored_field(path, raw_id, "what", raw_event.what)?;
+    let detail = match kind {
+        Kind::FlowPaused => {
+            reject_unexpected_field(path, raw_id, kind, "author", author.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "link", link.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "need", need.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "what", what.as_deref())?;
+            PendingDetail::FlowPaused {
+                worktree,
+                pr,
+                reason,
+            }
+        }
+        Kind::FlowLanded => {
+            reject_unexpected_field(path, raw_id, kind, "author", author.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "link", link.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "reason", reason.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "need", need.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "what", what.as_deref())?;
+            PendingDetail::FlowLanded { worktree, pr }
+        }
+        Kind::FlowDone => {
+            reject_unexpected_field(path, raw_id, kind, "author", author.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "link", link.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "reason", reason.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "need", need.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "what", what.as_deref())?;
+            PendingDetail::FlowDone { worktree, pr }
+        }
+        Kind::FlowAborted => {
+            reject_unexpected_field(path, raw_id, kind, "author", author.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "link", link.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "reason", reason.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "need", need.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "what", what.as_deref())?;
+            PendingDetail::FlowAborted { worktree, pr }
+        }
+        Kind::ChecksFailing => {
+            reject_unexpected_field(path, raw_id, kind, "author", author.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "link", link.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "reason", reason.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "need", need.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "what", what.as_deref())?;
+            PendingDetail::ChecksFailing { worktree, pr }
+        }
+        Kind::NeedsYouDone => {
+            reject_unexpected_field(path, raw_id, kind, "worktree", worktree.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "pr", pr.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "author", author.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "link", link.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "reason", reason.as_deref())?;
+            PendingDetail::NeedsYouDone { need, what }
+        }
+        Kind::PrCommented => {
+            reject_unexpected_field(path, raw_id, kind, "worktree", worktree.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "reason", reason.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "need", need.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "what", what.as_deref())?;
+            PendingDetail::PrCommented { author, link, pr }
+        }
+        Kind::PrReviewed => {
+            reject_unexpected_field(path, raw_id, kind, "worktree", worktree.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "reason", reason.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "need", need.as_deref())?;
+            reject_unexpected_field(path, raw_id, kind, "what", what.as_deref())?;
+            PendingDetail::PrReviewed { author, link, pr }
+        }
+        other => {
+            return Err(format!(
+                "{}: view {raw_id:?}: unsupported pending event kind {}",
+                path.display(),
+                other.name()
+            ));
+        }
+    };
+    Ok(PendingEvent {
+        at: at_time,
+        project,
+        detail,
+    })
 }
 
 type LoadedEntries = (BTreeMap<ViewId, StoredOrchestrator>, Option<Vec<u8>>);
@@ -482,12 +769,22 @@ fn load_file(path: &Path) -> Result<LoadedEntries, String> {
                 path.display()
             ));
         }
-        if (entry.pending_omitted > 0) != entry.pending_omitted_since_millis.is_some() {
-            return Err(format!(
-                "{}: view {raw_id:?} has inconsistent pending_omitted and pending_omitted_since_millis",
-                path.display()
-            ));
-        }
+        let omitted = match (
+            NonZeroU32::new(entry.pending_omitted),
+            entry.pending_omitted_since_millis,
+        ) {
+            (None, None) => None,
+            (Some(count), Some(millis)) => Some(OmittedEvents::new(
+                count,
+                at("pending_omitted_since_millis", millis)?,
+            )),
+            _ => {
+                return Err(format!(
+                    "{}: view {raw_id:?} has inconsistent pending_omitted and pending_omitted_since_millis",
+                    path.display()
+                ));
+            }
+        };
         if entry.restart_attempts > RESTART_TRIES_MAX {
             return Err(format!(
                 "{}: view {raw_id:?} has restart_attempts {} over {RESTART_TRIES_MAX}",
@@ -497,23 +794,10 @@ fn load_file(path: &Path) -> Result<LoadedEntries, String> {
         }
         let mut events = Vec::with_capacity(entry.pending_events.len());
         for raw_event in entry.pending_events {
-            events.push(PendingEvent {
-                at: at("pending_events.at_millis", raw_event.at_millis)?,
-                kind: raw_event.kind,
-                project: checked_stored_field(path, &raw_id, "project", raw_event.project)?,
-                worktree: checked_stored_field(path, &raw_id, "worktree", raw_event.worktree)?,
-                pr: checked_stored_field(path, &raw_id, "pr", raw_event.pr)?,
-                author: checked_stored_field(path, &raw_id, "author", raw_event.author)?,
-                link: checked_stored_field(path, &raw_id, "link", raw_event.link)?,
-                reason: checked_stored_field(path, &raw_id, "reason", raw_event.reason)?,
-                need: checked_stored_field(path, &raw_id, "need", raw_event.need)?,
-                what: checked_stored_field(path, &raw_id, "what", raw_event.what)?,
-            });
+            events.push(decode_pending_event(path, &raw_id, raw_event, at)?);
         }
-        let omitted_since = entry
-            .pending_omitted_since_millis
-            .map(|millis| at("pending_omitted_since_millis", millis))
-            .transpose()?;
+        let pending = PendingEvents::from_parts(events, omitted)
+            .map_err(|why| format!("{}: view {raw_id:?} {why}", path.display()))?;
         entries.insert(
             view,
             StoredOrchestrator {
@@ -524,11 +808,7 @@ fn load_file(path: &Path) -> Result<LoadedEntries, String> {
                     .end_noted_millis
                     .map(|millis| at("end_noted_millis", millis))
                     .transpose()?,
-                pending: PendingEvents {
-                    events,
-                    omitted: entry.pending_omitted,
-                    omitted_since,
-                },
+                pending,
                 restart_attempts: entry.restart_attempts,
             },
         );
@@ -555,20 +835,25 @@ mod tests {
         let view = ViewId::of(42).unwrap();
         let at = UNIX_EPOCH + Duration::from_secs(1_765_000_123);
         let mut pending = PendingEvents::default();
-        pending.push(PendingEvent {
-            at: at + Duration::from_secs(2),
-            kind: Kind::FlowPaused,
-            project: Some("lune".to_owned()),
-            worktree: Some("/home/me/lune/issue-1712".to_owned()),
-            pr: None,
-            author: None,
-            link: None,
-            reason: Some("step timed out".to_owned()),
-            need: None,
-            what: None,
-        });
-        pending.omitted = 2;
-        pending.omitted_since = Some(at + Duration::from_secs(5));
+        for idx in 0..(PENDING_EVENTS_MAX + 2) {
+            pending.push(PendingEvent {
+                at: at + Duration::from_secs(u64::try_from(idx + 2).unwrap()),
+                project: Some("lune".to_owned()),
+                detail: PendingDetail::FlowPaused {
+                    worktree: Some(format!("/home/me/lune/issue-{idx}")),
+                    pr: None,
+                    reason: Some("step timed out".to_owned()),
+                },
+            });
+        }
+        assert_eq!(pending.events().len(), PENDING_EVENTS_MAX);
+        assert_eq!(
+            pending.omitted(),
+            Some(OmittedEvents::new(
+                NonZeroU32::new(2).unwrap(),
+                at + Duration::from_secs(u64::try_from(PENDING_EVENTS_MAX + 2).unwrap())
+            ))
+        );
         let mut entries = BTreeMap::new();
         entries.insert(
             view,
@@ -663,6 +948,10 @@ mod tests {
             r#"{"version": 1, "views": {"000000000000002a": {"pacing": true, "brief_sent": true}}}"#,
             r#"{"version": 3, "views": {"000000000000002a": {"pacing": true, "brief_sent": false, "pending_omitted": 1}}}"#,
             r#"{"version": 3, "views": {"000000000000002a": {"pacing": true, "brief_sent": false, "pending_omitted_since_millis": 1000}}}"#,
+            r#"{"version": 3, "views": {"000000000000002a": {"pacing": true, "brief_sent": false, "pending_omitted": 1, "pending_omitted_since_millis": 1000}}}"#,
+            r#"{"version": 3, "views": {"000000000000002a": {"pacing": true, "brief_sent": false, "pending_events": [{"at_millis": 1000, "kind": "agent_waiting"}]}}}"#,
+            r#"{"version": 3, "views": {"000000000000002a": {"pacing": true, "brief_sent": false, "pending_events": [{"at_millis": 1000, "kind": "flow_paused", "author": "alice"}]}}}"#,
+            r#"{"version": 3, "views": {"000000000000002a": {"pacing": true, "brief_sent": false, "pending_events": [{"at_millis": 1000, "kind": "flow_paused", "project": "   "}]}}}"#,
             r#"{"version": 3, "views": {"000000000000002a": {"pacing": true, "brief_sent": false, "restart_attempts": 99}}}"#,
         ] {
             fs::write(&path, bad).unwrap();

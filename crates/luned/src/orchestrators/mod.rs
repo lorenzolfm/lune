@@ -139,8 +139,14 @@ pub enum Command {
     RestartFinished {
         old_view: ViewId,
         harness: Harness,
-        result: Result<Option<OpenedOrchestrator>, String>,
+        result: Result<layouts::RestartOrchestratorReply, String>,
     },
+}
+
+enum DispatchAct {
+    Send(DuePass),
+    Wake(ViewId),
+    Restart(Restart),
 }
 
 pub fn ask<T>(
@@ -282,7 +288,7 @@ impl Actor {
                 result,
             } => {
                 let outcome = match result {
-                    Ok(Some(opened)) => {
+                    Ok(layouts::RestartOrchestratorReply::Started(opened)) => {
                         log::say(&format!(
                             "orchestrator view {old_view}: restarted as view {} with {}",
                             opened.view,
@@ -295,7 +301,8 @@ impl Actor {
                             harness,
                         }
                     }
-                    Ok(None) => RestartOutcome::Closed,
+                    Ok(layouts::RestartOrchestratorReply::StillLive) => RestartOutcome::StillLive,
+                    Ok(layouts::RestartOrchestratorReply::Closed) => RestartOutcome::Closed,
                     Err(why) => {
                         self.troubles.say(format!(
                             "orchestrator view {old_view} restart failed: {why}"
@@ -303,13 +310,14 @@ impl Actor {
                         RestartOutcome::Failed
                     }
                 };
-                if let Some(end) = self
+                let end = self
                     .pacer
-                    .restart_finished(old_view, TickTime::now(), outcome)
-                {
+                    .restart_finished(old_view, TickTime::now(), outcome);
+                self.persist();
+                if let Some(end) = end {
                     self.note_end_and_open_need(&end);
                 }
-                self.persist_and_push();
+                self.push_statuses();
             }
         }
     }
@@ -454,23 +462,25 @@ impl Actor {
             .pacer
             .step(now, config.pass_interval(), &observed, facts.kept);
         assert!(acts.len() <= observed.len());
-        let mut deferred = Vec::with_capacity(acts.len());
+        self.persist();
+        let mut dispatch = Vec::with_capacity(acts.len());
         for act in acts {
             match act {
                 Act::NoteEnd(end) => self.note_end_and_open_need(&end),
-                other => deferred.push(other),
+                Act::Send(pass) => dispatch.push(DispatchAct::Send(pass)),
+                Act::Wake(view) => dispatch.push(DispatchAct::Wake(view)),
+                Act::Restart(restart) => dispatch.push(DispatchAct::Restart(restart)),
             }
         }
-        self.persist_and_push();
-        for act in deferred {
+        self.push_statuses();
+        for act in dispatch {
             match act {
-                Act::Send(pass) => self.spawn_delivery(pass),
-                Act::Wake(view) => {
+                DispatchAct::Send(pass) => self.spawn_delivery(pass),
+                DispatchAct::Wake(view) => {
                     log::say(&format!("orchestrator view {view}: waking it for a pass"));
                     let _ = self.layouts.send(layouts::Command::WakeSleeping { view });
                 }
-                Act::Restart(restart) => self.spawn_restart(&restart),
-                Act::NoteEnd(_) => unreachable!(),
+                DispatchAct::Restart(restart) => self.spawn_restart(&restart),
             }
         }
         self.troubles.done();
@@ -576,13 +586,17 @@ impl Actor {
             .ok_or_else(|| "luned's core actor stopped".to_owned())
     }
 
-    fn persist_and_push(&mut self) {
+    fn persist(&mut self) {
         if (!self.store.has_persisted() || !self.pacer.matches_stored(self.store.entries()))
             && let Err(why) = self.store.save(self.pacer.stored())
         {
             self.troubles
                 .say(format!("orchestrator state not saved: {why}"));
         }
+    }
+
+    fn persist_and_push(&mut self) {
+        self.persist();
         self.push_statuses();
     }
 

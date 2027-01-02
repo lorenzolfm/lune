@@ -199,7 +199,7 @@ impl GhAuthorAssociation {
 struct GhPostAuthor {
     #[serde(default, rename = "__typename")]
     typename: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "isBot")]
     is_bot: Option<bool>,
     #[serde(default)]
     login: String,
@@ -293,6 +293,13 @@ fn sanitize_post_id(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+fn is_valid_post_fragment(fragment: &str) -> bool {
+    !fragment.is_empty()
+        && fragment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 fn validated_post_url(raw: Option<&str>, page: &PullPage) -> String {
     let Some(raw) = raw.map(str::trim) else {
         return page.url().to_owned();
@@ -309,7 +316,7 @@ fn validated_post_url(raw: Option<&str>, page: &PullPage) -> String {
         Some((base, fragment)) => (base, Some(fragment)),
         None => (raw, None),
     };
-    if fragment == Some("") {
+    if fragment.is_some_and(|frag| !is_valid_post_fragment(frag)) {
         return page.url().to_owned();
     }
     match PullPage::parse(base) {
@@ -432,11 +439,16 @@ fn node_id_key(id: &str) -> String {
 
 pub fn note_own_post(node_id: Option<&str>, url: &str) {
     let mut own = locked(&OWN_POSTS);
-    if let Some(id) = node_id.map(str::trim).filter(|id| !id.is_empty()) {
-        own.insert(node_id_key(id));
+    if let Some(id) = node_id.and_then(sanitize_post_id) {
+        own.insert(node_id_key(&id));
     }
     let trimmed = url.trim();
-    if !trimmed.is_empty() {
+    if !trimmed.is_empty()
+        && trimmed.len() <= POST_URL_BYTES_MAX
+        && !trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
         own.insert(normalize_post_url_key(trimmed));
     }
 }
@@ -471,11 +483,16 @@ pub(crate) fn parse_post_detail(detail: &str, page_url: Option<&str>) -> Option<
         }
         (Some(url), None) => {
             let trimmed = url.trim();
-            let base = trimmed.split_once('#').map_or(trimmed, |(base, _)| base);
-            if trimmed.len() <= POST_URL_BYTES_MAX
+            let (base, fragment) = match trimmed.split_once('#') {
+                Some((base, fragment)) => (base, Some(fragment)),
+                None => (trimmed, None),
+            };
+            if !trimmed.is_empty()
+                && trimmed.len() <= POST_URL_BYTES_MAX
                 && !trimmed
                     .chars()
                     .any(|c| c.is_control() || c.is_ascii_whitespace())
+                && fragment.is_none_or(is_valid_post_fragment)
                 && PullPage::parse(base).is_ok()
             {
                 trimmed.to_owned()
@@ -3106,6 +3123,7 @@ fn pull_changes_checking_own(
     else {
         return Vec::new();
     };
+    assert!(now_posts.len() <= PULL_POSTS_MAX * 2);
     let page = now.page.url();
     let same = match was {
         Known::Pull {
@@ -7601,5 +7619,29 @@ mod tests {
         };
         let changes = super::pull_changes_checking_own(Some(&was), Some(&now), |_| false);
         assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    #[test]
+    fn post_url_validation_rejects_empty_or_non_identifier_fragments() {
+        let page = PullPage::parse("https://github.com/owner/repo/pull/9").unwrap();
+        assert_eq!(
+            super::validated_post_url(
+                Some("https://github.com/owner/repo/pull/9#issuecomment-42"),
+                &page,
+            ),
+            "https://github.com/owner/repo/pull/9#issuecomment-42"
+        );
+        for bad in [
+            "https://github.com/owner/repo/pull/9#",
+            "https://github.com/owner/repo/pull/9#evil?foo=bar",
+            "https://github.com/owner/repo/pull/9#inject/path",
+            "https://github.com/owner/repo/pull/9#bad%20frag",
+        ] {
+            assert_eq!(super::validated_post_url(Some(bad), &page), page.url());
+            assert_eq!(
+                super::parse_post_detail(&format!("by alice at {bad}"), None),
+                None
+            );
+        }
     }
 }

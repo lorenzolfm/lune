@@ -1446,6 +1446,7 @@ pub fn post_at(
 
         let review_url =
             ReviewLink::parse_for_pull(&created.html_url, page).map_err(Unposted::InDoubt)?;
+        crate::github::note_own_post(created.node_id.as_deref(), review_url.url());
         matched_findings = match created.id {
             Some(review_id) => match fetch_review_comments(page, dir, review_id) {
                 Ok(comments) => match_comment_urls(&postable, &comments, page, &review_url),
@@ -1611,6 +1612,7 @@ fn reduce_reply_outcomes(
         match outcome {
             Ok(created) => match ReviewLink::parse_for_pull(&created.html_url, context.page) {
                 Ok(reply_url) => {
+                    crate::github::note_own_post(created.node_id.as_deref(), reply_url.url());
                     if first_review_url.is_none() {
                         *first_review_url = Some(reply_url.clone());
                     }
@@ -2005,9 +2007,7 @@ fn submit_review_file(
         page.repository().name(),
         page.number().get()
     );
-    let created: RawCreatedReview = submit_post_file(&endpoint, dir, payload_path, "review")?;
-    crate::github::note_own_post(created.node_id.as_deref(), &created.html_url);
-    Ok(created)
+    submit_post_file(&endpoint, dir, payload_path, "review")
 }
 
 fn submit_reply_file(
@@ -2022,9 +2022,7 @@ fn submit_reply_file(
         page.repository().name(),
         page.number().get()
     );
-    let created: RawCreatedReply = submit_post_file(&endpoint, dir, payload_path, "reply")?;
-    crate::github::note_own_post(created.node_id.as_deref(), &created.html_url);
-    Ok(created)
+    submit_post_file(&endpoint, dir, payload_path, "reply")
 }
 
 fn fetch_review_comments(

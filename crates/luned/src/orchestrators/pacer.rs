@@ -15,7 +15,8 @@ use crate::log;
 
 use super::store::{BriefState, StoredOrchestrator};
 pub use super::store::{
-    EVENT_FIELD_BYTES_MAX, PENDING_EVENTS_MAX, PendingEvent, PendingEvents, RESTART_TRIES_MAX,
+    EVENT_FIELD_BYTES_MAX, OmittedEvents, PENDING_EVENTS_MAX, PendingDetail, PendingEvent,
+    PendingEvents, RESTART_TRIES_MAX,
 };
 
 pub const START_GRACE: Duration = Duration::from_secs(10);
@@ -36,6 +37,12 @@ pub const RESTART_STABLE_AFTER: Duration = Duration::from_secs(300);
 
 pub const TIMER_PASS_PROMPT: &str = "run one pass. Timer pass: no new events since your last pass.";
 
+const EVENT_LINE_BYTES_MAX: usize = 64 + EVENT_FIELD_BYTES_MAX * 5;
+
+const PASS_PROMPT_HEADER_BYTES_MAX: usize = 64;
+
+const PASS_PROMPT_OMITTED_BYTES_MAX: usize = 160;
+
 const _: () = assert!(!START_GRACE.is_zero());
 const _: () = assert!(!RETRY_BACKOFF.is_zero());
 const _: () = assert!(!END_SETTLE.is_zero());
@@ -45,6 +52,12 @@ const _: () = assert!(!RESTART_DELAY_INITIAL.is_zero());
 const _: () = assert!(RESTART_DELAY_INITIAL.as_secs() <= RESTART_DELAY_MAX.as_secs());
 const _: () = assert!(!RESTART_STABLE_AFTER.is_zero());
 const _: () = assert!(!TIMER_PASS_PROMPT.is_empty() && TIMER_PASS_PROMPT.len() < ANSWER_BYTES_MAX);
+const _: () = assert!(
+    PASS_PROMPT_HEADER_BYTES_MAX
+        + PENDING_EVENTS_MAX * (EVENT_LINE_BYTES_MAX + 1)
+        + PASS_PROMPT_OMITTED_BYTES_MAX
+        <= ANSWER_BYTES_MAX
+);
 
 #[must_use]
 pub fn restart_delay(attempts: u32) -> Duration {
@@ -182,6 +195,7 @@ pub enum RestartOutcome {
         project: String,
         harness: Harness,
     },
+    StillLive,
     Closed,
     Failed,
 }
@@ -228,13 +242,43 @@ impl Pacing {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum EndWatch {
     Clear,
     Settling { since: Instant },
     WaitingRestart { due: Instant },
-    Restarting,
+    Restarting { identity: Identity },
     Noted { at: SystemTime },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoalesceWindow {
+    first: Instant,
+    last: Instant,
+}
+
+impl CoalesceWindow {
+    fn record(window: Option<CoalesceWindow>, at: Instant) -> CoalesceWindow {
+        match window {
+            Some(existing) => {
+                assert!(existing.first <= at);
+                CoalesceWindow {
+                    first: existing.first,
+                    last: at.max(existing.last),
+                }
+            }
+            None => CoalesceWindow {
+                first: at,
+                last: at,
+            },
+        }
+    }
+
+    fn is_ready(self, now: Instant) -> bool {
+        assert!(self.first <= self.last);
+        let due = (self.last + EVENT_COALESCE).min(self.first + EVENT_COALESCE_MAX);
+        now >= due
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,8 +312,7 @@ struct Tracked {
     end: EndWatch,
     wake_after: Option<Instant>,
     pending: PendingEvents,
-    coalesce_first: Option<Instant>,
-    coalesce_last: Option<Instant>,
+    coalesce: Option<CoalesceWindow>,
     restart_attempts: u32,
     running_since: Option<Instant>,
 }
@@ -300,8 +343,7 @@ impl Tracked {
                 .map_or(EndWatch::Clear, |at| EndWatch::Noted { at }),
             wake_after: None,
             pending: stored.pending,
-            coalesce_first: None,
-            coalesce_last: None,
+            coalesce: None,
             restart_attempts: stored.restart_attempts.min(RESTART_TRIES_MAX),
             running_since: None,
         }
@@ -313,7 +355,7 @@ impl Tracked {
             EndWatch::Clear
             | EndWatch::Settling { .. }
             | EndWatch::WaitingRestart { .. }
-            | EndWatch::Restarting => None,
+            | EndWatch::Restarting { .. } => None,
         }
     }
 
@@ -356,13 +398,7 @@ impl Tracked {
         if self.pending.is_empty() {
             return false;
         }
-        match (self.coalesce_first, self.coalesce_last) {
-            (Some(first), Some(last)) => {
-                let due = (last + EVENT_COALESCE).min(first + EVENT_COALESCE_MAX);
-                now_mono >= due
-            }
-            _ => true,
-        }
+        self.coalesce.is_none_or(|window| window.is_ready(now_mono))
     }
 
     fn observe_end(&mut self, standing: &Standing, now: TickTime) -> EndAction {
@@ -406,7 +442,11 @@ impl Tracked {
                         if now.mono < due {
                             return EndAction::None;
                         }
-                        self.end = EndWatch::Restarting;
+                        let identity = self
+                            .identity
+                            .clone()
+                            .expect("observed orchestrator has an identity");
+                        self.end = EndWatch::Restarting { identity };
                         self.restart_attempts = self.restart_attempts.saturating_add(1);
                         assert!(self.restart_attempts <= RESTART_TRIES_MAX);
                         EndAction::Restart {
@@ -414,7 +454,7 @@ impl Tracked {
                             attempt: self.restart_attempts,
                         }
                     }
-                    EndWatch::Restarting | EndWatch::Noted { .. } => EndAction::None,
+                    EndWatch::Restarting { .. } | EndWatch::Noted { .. } => EndAction::None,
                 }
             }
             Standing::Running { agent: Some(_), .. } | Standing::Asleep { .. } => {
@@ -464,20 +504,34 @@ fn whole_millis(at: SystemTime) -> SystemTime {
 pub fn sanitize_for_typing(text: &str) -> String {
     let cleaned: String = text
         .chars()
-        .filter(|&c| c == '\n' || !c.is_control())
+        .filter_map(|c| {
+            if c == '\t' {
+                Some(' ')
+            } else if c == '\n' || !c.is_control() {
+                Some(c)
+            } else {
+                None
+            }
+        })
         .collect();
     assert!(cleaned.chars().all(|c| c == '\n' || !c.is_control()));
     cleaned
 }
 
 fn sanitize_field(raw: &str) -> Option<String> {
-    let collapsed = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let stripped: String = raw
         .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>();
+        .filter_map(|c| {
+            if c.is_whitespace() {
+                Some(' ')
+            } else if !c.is_control() {
+                Some(c)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
     }
@@ -507,53 +561,41 @@ pub fn pending_event_from_noted(noted: &Noted, at: SystemTime) -> Option<Pending
     let project = noted.project.as_deref().and_then(sanitize_field);
     let worktree = noted.worktree.as_deref().and_then(sanitize_field);
     let pr = noted.pr.as_deref().and_then(sanitize_field);
-    let (author, link, reason, need, what) = match noted.kind {
-        Kind::FlowPaused => (
-            None,
-            None,
-            noted.reason.as_deref().and_then(sanitize_field),
-            None,
-            None,
-        ),
-        Kind::FlowLanded | Kind::FlowDone | Kind::FlowAborted | Kind::ChecksFailing => {
-            (None, None, None, None, None)
-        }
-        Kind::NeedsYouDone => (
-            None,
-            None,
-            None,
-            noted.need.as_deref().and_then(sanitize_field),
-            noted.detail.as_deref().and_then(sanitize_field),
-        ),
+    let detail = match noted.kind {
+        Kind::FlowPaused => PendingDetail::FlowPaused {
+            worktree,
+            pr,
+            reason: noted.reason.as_deref().and_then(sanitize_field),
+        },
+        Kind::FlowLanded => PendingDetail::FlowLanded { worktree, pr },
+        Kind::FlowDone => PendingDetail::FlowDone { worktree, pr },
+        Kind::FlowAborted => PendingDetail::FlowAborted { worktree, pr },
+        Kind::ChecksFailing => PendingDetail::ChecksFailing { worktree, pr },
+        Kind::NeedsYouDone => PendingDetail::NeedsYouDone {
+            need: noted.need.as_deref().and_then(sanitize_field),
+            what: noted.detail.as_deref().and_then(sanitize_field),
+        },
         Kind::PrCommented | Kind::PrReviewed => {
             let parsed = noted
                 .detail
                 .as_deref()
                 .and_then(|detail| github::parse_post_detail(detail, noted.pr.as_deref()));
-            match parsed {
-                Some((author, link)) => (
-                    sanitize_field(&author),
-                    sanitize_field(&link),
-                    None,
-                    None,
-                    None,
-                ),
-                None => (None, pr.clone(), None, None, None),
+            let (author, link) = match parsed {
+                Some((author, link)) => (sanitize_field(&author), sanitize_field(&link)),
+                None => (None, pr.clone()),
+            };
+            if noted.kind == Kind::PrCommented {
+                PendingDetail::PrCommented { author, link, pr }
+            } else {
+                PendingDetail::PrReviewed { author, link, pr }
             }
         }
         _ => return None,
     };
     Some(PendingEvent {
         at: whole_millis(at),
-        kind: noted.kind,
         project,
-        worktree,
-        pr,
-        author,
-        link,
-        reason,
-        need,
-        what,
+        detail,
     })
 }
 
@@ -567,22 +609,56 @@ fn format_worktree(worktree: &str) -> String {
     }
 }
 
+fn format_flow_body(label: &str, worktree: Option<&str>, pr: Option<&str>) -> String {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(worktree) = worktree {
+        parts.push(format_worktree(worktree));
+    }
+    if let Some(pr) = pr {
+        parts.push(pr.to_owned());
+    }
+    if parts.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label}: {}", parts.join(", "))
+    }
+}
+
+fn format_post_body(
+    label: &str,
+    author: Option<&str>,
+    link: Option<&str>,
+    pr: Option<&str>,
+) -> String {
+    let target = link.or(pr);
+    match (author, target) {
+        (Some(author), Some(link)) => format!("{label} by {author}: {link}"),
+        (Some(author), None) => format!("{label} by {author}"),
+        (None, Some(link)) => format!("{label}: {link}"),
+        (None, None) => label.to_owned(),
+    }
+}
+
 fn format_event_line(event: &PendingEvent) -> String {
     let time = log::utc(event.at);
     let prefix = match event.project.as_deref() {
         Some(project) => format!("- [{time}] [{project}] "),
         None => format!("- [{time}] "),
     };
-    let body = match event.kind {
-        Kind::FlowPaused => {
-            let mut parts = Vec::new();
-            if let Some(worktree) = event.worktree.as_deref() {
+    let body = match &event.detail {
+        PendingDetail::FlowPaused {
+            worktree,
+            pr,
+            reason,
+        } => {
+            let mut parts = Vec::with_capacity(3);
+            if let Some(worktree) = worktree.as_deref() {
                 parts.push(format_worktree(worktree));
             }
-            if let Some(pr) = event.pr.as_deref() {
+            if let Some(pr) = pr.as_deref() {
                 parts.push(pr.to_owned());
             }
-            if let Some(reason) = event.reason.as_deref() {
+            if let Some(reason) = reason.as_deref() {
                 parts.push(reason.to_owned());
             }
             if parts.is_empty() {
@@ -591,60 +667,47 @@ fn format_event_line(event: &PendingEvent) -> String {
                 format!("flow paused: {}", parts.join(", "))
             }
         }
-        Kind::FlowLanded | Kind::FlowDone | Kind::FlowAborted => {
-            let label = match event.kind {
-                Kind::FlowLanded => "flow landed",
-                Kind::FlowDone => "flow done",
-                Kind::FlowAborted => "flow aborted",
-                _ => unreachable!(),
-            };
-            let mut parts = Vec::new();
-            if let Some(worktree) = event.worktree.as_deref() {
-                parts.push(format_worktree(worktree));
-            }
-            if let Some(pr) = event.pr.as_deref() {
-                parts.push(pr.to_owned());
-            }
-            if parts.is_empty() {
-                label.to_owned()
-            } else {
-                format!("{label}: {}", parts.join(", "))
-            }
+        PendingDetail::FlowLanded { worktree, pr } => {
+            format_flow_body("flow landed", worktree.as_deref(), pr.as_deref())
         }
-        Kind::ChecksFailing => {
-            let target = event
-                .pr
+        PendingDetail::FlowDone { worktree, pr } => {
+            format_flow_body("flow done", worktree.as_deref(), pr.as_deref())
+        }
+        PendingDetail::FlowAborted { worktree, pr } => {
+            format_flow_body("flow aborted", worktree.as_deref(), pr.as_deref())
+        }
+        PendingDetail::ChecksFailing { worktree, pr } => {
+            let target = pr
                 .as_deref()
                 .map(str::to_owned)
-                .or_else(|| event.worktree.as_deref().map(format_worktree));
+                .or_else(|| worktree.as_deref().map(format_worktree));
             match target {
                 Some(target) => format!("checks failing: {target}"),
                 None => "checks failing".to_owned(),
             }
         }
-        Kind::NeedsYouDone => match (event.need.as_deref(), event.what.as_deref()) {
+        PendingDetail::NeedsYouDone { need, what } => match (need.as_deref(), what.as_deref()) {
             (Some(id), Some(what)) => format!("need {id} done: \"{what}\""),
             (Some(id), None) => format!("need {id} done"),
             (None, Some(what)) => format!("need done: \"{what}\""),
             (None, None) => "need done".to_owned(),
         },
-        Kind::PrCommented | Kind::PrReviewed => {
-            let label = match event.kind {
-                Kind::PrCommented => "pr comment",
-                Kind::PrReviewed => "pr review",
-                _ => unreachable!(),
-            };
-            let target = event.link.as_deref().or(event.pr.as_deref());
-            match (event.author.as_deref(), target) {
-                (Some(author), Some(link)) => format!("{label} by {author}: {link}"),
-                (Some(author), None) => format!("{label} by {author}"),
-                (None, Some(link)) => format!("{label}: {link}"),
-                (None, None) => label.to_owned(),
-            }
-        }
-        other => other.name().to_owned(),
+        PendingDetail::PrCommented { author, link, pr } => format_post_body(
+            "pr comment",
+            author.as_deref(),
+            link.as_deref(),
+            pr.as_deref(),
+        ),
+        PendingDetail::PrReviewed { author, link, pr } => format_post_body(
+            "pr review",
+            author.as_deref(),
+            link.as_deref(),
+            pr.as_deref(),
+        ),
     };
-    format!("{prefix}{body}")
+    let line = format!("{prefix}{body}");
+    assert!(line.len() <= EVENT_LINE_BYTES_MAX);
+    line
 }
 
 #[must_use]
@@ -652,23 +715,17 @@ pub fn format_pass_prompt(events: &PendingEvents) -> String {
     if events.is_empty() {
         return TIMER_PASS_PROMPT.to_owned();
     }
-    let mut lines = Vec::with_capacity(events.events.len() + 2);
+    let mut lines = Vec::with_capacity(events.events().len() + 2);
     lines.push("run one pass. Since your last pass:".to_owned());
-    for event in &events.events {
+    for event in events.events() {
         lines.push(format_event_line(event));
     }
-    if events.omitted > 0 {
-        let since = events
-            .omitted_since
-            .map_or_else(|| "1h".to_owned(), log::utc);
-        let noun = if events.omitted == 1 {
-            "event"
-        } else {
-            "events"
-        };
+    if let Some(omitted) = events.omitted() {
+        let count = omitted.count().get();
+        let since = log::utc(omitted.since());
+        let noun = if count == 1 { "event" } else { "events" };
         lines.push(format!(
-            "... and {} more {noun} omitted; run `lune journal --since {since}` to see them.",
-            events.omitted
+            "... and {count} more {noun} omitted; run `lune journal --since {since}` to see them."
         ));
     }
     let prompt = sanitize_for_typing(&lines.join("\n"));
@@ -713,6 +770,7 @@ impl Pacer {
             entry.end = EndWatch::Clear;
             entry.restart_attempts = 0;
             entry.running_since = None;
+            entry.coalesce = None;
             entry.brief = BriefState::Pending;
             entry.last_pass_mono = None;
             entry.phase = PassPhase::Ready { retry_after: None };
@@ -728,8 +786,7 @@ impl Pacer {
             entry.identity = Some(identity);
             let was_pacing = entry.pacing.is_active();
             entry.pacing = Pacing::Stopped;
-            entry.coalesce_first = None;
-            entry.coalesce_last = None;
+            entry.coalesce = None;
             if matches!(
                 entry.end,
                 EndWatch::Settling { .. } | EndWatch::WaitingRestart { .. }
@@ -772,10 +829,7 @@ impl Pacer {
             };
             if matches {
                 entry.pending.push(event.clone());
-                if entry.coalesce_first.is_none() {
-                    entry.coalesce_first = Some(now.mono);
-                }
-                entry.coalesce_last = Some(now.mono);
+                entry.coalesce = Some(CoalesceWindow::record(entry.coalesce, now.mono));
             }
         }
     }
@@ -791,7 +845,9 @@ impl Pacer {
         assert!(observed.len() <= VIEWS_MAX);
         let seen: BTreeSet<ViewId> = observed.iter().map(|it| it.view).collect();
         if prune_missing {
-            self.entries.retain(|view, _| seen.contains(view));
+            self.entries.retain(|view, entry| {
+                seen.contains(view) || matches!(entry.end, EndWatch::Restarting { .. })
+            });
         }
         let mut acts = Vec::new();
         let grace = START_GRACE.min(pass_interval);
@@ -880,8 +936,7 @@ impl Pacer {
             let batch = match kind {
                 PassKind::InitialBrief => PendingEvents::default(),
                 PassKind::Pass => {
-                    entry.coalesce_first = None;
-                    entry.coalesce_last = None;
+                    entry.coalesce = None;
                     std::mem::take(&mut entry.pending)
                 }
             };
@@ -930,8 +985,7 @@ impl Pacer {
                 let mut restored = batch;
                 restored.extend_from(newer);
                 entry.pending = restored;
-                entry.coalesce_first = None;
-                entry.coalesce_last = None;
+                entry.coalesce = None;
             }
             let retry_after = entry.pacing.is_active().then_some(now.mono + RETRY_BACKOFF);
             entry.phase = PassPhase::Ready { retry_after };
@@ -956,11 +1010,37 @@ impl Pacer {
                     Some(entry) => (
                         entry.pacing,
                         entry.persisted_pending(),
-                        entry.restart_attempts,
+                        entry.restart_attempts.min(RESTART_TRIES_MAX),
                     ),
                     None => (Pacing::Active, PendingEvents::default(), 1),
                 };
-                if !self.entries.contains_key(&new_view) && self.entries.len() >= VIEWS_MAX {
+                if let Some(existing) = self.entries.get_mut(&new_view) {
+                    existing.identity = Some(Identity::of(role, project));
+                    existing.harness = Some(harness);
+                    existing.pacing = pacing;
+                    existing.restart_attempts = restart_attempts;
+                    if !pending.is_empty() {
+                        let newer = std::mem::take(&mut existing.pending);
+                        let mut combined = pending;
+                        combined.extend_from(newer);
+                        existing.pending = combined;
+                    }
+                    if !pacing.is_active() {
+                        existing.coalesce = None;
+                        if let PassPhase::Ready { retry_after } = &mut existing.phase {
+                            *retry_after = None;
+                        }
+                        if matches!(
+                            existing.end,
+                            EndWatch::Settling { .. } | EndWatch::WaitingRestart { .. }
+                        ) {
+                            existing.end = EndWatch::Clear;
+                        }
+                    }
+                    assert!(self.entries.len() <= VIEWS_MAX);
+                    return None;
+                }
+                if self.entries.len() >= VIEWS_MAX {
                     return None;
                 }
                 let mut next = Tracked::from_stored(StoredOrchestrator {
@@ -969,11 +1049,20 @@ impl Pacer {
                     harness: Some(harness),
                     end_noted_at: None,
                     pending,
-                    restart_attempts: restart_attempts.min(RESTART_TRIES_MAX),
+                    restart_attempts,
                 });
                 next.identity = Some(Identity::of(role, project));
                 self.entries.insert(new_view, next);
                 assert!(self.entries.len() <= VIEWS_MAX);
+                None
+            }
+            RestartOutcome::StillLive => {
+                if let Some(entry) = self.entries.get_mut(&old_view)
+                    && matches!(entry.end, EndWatch::Restarting { .. })
+                {
+                    entry.end = EndWatch::Clear;
+                    entry.restart_attempts = entry.restart_attempts.saturating_sub(1);
+                }
                 None
             }
             RestartOutcome::Closed => {
@@ -982,8 +1071,14 @@ impl Pacer {
             }
             RestartOutcome::Failed => {
                 let entry = self.entries.get_mut(&old_view)?;
+                let identity = match std::mem::replace(&mut entry.end, EndWatch::Clear) {
+                    EndWatch::Restarting { identity } => Some(identity),
+                    other => {
+                        entry.end = other;
+                        return None;
+                    }
+                };
                 if !entry.pacing.is_active() {
-                    entry.end = EndWatch::Clear;
                     return None;
                 }
                 if entry.restart_attempts < RESTART_TRIES_MAX {
@@ -996,10 +1091,11 @@ impl Pacer {
                     entry.end = EndWatch::Noted {
                         at: whole_millis(now.wall),
                     };
-                    let (role, project) = entry.identity.as_ref().map_or(
-                        (Role::ProjectOrchestrator, String::new()),
-                        Identity::role_and_project,
-                    );
+                    let (role, project) = identity
+                        .as_ref()
+                        .or(entry.identity.as_ref())
+                        .expect("restarting orchestrator has an identity")
+                        .role_and_project();
                     Some(End {
                         view: old_view,
                         role,
@@ -1480,8 +1576,11 @@ mod tests {
         clock.advance(EVENT_COALESCE_MAX.as_secs());
         tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
         assert_eq!(agent.received.len(), 2);
-        assert_eq!(agent.received[1].2.events.len(), PENDING_EVENTS_MAX);
-        assert_eq!(agent.received[1].2.omitted, 5);
+        assert_eq!(agent.received[1].2.events().len(), PENDING_EVENTS_MAX);
+        assert_eq!(
+            agent.received[1].2.omitted().map(|o| o.count().get()),
+            Some(5)
+        );
         let prompt = agent.last_prompt();
         let since = log::utc(first_omitted_at.unwrap());
         assert!(
@@ -1648,7 +1747,7 @@ mod tests {
         let obs = [agent.observed()];
         let due = sent(pacer.step(clock.now(), Duration::from_secs(600), &obs, true));
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0].events.events.len(), 1);
+        assert_eq!(due[0].events.events().len(), 1);
 
         pacer.on_journal_event(
             &Noted::of(Kind::ChecksFailing)
@@ -1886,7 +1985,7 @@ mod tests {
         };
         assert_eq!(state(&pacer, &agent), ended);
         assert_eq!(
-            pacer.stored()[&agent.view].pending.events.len(),
+            pacer.stored()[&agent.view].pending.events().len(),
             1,
             "pending event survived all restart attempts"
         );
@@ -2163,5 +2262,169 @@ mod tests {
         pacer.stop(view, Role::ProjectOrchestrator, "lune".to_owned());
         assert!(!pacer.matches_stored(&stored));
         assert!(pacer.matches_stored(&different_pacing));
+    }
+
+    #[test]
+    fn intervening_tick_during_restart_preserves_attempts_pending_and_brief_state() {
+        let mut clock = FakeClock::new(10_000);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        agent.finish_turn();
+        clock.advance(START_GRACE.as_secs());
+
+        pacer.on_journal_event(
+            &Noted::of(Kind::FlowPaused)
+                .project("lune")
+                .worktree("/w/lune/old")
+                .reason("old pause"),
+            clock.now(),
+        );
+
+        let mut old_view = agent.view;
+        for attempt in 1..=RESTART_TRIES_MAX {
+            agent.elsewhere = Some(Standing::Ended);
+            tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            clock.advance(END_SETTLE.as_secs());
+            tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            clock.advance(restart_delay(attempt - 1).as_secs());
+            let acts = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            assert!(matches!(acts.as_slice(), [Act::Restart(r)] if r.attempt == attempt));
+
+            let new_view = ViewId::of(20 + u64::from(attempt)).unwrap();
+            agent.view = new_view;
+            agent.elsewhere = None;
+            agent.finish_turn();
+            let before_briefs = agent
+                .received
+                .iter()
+                .filter(|(_, kind, _)| *kind == PassKind::InitialBrief)
+                .count();
+            tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            let after_briefs = agent
+                .received
+                .iter()
+                .filter(|(_, kind, _)| *kind == PassKind::InitialBrief)
+                .count();
+            assert_eq!(after_briefs, before_briefs + 1);
+
+            if attempt == 1 {
+                pacer.on_journal_event(
+                    &Noted::of(Kind::ChecksFailing)
+                        .project("lune")
+                        .pr("https://github.com/o/r/pull/88"),
+                    clock.now(),
+                );
+            }
+
+            let end = pacer.restart_finished(
+                old_view,
+                clock.now(),
+                RestartOutcome::Started {
+                    new_view,
+                    role: agent.role,
+                    project: "lune".to_owned(),
+                    harness: Harness::ClaudeCode,
+                },
+            );
+            assert_eq!(end, None);
+            assert_eq!(pacer.stored()[&new_view].restart_attempts, attempt);
+            assert!(!pacer.stored().contains_key(&old_view));
+
+            agent.finish_turn();
+            clock.advance(START_GRACE.as_secs());
+            tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+            let final_briefs = agent
+                .received
+                .iter()
+                .filter(|(_, kind, _)| *kind == PassKind::InitialBrief)
+                .count();
+            assert_eq!(
+                final_briefs, after_briefs,
+                "restart_finished must not re-send InitialBrief if tick already sent it"
+            );
+            if attempt == 1 {
+                let prompt = agent.last_prompt();
+                let old_pos = prompt.find("old (/w/lune/old)").unwrap();
+                let new_pos = prompt.find("https://github.com/o/r/pull/88").unwrap();
+                assert!(old_pos < new_pos, "{prompt}");
+            }
+            old_view = new_view;
+        }
+
+        agent.elsewhere = Some(Standing::Ended);
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        clock.advance(END_SETTLE.as_secs());
+        let noted = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert!(matches!(
+            noted.as_slice(),
+            [Act::NoteEnd(end)] if end.tries == RESTART_TRIES_MAX
+        ));
+    }
+
+    #[test]
+    fn still_live_restart_keeps_entry_pending_events_and_rolls_back_attempt() {
+        let mut clock = FakeClock::new(10_500);
+        let mut pacer = Pacer::new(BTreeMap::new());
+        let mut agent = FakeAgent::new(1, Role::ProjectOrchestrator, "lune");
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        agent.finish_turn();
+        clock.advance(START_GRACE.as_secs());
+
+        pacer.on_journal_event(
+            &Noted::of(Kind::ChecksFailing)
+                .project("lune")
+                .pr("https://github.com/o/r/pull/77"),
+            clock.now(),
+        );
+        agent.elsewhere = Some(Standing::Ended);
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        clock.advance(END_SETTLE.as_secs());
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        clock.advance(restart_delay(0).as_secs());
+        let acts = tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert!(matches!(acts.as_slice(), [Act::Restart(r)] if r.attempt == 1));
+
+        let end = pacer.restart_finished(agent.view, clock.now(), RestartOutcome::StillLive);
+        assert_eq!(end, None);
+        let stored = pacer.stored();
+        let entry = stored.get(&agent.view).expect("entry must not be removed");
+        assert_eq!(entry.restart_attempts, 0);
+        assert!(matches!(entry.brief, BriefState::Sent { .. }));
+        assert_eq!(entry.pending.events().len(), 1);
+
+        agent.elsewhere = None;
+        clock.advance(EVENT_COALESCE.as_secs());
+        tick(&mut pacer, &clock, 600, std::slice::from_mut(&mut agent));
+        assert_eq!(agent.received.len(), 2);
+        assert_eq!(agent.received[1].1, PassKind::Pass);
+        assert!(
+            agent
+                .last_prompt()
+                .contains("checks failing: https://github.com/o/r/pull/77")
+        );
+    }
+
+    #[test]
+    fn sanitize_for_typing_replaces_tabs_and_worst_case_prompt_fits_answer_bytes_max() {
+        assert_eq!(sanitize_for_typing("a\tb\r\nc\x1b[31md"), "a b\nc[31md");
+        assert_eq!(sanitize_field("a \x00 b").as_deref(), Some("a b"));
+
+        let mut events = PendingEvents::default();
+        let max_str = "x".repeat(EVENT_FIELD_BYTES_MAX);
+        let max_path = format!("/{}", "p".repeat(EVENT_FIELD_BYTES_MAX - 1));
+        for idx in 0..(PENDING_EVENTS_MAX + 3) {
+            events.push(PendingEvent {
+                at: UNIX_EPOCH + Duration::from_secs(1_765_000_000 + u64::try_from(idx).unwrap()),
+                project: Some(max_str.clone()),
+                detail: PendingDetail::FlowPaused {
+                    worktree: Some(max_path.clone()),
+                    pr: Some(max_str.clone()),
+                    reason: Some(max_str.clone()),
+                },
+            });
+        }
+        let prompt = format_pass_prompt(&events);
+        assert!(prompt.len() <= ANSWER_BYTES_MAX);
     }
 }
