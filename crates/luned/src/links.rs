@@ -2272,20 +2272,50 @@ pub(crate) fn remotes_gh_reads(dir: &Dir) -> Remotes {
 pub(crate) const REPOSITORY_CONFIG_KEYS: &str =
     r"^(remote\..*\.url|include(if\..*)?\.path|extensions\.worktreeconfig)$";
 
-pub(crate) fn repository_config(dir: &Dir) -> Remotes {
-    read_remotes(dir, |mut git| {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RepositoryConfig {
+    Listed(String),
+    Empty,
+    UnsharedEmpty,
+    Unread,
+}
+
+pub(crate) fn repository_config(dir: &Dir) -> RepositoryConfig {
+    let Some(candidate) = GitAncestors::default().candidate(dir) else {
+        return RepositoryConfig::Unread;
+    };
+    let dir = candidate.dir();
+    let list_in = |mut git: Git| {
         git.args(["--null", "--get-regexp", REPOSITORY_CONFIG_KEYS]);
-        match Remotes::of(git.run(ANSWER)) {
-            Remotes::Listed(text)
-                if !text
-                    .split_terminator('\0')
-                    .any(|entry| entry.starts_with("remote.")) =>
-            {
-                Remotes::Unlisted
-            }
-            other => other,
+        Remotes::of(git.run(ANSWER))
+    };
+    let has_remote = |text: &str| {
+        text.split_terminator('\0')
+            .any(|entry| entry.starts_with("remote."))
+    };
+    let listed_or_bare = |empty: RepositoryConfig| {
+        if !dir.as_path().is_dir() {
+            return RepositoryConfig::Unread;
         }
-    })
+        match git::common_within(dir, ANSWER) {
+            Common::BareUnread(bare) => match list_in(Git::of(&bare, "config")) {
+                Remotes::Listed(text) if has_remote(&text) => RepositoryConfig::Listed(text),
+                Remotes::Listed(_) => RepositoryConfig::UnsharedEmpty,
+                Remotes::Unlisted | Remotes::InBare(_) | Remotes::Unsaid(_) => {
+                    RepositoryConfig::Unread
+                }
+            },
+            Common::Of(_) => empty,
+            Common::NoRepository | Common::Gone | Common::Unsaid(_) => RepositoryConfig::Unread,
+        }
+    };
+    match list_in(Git::at(dir, "config")) {
+        Remotes::Listed(text) if has_remote(&text) => RepositoryConfig::Listed(text),
+        Remotes::Listed(_) => listed_or_bare(RepositoryConfig::UnsharedEmpty),
+        Remotes::Unlisted => listed_or_bare(RepositoryConfig::Empty),
+        Remotes::InBare(text) => RepositoryConfig::Listed(text),
+        Remotes::Unsaid(_) => RepositoryConfig::Unread,
+    }
 }
 
 fn remote_keys_in(dir: &Dir, keys: &'static str) -> Remotes {
