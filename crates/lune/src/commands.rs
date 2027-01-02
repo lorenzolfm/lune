@@ -1667,6 +1667,10 @@ fn update(folder: &Path, mux: bool) -> ExitCode {
 }
 
 async fn updated(folder: &Path, mux: bool) -> Result<Vec<String>, String> {
+    assert!(
+        !folder.as_os_str().is_empty(),
+        "daemon folder path is not empty"
+    );
     let installed =
         luned::builds::installed(luned::terminate::Program::Luned).ok_or_else(|| {
             "no luned on PATH says its build, so there is none to update to".to_owned()
@@ -1674,20 +1678,65 @@ async fn updated(folder: &Path, mux: bool) -> Result<Vec<String>, String> {
     if !mux {
         terminals_kept(folder, installed.build).await?;
     }
-    let mut said = vec![daemon::update_luned(folder, &installed).await?];
-    let current = daemon::current(folder).await?;
-    if let Some(why) = daemon::not_installed(folder, installed.build).await {
-        eprintln!("lune: {why}");
-    }
+    updated_with(
+        mux,
+        || daemon::update_mux(folder),
+        || daemon::update_luned(folder, &installed),
+        || async {
+            let current = daemon::current(folder).await?;
+            if let Some(why) = daemon::not_installed(folder, installed.build).await {
+                eprintln!("lune: {why}");
+            }
+            Ok(current)
+        },
+        |current| async move {
+            let request = luned::api::UpdateMuxRequest::default();
+            let response = current
+                .daemon
+                .update_mux(daemon::ASKING, request)
+                .await
+                .map_err(|error| causes(&error))?;
+            crate::update::MuxUpdated::parse(&response)
+        },
+    )
+    .await
+}
+
+async fn updated_with<C, FutMuxBefore, FutLuned, FutCurrent, FutMuxAfter>(
+    mux: bool,
+    update_mux_before: impl FnOnce() -> FutMuxBefore,
+    update_luned: impl FnOnce() -> FutLuned,
+    current_daemon: impl FnOnce() -> FutCurrent,
+    update_mux_after: impl FnOnce(C) -> FutMuxAfter,
+) -> Result<Vec<String>, String>
+where
+    FutMuxBefore: Future<Output = Result<daemon::PreUpdateMux, String>>,
+    FutLuned: Future<Output = Result<String, String>>,
+    FutCurrent: Future<Output = Result<C, String>>,
+    FutMuxAfter: Future<Output = Result<crate::update::MuxUpdated, String>>,
+{
+    let stopped_before = if mux {
+        match update_mux_before().await? {
+            daemon::PreUpdateMux::Updated(updated) if updated.was_stopped() => Some(updated),
+            daemon::PreUpdateMux::Updated(_)
+            | daemon::PreUpdateMux::NotRunning
+            | daemon::PreUpdateMux::Unimplemented => None,
+        }
+    } else {
+        None
+    };
+    let expected_lines = if mux { 2 } else { 1 };
+    let mut said = Vec::with_capacity(expected_lines);
+    said.push(update_luned().await?);
+    let current = current_daemon().await?;
     if mux {
-        let request = luned::api::UpdateMuxRequest::default();
-        let updated = current
-            .daemon
-            .update_mux(daemon::ASKING, request)
-            .await
-            .map_err(|error| causes(&error))?;
-        said.push(crate::update::mux_said(&updated)?);
+        let updated = match stopped_before {
+            Some(updated) => updated,
+            None => update_mux_after(current).await?,
+        };
+        said.push(updated.said());
     }
+    assert_eq!(said.len(), expected_lines);
     Ok(said)
 }
 
@@ -2234,5 +2283,183 @@ mod tests {
         assert_eq!(stdout.lines().count(), SSH_LIST_LINES_MAX);
         assert!(stderr.contains("lune: hosts file: 1 more unread lines omitted"));
         assert!(stderr.contains("lune: hosts file: 1 more saved hosts omitted"));
+    }
+
+    #[test]
+    fn cli_combined_update_updates_mux_before_stopping_luned_and_captures_snapshots() {
+        use std::cell::RefCell;
+
+        use crate::daemon::PreUpdateMux;
+        use crate::update::MuxUpdated;
+
+        struct MockDaemon {
+            events: Vec<&'static str>,
+            live_terminals: Vec<&'static str>,
+            snapshots: Vec<&'static str>,
+            mux_running: Option<&'static str>,
+        }
+
+        let state = RefCell::new(MockDaemon {
+            events: Vec::new(),
+            live_terminals: vec!["agent-claude", "agent-codex"],
+            snapshots: Vec::new(),
+            mux_running: Some("0.3.0+1"),
+        });
+
+        let tasks = luned::tasks::shared();
+        let said = tasks
+            .block_on(super::updated_with(
+                true,
+                || async {
+                    let mut state = state.borrow_mut();
+                    state.events.push("update_mux(old)");
+                    state.snapshots = state.live_terminals.clone();
+                    let from = state.mux_running.take().map(str::to_owned);
+                    Ok(PreUpdateMux::Updated(MuxUpdated::Stopped {
+                        from,
+                        to: "0.3.0+2".to_owned(),
+                    }))
+                },
+                || async {
+                    let mut state = state.borrow_mut();
+                    state.events.push("stop_luned");
+                    state.live_terminals.clear();
+                    Ok("luned 0.3.0+1 → 0.3.0+2".to_owned())
+                },
+                || async {
+                    let mut state = state.borrow_mut();
+                    state.events.push("start_luned");
+                    state.mux_running = None;
+                    Ok(())
+                },
+                |()| async { unreachable!("must not run fallback when old luned stopped mux") },
+            ))
+            .unwrap();
+
+        let state = state.into_inner();
+        assert_eq!(
+            state.events,
+            vec!["update_mux(old)", "stop_luned", "start_luned"]
+        );
+        assert_eq!(state.snapshots, vec!["agent-claude", "agent-codex"]);
+        assert_eq!(said.len(), 2);
+        assert_eq!(said[0], "luned 0.3.0+1 → 0.3.0+2");
+        assert!(said[1].contains("0.3.0+1 → 0.3.0+2"), "{}", said[1]);
+        assert!(
+            said[1].contains("Terminal service updated"),
+            "expected Stopped summary, got: {}",
+            said[1]
+        );
+    }
+
+    #[test]
+    fn cli_combined_update_falls_back_after_restart_when_old_luned_absent_unimplemented_or_kept() {
+        use std::cell::RefCell;
+
+        use crate::daemon::PreUpdateMux;
+        use crate::update::MuxUpdated;
+
+        let tasks = luned::tasks::shared();
+        for before in [
+            PreUpdateMux::NotRunning,
+            PreUpdateMux::Unimplemented,
+            PreUpdateMux::Updated(MuxUpdated::Kept {
+                to: "0.3.0+1".to_owned(),
+            }),
+        ] {
+            let events = RefCell::new(Vec::new());
+            let said = tasks
+                .block_on(super::updated_with(
+                    true,
+                    || async {
+                        events.borrow_mut().push("update_mux(old)");
+                        Ok(before)
+                    },
+                    || async {
+                        events.borrow_mut().push("stop_luned");
+                        Ok("luned 0.3.0+1 → 0.3.0+2".to_owned())
+                    },
+                    || async {
+                        events.borrow_mut().push("start_luned");
+                        Ok(())
+                    },
+                    |()| async {
+                        events.borrow_mut().push("update_mux(new)");
+                        Ok(MuxUpdated::Stopped {
+                            from: Some("0.3.0+1".to_owned()),
+                            to: "0.3.0+2".to_owned(),
+                        })
+                    },
+                ))
+                .unwrap();
+
+            assert_eq!(
+                events.into_inner(),
+                vec![
+                    "update_mux(old)",
+                    "stop_luned",
+                    "start_luned",
+                    "update_mux(new)"
+                ]
+            );
+            assert_eq!(said.len(), 2);
+            assert!(said[1].contains("0.3.0+1 → 0.3.0+2"), "{}", said[1]);
+        }
+    }
+
+    #[test]
+    fn cli_combined_update_aborts_before_stopping_luned_when_update_mux_fails() {
+        use std::cell::RefCell;
+
+        let events = RefCell::new(Vec::new());
+        let tasks = luned::tasks::shared();
+        let result = tasks.block_on(super::updated_with(
+            true,
+            || async {
+                events.borrow_mut().push("update_mux(old):err");
+                Err("mux update failed".to_owned())
+            },
+            || async {
+                events.borrow_mut().push("stop_luned");
+                Ok("luned 0.3.0+1 → 0.3.0+2".to_owned())
+            },
+            || async {
+                events.borrow_mut().push("start_luned");
+                Ok(())
+            },
+            |()| async {
+                events.borrow_mut().push("update_mux(new)");
+                unreachable!("must not run after failure")
+            },
+        ));
+
+        assert_eq!(result, Err("mux update failed".to_owned()));
+        assert_eq!(events.into_inner(), vec!["update_mux(old):err"]);
+    }
+
+    #[test]
+    fn cli_luned_only_update_skips_mux_update_before_and_after() {
+        use std::cell::RefCell;
+
+        let events = RefCell::new(Vec::new());
+        let tasks = luned::tasks::shared();
+        let said = tasks
+            .block_on(super::updated_with(
+                false,
+                || async { unreachable!("must not call update_mux_before when mux is false") },
+                || async {
+                    events.borrow_mut().push("stop_luned");
+                    Ok("luned 0.3.0+1 → 0.3.0+2".to_owned())
+                },
+                || async {
+                    events.borrow_mut().push("start_luned");
+                    Ok(())
+                },
+                |()| async { unreachable!("must not call update_mux_after when mux is false") },
+            ))
+            .unwrap();
+
+        assert_eq!(events.into_inner(), vec!["stop_luned", "start_luned"]);
+        assert_eq!(said, vec!["luned 0.3.0+1 → 0.3.0+2"]);
     }
 }
