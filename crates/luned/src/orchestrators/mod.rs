@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{Harness, LaunchOptions};
 use lune_domain::projects::{Dir, ProjectId, Role, VIEWS_MAX, ViewId, WorktreeId};
@@ -25,8 +25,11 @@ use crate::needs;
 use crate::tasks;
 use crate::watch::Troubles;
 
-use config::{BriefTarget, CachedConfig, PASS_PROMPT};
-use pacer::{Act, DuePass, End, Observed, Pacer, PassKind, PublicStatus, Standing, TickTime};
+use config::{BriefTarget, CachedConfig};
+use pacer::{
+    Act, DuePass, End, Observed, Pacer, PassKind, PublicStatus, Restart, RestartOutcome, Standing,
+    TickTime,
+};
 use store::OrchestratorStore;
 
 const CHANNEL_CAP: usize = 128;
@@ -123,13 +126,27 @@ pub enum Command {
     List {
         answer: oneshot::Sender<Result<api::ListOrchestratorsResponse, String>>,
     },
-    JournalEvent(Box<Noted>),
+    JournalEvent {
+        noted: Box<Noted>,
+        at: SystemTime,
+    },
     PassDelivered {
         view: ViewId,
         kind: PassKind,
         at: TickTime,
         result: Result<(), String>,
     },
+    RestartFinished {
+        old_view: ViewId,
+        harness: Harness,
+        result: Result<layouts::RestartOrchestratorReply, String>,
+    },
+}
+
+enum DispatchAct {
+    Send(DuePass),
+    Wake(ViewId),
+    Restart(Restart),
 }
 
 pub fn ask<T>(
@@ -148,11 +165,14 @@ pub fn start(
 ) -> io::Result<SyncSender<Command>> {
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAP);
     let journal_tx = tx.clone();
-    journal::subscribe(journal::SubscriberId::Orchestrators, move |noted| {
+    journal::subscribe(journal::SubscriberId::Orchestrators, move |noted, at| {
         if !pacer::is_early_wake_event(noted.kind) {
             return;
         }
-        match journal_tx.try_send(Command::JournalEvent(Box::new(noted.clone()))) {
+        match journal_tx.try_send(Command::JournalEvent {
+            noted: Box::new(noted.clone()),
+            at,
+        }) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}
             Err(TrySendError::Full(_)) => {
                 log::say("orchestrators: journal channel full; dropped early-wake event");
@@ -237,8 +257,12 @@ impl Actor {
                 let result = self.list_orchestrators();
                 let _ = answer.send(result);
             }
-            Command::JournalEvent(noted) => {
-                self.pacer.on_journal_event(&noted);
+            Command::JournalEvent { noted, at } => {
+                let now = TickTime {
+                    wall: at,
+                    mono: Instant::now(),
+                };
+                self.pacer.on_journal_event(&noted, now);
             }
             Command::PassDelivered {
                 view,
@@ -257,6 +281,43 @@ impl Actor {
                 };
                 self.pacer.delivered(view, kind, at, ok);
                 self.persist_and_push();
+            }
+            Command::RestartFinished {
+                old_view,
+                harness,
+                result,
+            } => {
+                let outcome = match result {
+                    Ok(layouts::RestartOrchestratorReply::Started(opened)) => {
+                        log::say(&format!(
+                            "orchestrator view {old_view}: restarted as view {} with {}",
+                            opened.view,
+                            harness.program()
+                        ));
+                        RestartOutcome::Started {
+                            new_view: opened.view,
+                            role: opened.role,
+                            project: opened.project_name,
+                            harness,
+                        }
+                    }
+                    Ok(layouts::RestartOrchestratorReply::StillLive) => RestartOutcome::StillLive,
+                    Ok(layouts::RestartOrchestratorReply::Closed) => RestartOutcome::Closed,
+                    Err(why) => {
+                        self.troubles.say(format!(
+                            "orchestrator view {old_view} restart failed: {why}"
+                        ));
+                        RestartOutcome::Failed
+                    }
+                };
+                let end = self
+                    .pacer
+                    .restart_finished(old_view, TickTime::now(), outcome);
+                self.persist();
+                if let Some(end) = end {
+                    self.note_end_and_open_need(&end);
+                }
+                self.push_statuses();
             }
         }
     }
@@ -401,15 +462,25 @@ impl Actor {
             .pacer
             .step(now, config.pass_interval(), &observed, facts.kept);
         assert!(acts.len() <= observed.len());
-        self.persist_and_push();
+        self.persist();
+        let mut dispatch = Vec::with_capacity(acts.len());
         for act in acts {
             match act {
-                Act::Send(pass) => self.spawn_delivery(pass),
-                Act::Wake(view) => {
+                Act::NoteEnd(end) => self.note_end_and_open_need(&end),
+                Act::Send(pass) => dispatch.push(DispatchAct::Send(pass)),
+                Act::Wake(view) => dispatch.push(DispatchAct::Wake(view)),
+                Act::Restart(restart) => dispatch.push(DispatchAct::Restart(restart)),
+            }
+        }
+        self.push_statuses();
+        for act in dispatch {
+            match act {
+                DispatchAct::Send(pass) => self.spawn_delivery(pass),
+                DispatchAct::Wake(view) => {
                     log::say(&format!("orchestrator view {view}: waking it for a pass"));
                     let _ = self.layouts.send(layouts::Command::WakeSleeping { view });
                 }
-                Act::NoteEnd(end) => note_end(&end),
+                DispatchAct::Restart(restart) => self.spawn_restart(&restart),
             }
         }
         self.troubles.done();
@@ -424,9 +495,9 @@ impl Actor {
                         Role::MainOrchestrator => BriefTarget::Main,
                         Role::ProjectOrchestrator => BriefTarget::Project(pass.project.clone()),
                     };
-                    config::brief_for(&target)
+                    config::brief_for(&target).map(|text| pacer::sanitize_for_typing(&text))
                 }
-                PassKind::Pass => Ok(PASS_PROMPT.to_owned()),
+                PassKind::Pass => Ok(pacer::format_pass_prompt(&pass.events)),
             };
             let result = prompt.and_then(|text| {
                 answers::deliver_prompt(pass.key, pass.harness, &text)
@@ -441,6 +512,69 @@ impl Actor {
         });
     }
 
+    fn spawn_restart(&self, restart: &Restart) {
+        let label = match restart.role {
+            Role::MainOrchestrator => needs::MAIN,
+            Role::ProjectOrchestrator => &restart.project,
+        };
+        let view = restart.view;
+        let harness = restart.harness;
+        log::say(&format!(
+            "orchestrator {label} ended (view {view}): restarting with {} (try {} of {})",
+            harness.program(),
+            restart.attempt,
+            pacer::RESTART_TRIES_MAX
+        ));
+        let layouts = self.layouts.clone();
+        let reply = self.self_tx.clone();
+        tasks::shared().spawn_blocking(move || {
+            let launch_options =
+                LaunchOptions::default().with_defaults(&agent_defaults::load_for(harness));
+            let result = layouts::ask(&layouts, |answer| layouts::Command::RestartOrchestrator {
+                ended: view,
+                harness,
+                launch_options,
+                answer,
+            })
+            .ok_or_else(|| "luned's layouts actor stopped".to_owned())
+            .and_then(|inner| inner);
+            let _ = reply.send(Command::RestartFinished {
+                old_view: view,
+                harness,
+                result,
+            });
+        });
+    }
+
+    fn note_end_and_open_need(&mut self, end: &End) {
+        note_end(end);
+        let project = match end.role {
+            Role::MainOrchestrator => needs::MAIN,
+            Role::ProjectOrchestrator => &end.project,
+        };
+        let what = format!(
+            "{project} orchestrator kept ending after {} tries",
+            end.tries
+        );
+        let action = match end.role {
+            Role::MainOrchestrator => {
+                "inspect it and run lune orchestrate --main or press Enter on its row".to_owned()
+            }
+            Role::ProjectOrchestrator => {
+                format!("inspect it and run lune orchestrate {project} or press Enter on its row")
+            }
+        };
+        match needs::Asked::of(project, &what, &action)
+            .and_then(|asked| needs::open_and_notify(&self.core, &asked, SystemTime::now()))
+        {
+            Ok(_) => {}
+            Err(why) => {
+                self.troubles
+                    .say(format!("orchestrator {project} need not opened: {why}"));
+            }
+        }
+    }
+
     fn harness_of(&self, fact: &OrchestratorFact) -> Option<Harness> {
         fact.standing
             .harness()
@@ -452,13 +586,17 @@ impl Actor {
             .ok_or_else(|| "luned's core actor stopped".to_owned())
     }
 
-    fn persist_and_push(&mut self) {
+    fn persist(&mut self) {
         if (!self.store.has_persisted() || !self.pacer.matches_stored(self.store.entries()))
             && let Err(why) = self.store.save(self.pacer.stored())
         {
             self.troubles
                 .say(format!("orchestrator state not saved: {why}"));
         }
+    }
+
+    fn persist_and_push(&mut self) {
+        self.persist();
         self.push_statuses();
     }
 
@@ -508,8 +646,8 @@ fn note_end(end: &End) {
     };
     journal::say(
         &format!(
-            "orchestrator {project} ended (view {}), and gets no pass until it is started again",
-            end.view
+            "orchestrator {project} ended (view {}) after {} tries, and gets no pass until it is started again",
+            end.view, end.tries
         ),
         noted,
     );

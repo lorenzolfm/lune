@@ -25,8 +25,6 @@ pub const MAIN_FILE: &str = "main.md";
 
 pub const MAIN_STATE_FOLDER: &str = "Orchestrator";
 
-pub const PASS_PROMPT: &str = "run one pass";
-
 pub const SKILL: &str = include_str!("../../../../skills/lune-orchestrator/SKILL.md");
 
 const SKILL_NAME: &str = "lune-orchestrator";
@@ -42,7 +40,6 @@ const _: () = assert!(PASS_SECS_DEFAULT >= PASS_SECS_MIN);
 const _: () = assert!(PASS_SECS_DEFAULT <= PASS_SECS_MAX);
 const _: () = assert!(CONFIG_KEYS_MAX > 0);
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
-const _: () = assert!(!PASS_PROMPT.is_empty() && PASS_PROMPT.len() < ANSWER_BYTES_MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PassSecs(u64);

@@ -867,7 +867,7 @@ impl TalkHandle {
 
         if subscribe_journal {
             let journal_tx = tx.clone();
-            journal::subscribe(SubscriberId::Talk, move |noted| {
+            journal::subscribe(SubscriberId::Talk, move |noted, _| {
                 if !is_push_journal_kind(noted.kind) {
                     return;
                 }

@@ -1631,6 +1631,7 @@ fn pending_checks_are_asked_about_again_soon_and_stand_stale_where_gh_fails() {
 
 const LISTENED: &str = "--follow --resource https://github.com/owner/repo/pull/7 --event \
     com.github.pull_request.check_suite.status.changed.v1,\
+    com.github.pull_request.comment.created.v1,\
     com.github.pull_request.head.changed.v1,\
     com.github.pull_request.merge_conflict.v1,\
     com.github.pull_request.review.submitted.v1,\

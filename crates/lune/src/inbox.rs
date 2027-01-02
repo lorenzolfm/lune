@@ -216,6 +216,8 @@ impl ActivityBucket {
                 | Kind::ChecksPassing
                 | Kind::PrMerged
                 | Kind::PrClosed
+                | Kind::PrCommented
+                | Kind::PrReviewed
                 | Kind::IssueFiled => ActivityBucket::PullRequests,
                 Kind::ReviewPosted | Kind::AckPosted => ActivityBucket::Reviews,
                 Kind::NeedsYou | Kind::NeedsYouDone | Kind::RestartResumed | Kind::TalkQueue => {

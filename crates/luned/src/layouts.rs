@@ -295,6 +295,12 @@ pub enum Command {
         ended: Option<ViewId>,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+    RestartOrchestrator {
+        ended: ViewId,
+        harness: Harness,
+        launch_options: LaunchOptions,
+        answer: oneshot::Sender<Result<RestartOrchestratorReply, String>>,
+    },
     WakeSleeping {
         view: ViewId,
     },
@@ -1602,6 +1608,22 @@ fn default_branch_subfolder(project_dir: &Dir) -> Option<String> {
     (!branch.is_empty()).then(|| branch.to_owned())
 }
 
+#[derive(Clone, Debug)]
+pub enum RestartOrchestratorReply {
+    Started(crate::orchestrators::OpenedOrchestrator),
+    StillLive,
+    Closed,
+}
+
+enum RestartStart {
+    Done(RestartOrchestratorReply),
+    Opening {
+        pending: Pending<MakeCall, Opening>,
+        replaces: ViewId,
+        opened: crate::orchestrators::OpenedOrchestrator,
+    },
+}
+
 enum Opener {
     Client(ClientId),
     Flow {
@@ -1611,6 +1633,11 @@ enum Opener {
     Orchestrator {
         opened: crate::orchestrators::OpenedOrchestrator,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
+    },
+    RestartOrchestrator {
+        replaces: ViewId,
+        opened: crate::orchestrators::OpenedOrchestrator,
+        answer: oneshot::Sender<Result<RestartOrchestratorReply, String>>,
     },
     Terminal {
         answer: oneshot::Sender<Result<OpenedTerminal, String>>,
@@ -2320,6 +2347,31 @@ impl Layouts {
                     let _ = answer.send(Err(why));
                 }
             },
+            Command::RestartOrchestrator {
+                ended,
+                harness,
+                launch_options,
+                answer,
+            } => match self.restart_orchestrator(ended, harness, &launch_options) {
+                Ok(RestartStart::Done(reply)) => {
+                    let _ = answer.send(Ok(reply));
+                }
+                Ok(RestartStart::Opening {
+                    pending,
+                    replaces,
+                    opened,
+                }) => {
+                    let opener = Opener::RestartOrchestrator {
+                        replaces,
+                        opened,
+                        answer,
+                    };
+                    self.awaits_made(pending.call, OnMade::Open(pending.then, opener));
+                }
+                Err(why) => {
+                    let _ = answer.send(Err(why));
+                }
+            },
             Command::WakeSleeping { view } => self.wake_sleeping(view),
             Command::OpenTerminal {
                 worktree,
@@ -2746,6 +2798,14 @@ impl Layouts {
                     Ok(HeardMade::Ended) => Err(ended_before_answer(terminal)),
                     Err(why) => Err(why),
                 };
+                let _ = answer.send(result);
+            }
+            Opener::RestartOrchestrator {
+                replaces,
+                opened,
+                answer,
+            } => {
+                let result = self.finish_orchestrator_restart(terminal, replaces, opened, made);
                 let _ = answer.send(result);
             }
             Opener::Terminal { answer } => {
@@ -4979,6 +5039,141 @@ impl Layouts {
                 self.open_project_orchestrator(&name, &argv, ended)
             }
         }
+    }
+
+    fn restart_orchestrator(
+        &mut self,
+        ended: ViewId,
+        harness: Harness,
+        launch_options: &LaunchOptions,
+    ) -> Result<RestartStart, String> {
+        let found = self
+            .kept()?
+            .orchestrators()
+            .find(|(_, _, terminal, _)| terminal.id().view() == ended)
+            .map(|(project, worktree, terminal, role)| {
+                (
+                    project.id(),
+                    project.name().as_str().to_owned(),
+                    worktree,
+                    terminal.id(),
+                    role,
+                )
+            });
+        let Some((project, project_name, worktree, old_terminal, role)) = found else {
+            return Ok(RestartStart::Done(RestartOrchestratorReply::Closed));
+        };
+        if self.is_orchestrator_live(old_terminal, Some(ended)) {
+            return Ok(RestartStart::Done(RestartOrchestratorReply::StillLive));
+        }
+        if !self.calls.room() {
+            return Err(calls::UNCALLED.to_owned());
+        }
+        let argv = Argv::launch(harness, launch_options, None)?;
+        let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
+        let projects = self.kept()?;
+        let (held_project, found_wt) = projects
+            .find(worktree)
+            .ok_or_else(|| format!("no worktree has the id {worktree}"))?;
+        let size = self.worktree_size(worktree);
+        let view = terminal.view();
+        let (placed, inner) = if found_wt.layout().is_empty() {
+            (Placed::Alone, size)
+        } else {
+            placement(found_wt.layout(), None, BesideLaid::Tab, view, size)?
+        };
+        let folder = held_project
+            .folder(worktree)
+            .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
+        let cwd = folder.clone();
+        let label = Name::parse(ORCHESTRATOR_TERMINAL_NAME)?;
+        let made =
+            Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs()).named(Some(label));
+        self.changed(Change::Open {
+            worktree,
+            view: View::Terminal(made),
+            placed,
+            size,
+        })?;
+        let runs = RunsOwned::Command {
+            program: argv.program().to_owned(),
+            args: argv.args().to_vec(),
+            env: MuxEnv::default(),
+        };
+        let pending = self.spawned_runs(terminal, &cwd, runs, inner)?;
+        Ok(RestartStart::Opening {
+            pending,
+            replaces: ended,
+            opened: crate::orchestrators::OpenedOrchestrator {
+                project,
+                project_name,
+                worktree,
+                view,
+                role,
+                created: true,
+                replaced: Some(ended),
+            },
+        })
+    }
+
+    fn finish_orchestrator_restart(
+        &mut self,
+        terminal: TerminalViewId,
+        replaces: ViewId,
+        opened: crate::orchestrators::OpenedOrchestrator,
+        made: Result<HeardMade, String>,
+    ) -> Result<RestartOrchestratorReply, String> {
+        match made {
+            Ok(HeardMade::Kept) => {}
+            Ok(HeardMade::Ended) => return Err(ended_before_answer(terminal)),
+            Err(why) => return Err(why),
+        }
+        let still = self
+            .kept()?
+            .orchestrators()
+            .find(|(_, _, existing, _)| existing.id().view() == replaces)
+            .map(|(_, _, existing, role)| (existing.id(), role));
+        let Some((old_terminal, old_role)) = still else {
+            self.close_flow_view(opened.view, Asker::Flow);
+            return Ok(RestartOrchestratorReply::Closed);
+        };
+        if old_role != opened.role || self.is_orchestrator_live(old_terminal, Some(replaces)) {
+            self.close_flow_view(opened.view, Asker::Flow);
+            return Ok(RestartOrchestratorReply::StillLive);
+        }
+        let focused_clients: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(&client, held)| match &held.place {
+                ClientPlace::Showing {
+                    focus: Some(view), ..
+                } if *view == replaces => Some(client),
+                _ => None,
+            })
+            .collect();
+        if let Err(why) = self.changed(Change::SetRole {
+            terminal: replaces,
+            role: None,
+        }) {
+            self.close_flow_view(opened.view, Asker::Flow);
+            return Err(why);
+        }
+        if let Err(why) = self.changed(Change::SetRole {
+            terminal: opened.view,
+            role: Some(opened.role),
+        }) {
+            let _ = self.changed(Change::SetRole {
+                terminal: replaces,
+                role: Some(opened.role),
+            });
+            self.close_flow_view(opened.view, Asker::Flow);
+            return Err(why);
+        }
+        self.close_flow_view(replaces, Asker::Flow);
+        for client in focused_clients {
+            self.focus_on(Some(client), opened.view);
+        }
+        Ok(RestartOrchestratorReply::Started(opened))
     }
 
     fn reuse_or_replace_orchestrator(
@@ -14866,6 +15061,224 @@ mod tests {
         assert_eq!(reused_main.project, project_id);
         assert_eq!(reused_main.project_name, "hub");
         assert_eq!(reused_main.role, Role::MainOrchestrator);
+    }
+
+    #[test]
+    fn restart_orchestrator_keeps_ended_view_on_failure_and_guards_still_live_and_close() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let project_dir = scratch.path().join("demo");
+        fs::create_dir_all(&project_dir).unwrap();
+        let dir = Dir::parse(project_dir.to_str().unwrap()).unwrap();
+        let made = layouts
+            .store
+            .change(Change::AddProject {
+                spot: Spot::in_folder(dir, None),
+                name: None,
+            })
+            .unwrap();
+        let Some(Made::Project(project_id)) = made else {
+            panic!("adding folder project returns a project id");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project_id)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let argv = Argv::launch(Harness::ClaudeCode, &LaunchOptions::default(), None).unwrap();
+        let initial = match layouts
+            .open_orchestrator_in_worktree(
+                project_id,
+                "demo".to_owned(),
+                worktree,
+                Role::ProjectOrchestrator,
+                &argv,
+                None,
+            )
+            .unwrap()
+        {
+            OrchestratorOutcome::Opening { opened, .. } => opened,
+            OrchestratorOutcome::Ready(_) => panic!("initial open spawns a terminal"),
+        };
+        let ended_view = initial.view;
+
+        let unlooked = layouts
+            .restart_orchestrator(ended_view, Harness::ClaudeCode, &LaunchOptions::default())
+            .unwrap();
+        assert!(matches!(
+            unlooked,
+            RestartStart::Done(RestartOrchestratorReply::StillLive)
+        ));
+
+        layouts.looked = true;
+        layouts.awaiting.making.clear();
+        let (pending, replaces, opened) = match layouts
+            .restart_orchestrator(ended_view, Harness::ClaudeCode, &LaunchOptions::default())
+            .unwrap()
+        {
+            RestartStart::Opening {
+                pending,
+                replaces,
+                opened,
+            } => (pending, replaces, opened),
+            RestartStart::Done(_) => panic!("ended orchestrator must start a replacement"),
+        };
+        assert_eq!(replaces, ended_view);
+        assert_ne!(opened.view, ended_view);
+        let (_, still_ended) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(ended_view)
+            .expect("ended view stays held while replacement opens");
+        assert_eq!(still_ended.role(), Some(Role::ProjectOrchestrator));
+        let (_, pending_new) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(opened.view)
+            .expect("replacement view is opened without role yet");
+        assert_eq!(pending_new.role(), None);
+
+        let (tx, mut rx) = oneshot::channel();
+        layouts.opened(
+            pending.then,
+            Opener::RestartOrchestrator {
+                replaces,
+                opened: opened.clone(),
+                answer: tx,
+            },
+            Err("mux spawn failed".to_owned()),
+            Instant::now(),
+        );
+        let err = rx.try_recv().unwrap().unwrap_err();
+        assert_eq!(err, "mux spawn failed");
+        let (_, intact_ended) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(ended_view)
+            .expect("failed restart must leave ended orchestrator intact for retries");
+        assert_eq!(intact_ended.role(), Some(Role::ProjectOrchestrator));
+        assert!(
+            layouts
+                .kept()
+                .unwrap()
+                .holding_terminal(opened.view)
+                .is_none(),
+            "failed replacement must be unopened"
+        );
+
+        let (pending_closed, replaces_closed, opened_closed) = match layouts
+            .restart_orchestrator(ended_view, Harness::ClaudeCode, &LaunchOptions::default())
+            .unwrap()
+        {
+            RestartStart::Opening {
+                pending,
+                replaces,
+                opened,
+            } => (pending, replaces, opened),
+            RestartStart::Done(_) => panic!("second restart attempt must open"),
+        };
+        let (tx_closed, mut rx_closed) = oneshot::channel();
+        layouts
+            .changed(Change::SetRole {
+                terminal: ended_view,
+                role: None,
+            })
+            .unwrap();
+        layouts.opened(
+            pending_closed.then,
+            Opener::RestartOrchestrator {
+                replaces: replaces_closed,
+                opened: opened_closed.clone(),
+                answer: tx_closed,
+            },
+            Ok((
+                TerminalKey {
+                    id: 98.try_into().unwrap(),
+                    made: OwnMade::from_nanos(98),
+                },
+                None,
+            )),
+            Instant::now(),
+        );
+        assert!(matches!(
+            rx_closed.try_recv().unwrap().unwrap(),
+            RestartOrchestratorReply::Closed
+        ));
+        assert!(
+            layouts
+                .awaiting
+                .closing
+                .values()
+                .any(|(closing, asker)| closing.view == opened_closed.view
+                    && matches!(asker, Asker::Flow)),
+            "replacement must close if ended view left orchestrator role in flight"
+        );
+
+        layouts
+            .changed(Change::SetRole {
+                terminal: ended_view,
+                role: Some(Role::ProjectOrchestrator),
+            })
+            .unwrap();
+        let (pending2, replaces2, opened2) = match layouts
+            .restart_orchestrator(ended_view, Harness::ClaudeCode, &LaunchOptions::default())
+            .unwrap()
+        {
+            RestartStart::Opening {
+                pending,
+                replaces,
+                opened,
+            } => (pending, replaces, opened),
+            RestartStart::Done(_) => panic!("third restart attempt must open"),
+        };
+        let (tx2, mut rx2) = oneshot::channel();
+        layouts.opened(
+            pending2.then,
+            Opener::RestartOrchestrator {
+                replaces: replaces2,
+                opened: opened2.clone(),
+                answer: tx2,
+            },
+            Ok((
+                TerminalKey {
+                    id: 99.try_into().unwrap(),
+                    made: OwnMade::from_nanos(99),
+                },
+                None,
+            )),
+            Instant::now(),
+        );
+        let reply = rx2.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            reply,
+            RestartOrchestratorReply::Started(started) if started.view == opened2.view
+        ));
+        let (_, promoted) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(opened2.view)
+            .expect("successful replacement stands with orchestrator role");
+        assert_eq!(promoted.role(), Some(Role::ProjectOrchestrator));
+        let (_, demoted_ended) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(ended_view)
+            .unwrap();
+        assert_eq!(demoted_ended.role(), None);
+        assert!(
+            layouts
+                .awaiting
+                .closing
+                .values()
+                .any(|(closing, asker)| closing.view == ended_view && matches!(asker, Asker::Flow)),
+            "ended view is closed once replacement succeeds"
+        );
     }
 
     #[test]

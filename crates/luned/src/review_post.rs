@@ -1446,6 +1446,7 @@ pub fn post_at(
 
         let review_url =
             ReviewLink::parse_for_pull(&created.html_url, page).map_err(Unposted::InDoubt)?;
+        crate::github::note_own_post(created.node_id.as_deref(), review_url.url());
         matched_findings = match created.id {
             Some(review_id) => match fetch_review_comments(page, dir, review_id) {
                 Ok(comments) => match_comment_urls(&postable, &comments, page, &review_url),
@@ -1611,6 +1612,7 @@ fn reduce_reply_outcomes(
         match outcome {
             Ok(created) => match ReviewLink::parse_for_pull(&created.html_url, context.page) {
                 Ok(reply_url) => {
+                    crate::github::note_own_post(created.node_id.as_deref(), reply_url.url());
                     if first_review_url.is_none() {
                         *first_review_url = Some(reply_url.clone());
                     }
@@ -1852,6 +1854,8 @@ impl PostPayload for ReplyPayload<'_> {
 
 #[derive(Deserialize)]
 struct RawCreatedReply {
+    #[serde(default)]
+    node_id: Option<String>,
     html_url: String,
 }
 
@@ -1865,6 +1869,8 @@ struct RawPullHead {
 struct RawCreatedReview {
     #[serde(default)]
     id: Option<u64>,
+    #[serde(default)]
+    node_id: Option<String>,
     html_url: String,
 }
 
@@ -3187,6 +3193,7 @@ mod tests {
             entered.fetch_add(1, Ordering::SeqCst);
             barrier.wait();
             Ok(RawCreatedReply {
+                node_id: None,
                 html_url: format!(
                     "https://github.com/acme/widget/pull/42#discussion_r{}",
                     reply.comment_id().get()
@@ -3267,6 +3274,7 @@ mod tests {
                 successor_done[predecessor].wait();
             }
             Ok(RawCreatedReply {
+                node_id: None,
                 html_url: format!(
                     "https://github.com/acme/widget/pull/42#discussion_r{}",
                     reply.comment_id().get()
@@ -3356,6 +3364,7 @@ mod tests {
 
         let outcomes = vec![
             Some(Ok(RawCreatedReply {
+                node_id: None,
                 html_url: "https://github.com/acme/widget/pull/42#discussion_r101".to_owned(),
             })),
             Some(Err(Unposted::Refused("HTTP 422 rejected".to_owned()))),
@@ -3402,6 +3411,7 @@ mod tests {
 
         let outcomes = vec![
             Some(Ok(RawCreatedReply {
+                node_id: None,
                 html_url: "https://github.com/acme/widget/pull/42#discussion_r101".to_owned(),
             })),
             Some(Err(Unposted::InDoubt("timeout on r2".to_owned()))),
@@ -3450,9 +3460,11 @@ mod tests {
 
         let outcomes = vec![
             Some(Ok(RawCreatedReply {
+                node_id: None,
                 html_url: "https://evil.example/acme/widget/pull/42#discussion_r101".to_owned(),
             })),
             Some(Ok(RawCreatedReply {
+                node_id: None,
                 html_url: "https://github.com/acme/widget/pull/42#discussion_r102".to_owned(),
             })),
         ];

@@ -513,7 +513,7 @@ if [ "$1 $2 $3" = "pr list --base" ]; then
     echo '[]'
     exit 0
 fi
-viewed="state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,closingIssuesReferences,title"
+viewed="state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,closingIssuesReferences,title,comments,reviews"
 if [ "$#" = 4 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = "$viewed" ]; then
     if [ -f "$pulls/switch" ]; then
         git switch -q "$(cat "$pulls/switch")" || exit 1

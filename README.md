@@ -160,9 +160,15 @@ and on the others you watch, and what the agent in each terminal is doing.
   from this machine and every other one reached.
 - **Orchestrators**: `lune orchestrate <project>` and `lune orchestrate --main`
   start agents that keep projects shipping, paced by luned, and taught by the
-  `lune-orchestrator` skill. A pass that comes due wakes one that sleeps. When
-  one ends, lune says so once and waits for you to start it again: press
-  `Enter` on its row, or run the same command. They note each pass with
+  `lune-orchestrator` skill. Each pass wakes on a timer or sooner when a flow
+  pauses, lands, finishes, or aborts, checks fail, a collaborator comments or
+  reviews an open pull request, or a need is done, and lists what happened
+  since the last delivered pass. A pass that comes due wakes one that sleeps.
+  When a paced one ends, luned starts it again in the same place with the same
+  harness and sends its brief, with a growing delay up to a fixed maximum of
+  tries. After the last try, lune says so once and opens a need: press `Enter`
+  on its row, or run the same command to start it again. One you stopped or
+  closed stays stopped. They note each pass with
   `lune journal note`, and ask you for what only you can do with
   `lune needs "<what>" --do "<action>"`:
   said aloud once per cause, and shown in the Dashboard's Needs you, the tray
@@ -695,8 +701,8 @@ through `5` pick a section. `Tab` and `Shift Tab` cycle through the lists.
 Click a tab or use `Space l w`, `Space l f`, `Space l r`, `Space l d` or
 `Space l o`. The sections are also in the command palette (`Cmd+K`).
 `Enter` opens the selected orchestrator's view, a flow's worktree or a review's
-findings. On an orchestrator that ended, here or on its row in Work, `Enter`
-starts it again in the same place. `y y` yanks the flow's or the review's pull
+findings. On an orchestrator that ended after its restart tries or after being
+stopped, here or on its row in Work, `Enter` starts it again in the same place. `y y` yanks the flow's or the review's pull
 request link. Each list keeps its own cursor and scroll, and the sidebar opens
 on the list it showed last.
 

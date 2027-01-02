@@ -9631,7 +9631,6 @@ impl App {
                 self.ask_landed_after_merges(now.steady);
                 changed |= self.hear_restart_notices(restart_notices);
                 changed |= self.hear_launch_warnings(launch_warnings);
-                changed |= self.hear_orchestrator_ends(now.system);
                 let (ready_worktrees, any_ready_review) = self.check_watched_review_transitions();
                 reviewed_worktrees.extend(ready_worktrees);
                 if any_ready_review && self.sidebar.showing() == Showing::Reviews {
@@ -9699,6 +9698,7 @@ impl App {
                     self.sidebar.notify(Level::Error, why);
                     changed = true;
                 }
+                changed |= self.hear_orchestrator_ends(now.system);
                 changed
                     || matches!(self.over, Some(Over::Picker(_) | Over::Forwards(_)))
                     || self.chrome_changed(now.system)

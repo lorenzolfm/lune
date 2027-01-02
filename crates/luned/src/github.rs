@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -20,6 +20,7 @@ use lune_protocol::github::{
 };
 use lune_protocol::linear::LinearIssuePage;
 use lune_protocol::said;
+use lune_protocol::telemetry::parse_rfc3339_utc;
 use serde::Deserialize;
 
 use crate::checks;
@@ -104,8 +105,24 @@ impl Found {
 const VIEWED: &str = concat!(
     "state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,",
     "headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,",
-    "closingIssuesReferences,title",
+    "closingIssuesReferences,title,comments,reviews",
 );
+
+pub const PULL_POSTS_MAX: usize = 20;
+
+const POST_ID_BYTES_MAX: usize = 128;
+
+const POST_URL_BYTES_MAX: usize = 512;
+
+const POST_AUTHOR_BYTES_MAX: usize = 64;
+
+const OWN_POSTS_MAX: usize = 512;
+
+const _: () = assert!(PULL_POSTS_MAX > 0);
+const _: () = assert!(POST_ID_BYTES_MAX > 0);
+const _: () = assert!(POST_URL_BYTES_MAX > 0);
+const _: () = assert!(POST_AUTHOR_BYTES_MAX > 0);
+const _: () = assert!(OWN_POSTS_MAX > 0);
 
 const STORED_ISSUE: &str = "lune-issue";
 
@@ -136,6 +153,357 @@ struct Viewed {
     closing_issues_references: Vec<ClosingIssue>,
     #[serde(default)]
     title: String,
+    #[serde(default)]
+    comments: Vec<GhPullComment>,
+    #[serde(default)]
+    reviews: Vec<GhPullReview>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PullPostKind {
+    Comment,
+    Review,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullPost {
+    pub kind: PullPostKind,
+    pub id: String,
+    pub author: String,
+    pub url: String,
+    pub created_at: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum GhAuthorAssociation {
+    Owner,
+    Member,
+    Collaborator,
+    #[serde(other)]
+    Other,
+}
+
+impl GhAuthorAssociation {
+    const fn can_write(self) -> bool {
+        matches!(
+            self,
+            GhAuthorAssociation::Owner
+                | GhAuthorAssociation::Member
+                | GhAuthorAssociation::Collaborator
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct GhPostAuthor {
+    #[serde(default, rename = "__typename")]
+    typename: Option<String>,
+    #[serde(default, alias = "isBot")]
+    is_bot: Option<bool>,
+    #[serde(default)]
+    login: String,
+}
+
+impl GhPostAuthor {
+    fn human_login(&self) -> Option<String> {
+        if self
+            .typename
+            .as_deref()
+            .is_some_and(|kind| !kind.eq_ignore_ascii_case("User"))
+        {
+            return None;
+        }
+        if self.is_bot == Some(true) {
+            return None;
+        }
+        sanitize_author_login(&self.login)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GhPullComment {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    author: Option<GhPostAuthor>,
+    #[serde(default)]
+    author_association: Option<GhAuthorAssociation>,
+    #[serde(default)]
+    created_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GhPullReview {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    author: Option<GhPostAuthor>,
+    #[serde(default)]
+    author_association: Option<GhAuthorAssociation>,
+    #[serde(default)]
+    submitted_at: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+}
+
+fn sanitize_author_login(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > POST_AUTHOR_BYTES_MAX {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("app/") || lower.ends_with("[bot]") {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_post_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > POST_ID_BYTES_MAX {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn is_valid_post_fragment(fragment: &str) -> bool {
+    !fragment.is_empty()
+        && fragment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn validated_post_url(raw: Option<&str>, page: &PullPage) -> String {
+    let Some(raw) = raw.map(str::trim) else {
+        return page.url().to_owned();
+    };
+    if raw.is_empty()
+        || raw.len() > POST_URL_BYTES_MAX
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return page.url().to_owned();
+    }
+    let (base, fragment) = match raw.split_once('#') {
+        Some((base, fragment)) => (base, Some(fragment)),
+        None => (raw, None),
+    };
+    if fragment.is_some_and(|frag| !is_valid_post_fragment(frag)) {
+        return page.url().to_owned();
+    }
+    match PullPage::parse(base) {
+        Ok(parsed) if parsed.same_repository(page) && parsed.number() == page.number() => {
+            raw.to_owned()
+        }
+        _ => page.url().to_owned(),
+    }
+}
+
+pub(crate) fn collect_pull_posts(
+    page: &PullPage,
+    comments: Vec<GhPullComment>,
+    reviews: Vec<GhPullReview>,
+) -> Vec<PullPost> {
+    let mut posts = Vec::new();
+    let comment_skip = comments.len().saturating_sub(PULL_POSTS_MAX);
+    for comment in comments.into_iter().skip(comment_skip) {
+        if !comment
+            .author_association
+            .is_some_and(GhAuthorAssociation::can_write)
+        {
+            continue;
+        }
+        let Some(author) = comment.author.as_ref().and_then(GhPostAuthor::human_login) else {
+            continue;
+        };
+        let Some(id) = sanitize_post_id(&comment.id) else {
+            continue;
+        };
+        let url = validated_post_url(comment.url.as_deref(), page);
+        let created_at = comment.created_at.as_deref().and_then(parse_rfc3339_utc);
+        posts.push(PullPost {
+            kind: PullPostKind::Comment,
+            id,
+            author,
+            url,
+            created_at,
+        });
+    }
+    let review_skip = reviews.len().saturating_sub(PULL_POSTS_MAX);
+    for review in reviews.into_iter().skip(review_skip) {
+        if review
+            .state
+            .as_deref()
+            .is_some_and(|state| state.eq_ignore_ascii_case("PENDING"))
+        {
+            continue;
+        }
+        if !review
+            .author_association
+            .is_some_and(GhAuthorAssociation::can_write)
+        {
+            continue;
+        }
+        let Some(author) = review.author.as_ref().and_then(GhPostAuthor::human_login) else {
+            continue;
+        };
+        let Some(id) = sanitize_post_id(&review.id) else {
+            continue;
+        };
+        let url = validated_post_url(review.url.as_deref(), page);
+        let created_at = review
+            .submitted_at
+            .as_deref()
+            .or(review.created_at.as_deref())
+            .and_then(parse_rfc3339_utc);
+        posts.push(PullPost {
+            kind: PullPostKind::Review,
+            id,
+            author,
+            url,
+            created_at,
+        });
+    }
+    assert!(posts.len() <= PULL_POSTS_MAX * 2);
+    posts
+}
+
+#[derive(Default)]
+struct OwnPosts {
+    keys: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl OwnPosts {
+    fn insert(&mut self, key: String) {
+        if key.is_empty() || !self.set.insert(key.clone()) {
+            return;
+        }
+        if self.keys.len() >= OWN_POSTS_MAX
+            && let Some(oldest) = self.keys.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.keys.push_back(key);
+        assert!(self.keys.len() <= OWN_POSTS_MAX);
+        assert_eq!(self.keys.len(), self.set.len());
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
+}
+
+static OWN_POSTS: LazyLock<Mutex<OwnPosts>> = LazyLock::new(|| Mutex::new(OwnPosts::default()));
+
+fn normalize_post_url_key(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some((base, fragment)) = trimmed.split_once('#') {
+        format!("url:{}#{}", base.to_ascii_lowercase(), fragment)
+    } else {
+        format!("url:{}", trimmed.to_ascii_lowercase())
+    }
+}
+
+fn node_id_key(id: &str) -> String {
+    format!("id:{}", id.trim())
+}
+
+pub fn note_own_post(node_id: Option<&str>, url: &str) {
+    let mut own = locked(&OWN_POSTS);
+    if let Some(id) = node_id.and_then(sanitize_post_id) {
+        own.insert(node_id_key(&id));
+    }
+    let trimmed = url.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= POST_URL_BYTES_MAX
+        && !trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        own.insert(normalize_post_url_key(trimmed));
+    }
+}
+
+fn is_own_post(post: &PullPost) -> bool {
+    let own = locked(&OWN_POSTS);
+    own.contains(&node_id_key(&post.id)) || own.contains(&normalize_post_url_key(&post.url))
+}
+
+pub(crate) fn format_post_detail(author: &str, url: &str, page_url: &str) -> String {
+    if url == page_url {
+        format!("by {author}")
+    } else {
+        format!("by {author} at {url}")
+    }
+}
+
+pub(crate) fn parse_post_detail(detail: &str, page_url: Option<&str>) -> Option<(String, String)> {
+    let rest = detail.trim().strip_prefix("by ")?;
+    let (raw_author, raw_url) = match rest.split_once(" at ") {
+        Some((author, url)) => (author, Some(url)),
+        None => (rest, None),
+    };
+    let author = sanitize_author_login(raw_author)?;
+    let link = match (raw_url, page_url) {
+        (Some(url), Some(page_raw)) => {
+            if let Ok(page) = PullPage::parse(page_raw) {
+                validated_post_url(Some(url), &page)
+            } else {
+                return None;
+            }
+        }
+        (Some(url), None) => {
+            let trimmed = url.trim();
+            let (base, fragment) = match trimmed.split_once('#') {
+                Some((base, fragment)) => (base, Some(fragment)),
+                None => (trimmed, None),
+            };
+            if !trimmed.is_empty()
+                && trimmed.len() <= POST_URL_BYTES_MAX
+                && !trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_ascii_whitespace())
+                && fragment.is_none_or(is_valid_post_fragment)
+                && PullPage::parse(base).is_ok()
+            {
+                trimmed.to_owned()
+            } else {
+                return None;
+            }
+        }
+        (None, Some(page_raw)) => PullPage::parse(page_raw).ok()?.url().to_owned(),
+        (None, None) => return None,
+    };
+    Some((author, link))
 }
 
 #[derive(Deserialize)]
@@ -210,6 +578,7 @@ pub struct Pulled {
     pub closes: Closes,
     pub statuses_pending: bool,
     pub title: Option<FlowTitle>,
+    pub posts: Vec<PullPost>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,6 +685,7 @@ pub(crate) fn parse(said: &[u8]) -> Result<Pulled, String> {
         .map(|closing| closing.url.as_str())
         .collect();
     let closes = Closes::read(&closing);
+    let posts = collect_pull_posts(&page, viewed.comments, viewed.reviews);
     Ok(Pulled {
         pull_request: PullRequest {
             page,
@@ -335,6 +705,7 @@ pub(crate) fn parse(said: &[u8]) -> Result<Pulled, String> {
         closes,
         statuses_pending,
         title: FlowTitle::folded(&viewed.title),
+        posts,
     })
 }
 
@@ -2294,6 +2665,7 @@ struct PullRequestAt {
     pull_request: PullRequest,
     head: GitOid,
     title: Option<FlowTitle>,
+    posts: Vec<PullPost>,
 }
 
 impl PullRequestAt {
@@ -2302,6 +2674,7 @@ impl PullRequestAt {
             pull_request: pulled.pull_request,
             head: pulled.head,
             title: pulled.title,
+            posts: pulled.posts,
         }
     }
 }
@@ -2317,8 +2690,11 @@ struct Asked {
 impl Asked {
     fn known(&self) -> Option<Known> {
         let said = self.said.as_ref()?;
-        Some(match said.pull_request() {
-            Some(pull_request) => Known::Pull(pull_request.clone()),
+        Some(match said.found.as_ref() {
+            Some(found) => Known::Pull {
+                pull: found.pull_request.clone(),
+                posts: found.posts.clone(),
+            },
             None => Known::NoPull,
         })
     }
@@ -2668,7 +3044,10 @@ fn checks_changed(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Known {
     NoPull,
-    Pull(PullRequest),
+    Pull {
+        pull: PullRequest,
+        posts: Vec<PullPost>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2676,6 +3055,7 @@ struct PullChange {
     kind: Kind,
     page: PullPage,
     said: Option<String>,
+    detail: Option<String>,
 }
 
 impl PullChange {
@@ -2684,6 +3064,7 @@ impl PullChange {
             kind,
             page: page.clone(),
             said: None,
+            detail: None,
         }
     }
 
@@ -2694,13 +3075,24 @@ impl PullChange {
         }
     }
 
+    fn with_detail(self, detail: String) -> PullChange {
+        PullChange {
+            detail: Some(detail),
+            ..self
+        }
+    }
+
     fn noted(&self, branch: &Branch, dir: Option<&Dir>) -> Noted {
         let (repository, name) = branch;
         let worktree = dir.map_or_else(|| repository.as_str(), Dir::as_str);
+        let detail = self
+            .detail
+            .clone()
+            .unwrap_or_else(|| format!("on {}", name.as_str()));
         Noted::of(self.kind)
             .worktree(worktree)
             .pr(self.page.url())
-            .detail(&format!("on {}", name.as_str()))
+            .detail(&detail)
     }
 
     fn say(self, branch: &Branch, dir: Option<&Dir>) {
@@ -2713,15 +3105,34 @@ impl PullChange {
 }
 
 fn pull_changes(was: Option<&Known>, now: Option<&Known>) -> Vec<PullChange> {
-    let (Some(was), Some(Known::Pull(now))) = (was, now) else {
+    pull_changes_checking_own(was, now, is_own_post)
+}
+
+fn pull_changes_checking_own(
+    was: Option<&Known>,
+    now: Option<&Known>,
+    own_post: impl Fn(&PullPost) -> bool,
+) -> Vec<PullChange> {
+    let (
+        Some(was),
+        Some(Known::Pull {
+            pull: now,
+            posts: now_posts,
+        }),
+    ) = (was, now)
+    else {
         return Vec::new();
     };
+    assert!(now_posts.len() <= PULL_POSTS_MAX * 2);
     let page = now.page.url();
     let same = match was {
-        Known::Pull(was) if was.page == now.page => Some(was),
-        Known::Pull(_) | Known::NoPull => None,
+        Known::Pull {
+            pull: was,
+            posts: was_posts,
+        } if was.page == now.page => Some((was, was_posts)),
+        Known::Pull { .. } | Known::NoPull => None,
     };
-    let Some(was) = same else {
+    let Some((was, was_posts)) = same else {
         if !now.is_open() {
             return Vec::new();
         }
@@ -2751,7 +3162,45 @@ fn pull_changes(was: Option<&Known>, now: Option<&Known>) -> Vec<PullChange> {
             Some(Verdict::Pending) | None => {}
         }
     }
-    assert!(changes.len() <= 2);
+    if was.is_open() && now.is_open() {
+        let seen_ids: HashSet<(PullPostKind, &str)> = was_posts
+            .iter()
+            .map(|post| (post.kind, post.id.as_str()))
+            .collect();
+        let oldest_of = |kind: PullPostKind| {
+            was_posts
+                .iter()
+                .filter(|post| post.kind == kind)
+                .filter_map(|post| post.created_at)
+                .min()
+        };
+        let oldest_comment = oldest_of(PullPostKind::Comment);
+        let oldest_review = oldest_of(PullPostKind::Review);
+        for post in now_posts {
+            if seen_ids.contains(&(post.kind, post.id.as_str())) {
+                continue;
+            }
+            let oldest = match post.kind {
+                PullPostKind::Comment => oldest_comment,
+                PullPostKind::Review => oldest_review,
+            };
+            if let (Some(at), Some(oldest)) = (post.created_at, oldest)
+                && at < oldest
+            {
+                continue;
+            }
+            if own_post(post) {
+                continue;
+            }
+            let kind = match post.kind {
+                PullPostKind::Comment => Kind::PrCommented,
+                PullPostKind::Review => Kind::PrReviewed,
+            };
+            let detail = format_post_detail(&post.author, &post.url, now.page.url());
+            changes.push(PullChange::of(kind, &now.page).with_detail(detail));
+        }
+    }
+    assert!(changes.len() <= 2 + PULL_POSTS_MAX * 2);
     changes
 }
 
@@ -4017,6 +4466,7 @@ mod tests {
             closes: Closes::default(),
             statuses_pending: false,
             title: None,
+            posts: Vec::new(),
         }
     }
 
@@ -4414,7 +4864,12 @@ mod tests {
                 .map(|change| change.kind)
                 .collect::<Vec<Kind>>()
         };
-        let seen = |pull: PullRequest| Some(Known::Pull(pull));
+        let seen = |pull: PullRequest| {
+            Some(Known::Pull {
+                pull,
+                posts: Vec::new(),
+            })
+        };
         let none = Some(Known::NoPull);
 
         assert_eq!(kinds(None, seen(open(7, None))), []);
@@ -6020,6 +6475,7 @@ mod tests {
             closes: Closes::default(),
             statuses_pending: false,
             title: None,
+            posts: Vec::new(),
         }
     }
 
@@ -7001,5 +7457,191 @@ mod tests {
             super::Nudge::refresh(later).merge(super::Nudge::refresh(now)),
             super::Nudge::refresh(now)
         );
+    }
+
+    #[test]
+    fn pull_posts_keep_only_human_writers_ignore_bots_own_posts_and_never_leak_body() {
+        let json = r#"{
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/42",
+            "baseRefName": "main",
+            "headRefName": "feat",
+            "headRefOid": "abcabcabcabcabcabcabcabcabcabcabcabcabca",
+            "comments": [
+                {
+                    "id": "IC_owner",
+                    "url": "https://github.com/owner/repo/pull/42#issuecomment-1",
+                    "createdAt": "2027-01-02T10:00:00Z",
+                    "authorAssociation": "OWNER",
+                    "author": { "__typename": "User", "login": "alice" },
+                    "body": "SECRET_COMMENT_BODY_DO_NOT_LEAK"
+                },
+                {
+                    "id": "IC_bot_type",
+                    "url": "https://github.com/owner/repo/pull/42#issuecomment-2",
+                    "createdAt": "2027-01-02T10:01:00Z",
+                    "authorAssociation": "COLLABORATOR",
+                    "author": { "__typename": "Bot", "login": "helper" },
+                    "body": "bot comment"
+                },
+                {
+                    "id": "IC_bot_login",
+                    "url": "https://github.com/owner/repo/pull/42#issuecomment-3",
+                    "createdAt": "2027-01-02T10:02:00Z",
+                    "authorAssociation": "COLLABORATOR",
+                    "author": { "login": "app/dependabot" },
+                    "body": "app bot comment"
+                },
+                {
+                    "id": "IC_bot_suffix",
+                    "url": "https://github.com/owner/repo/pull/42#issuecomment-4",
+                    "createdAt": "2027-01-02T10:02:30Z",
+                    "authorAssociation": "MEMBER",
+                    "author": { "login": "codecov[bot]" },
+                    "body": "suffix bot comment"
+                },
+                {
+                    "id": "IC_non_writer",
+                    "url": "https://github.com/owner/repo/pull/42#issuecomment-5",
+                    "createdAt": "2027-01-02T10:03:00Z",
+                    "authorAssociation": "CONTRIBUTOR",
+                    "author": { "__typename": "User", "login": "outsider" },
+                    "body": "drive-by comment"
+                }
+            ],
+            "reviews": [
+                {
+                    "id": "PRR_collab",
+                    "url": "https://github.com/owner/repo/pull/42#pullrequestreview-10",
+                    "state": "CHANGES_REQUESTED",
+                    "submittedAt": "2027-01-02T10:04:00Z",
+                    "authorAssociation": "COLLABORATOR",
+                    "author": { "__typename": "User", "login": "bob" },
+                    "body": "SECRET_REVIEW_BODY_DO_NOT_LEAK"
+                },
+                {
+                    "id": "PRR_pending",
+                    "url": "https://github.com/owner/repo/pull/42#pullrequestreview-11",
+                    "state": "PENDING",
+                    "submittedAt": "2027-01-02T10:05:00Z",
+                    "authorAssociation": "OWNER",
+                    "author": { "__typename": "User", "login": "alice" },
+                    "body": "draft review"
+                },
+                {
+                    "id": "PRR_own",
+                    "url": "https://github.com/owner/repo/pull/42#pullrequestreview-12",
+                    "state": "COMMENTED",
+                    "submittedAt": "2027-01-02T10:06:00Z",
+                    "authorAssociation": "OWNER",
+                    "author": { "__typename": "User", "login": "alice" },
+                    "body": "ACK abc"
+                }
+            ]
+        }"#;
+        let parsed = parse(json.as_bytes()).unwrap();
+        assert_eq!(parsed.posts.len(), 3);
+        assert_eq!(parsed.posts[0].author, "alice");
+        assert_eq!(parsed.posts[0].kind, super::PullPostKind::Comment);
+        assert_eq!(parsed.posts[1].author, "bob");
+        assert_eq!(parsed.posts[1].kind, super::PullPostKind::Review);
+        assert_eq!(parsed.posts[2].id, "PRR_own");
+
+        let was = Known::Pull {
+            pull: parsed.pull_request.clone(),
+            posts: Vec::new(),
+        };
+        let now = Known::Pull {
+            pull: parsed.pull_request.clone(),
+            posts: parsed.posts.clone(),
+        };
+        let changes =
+            super::pull_changes_checking_own(Some(&was), Some(&now), |post| post.id == "PRR_own");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].kind, Kind::PrCommented);
+        assert_eq!(changes[1].kind, Kind::PrReviewed);
+
+        let repo = OsDir::parse("/tmp/repo").unwrap();
+        let branch = (repo, said::Said::new("feat".to_owned()).unwrap());
+        let dir = Dir::parse("/tmp/repo/feat").unwrap();
+        let mut pending = crate::orchestrators::store::PendingEvents::default();
+        for change in &changes {
+            let noted = change.noted(&branch, Some(&dir)).project("lune");
+            let event = crate::orchestrators::pacer::pending_event_from_noted(
+                &noted,
+                std::time::UNIX_EPOCH + Duration::from_secs(1_765_000_000),
+            )
+            .unwrap();
+            pending.push(event);
+        }
+        let prompt = crate::orchestrators::pacer::format_pass_prompt(&pending);
+        assert!(
+            prompt.contains(
+                "pr comment by alice: https://github.com/owner/repo/pull/42#issuecomment-1"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "pr review by bob: https://github.com/owner/repo/pull/42#pullrequestreview-10"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("SECRET_COMMENT_BODY_DO_NOT_LEAK"),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("SECRET_REVIEW_BODY_DO_NOT_LEAK"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("pullrequestreview-12"), "{prompt}");
+    }
+
+    #[test]
+    fn deleted_recent_comment_does_not_resurface_older_comment() {
+        let open = pull("owner/repo", 9, open_state(None, None));
+        let post = |id: &str, secs: u64| super::PullPost {
+            kind: super::PullPostKind::Comment,
+            id: id.to_owned(),
+            author: "alice".to_owned(),
+            url: format!("https://github.com/owner/repo/pull/9#issuecomment-{secs}"),
+            created_at: Some(std::time::UNIX_EPOCH + Duration::from_secs(secs)),
+        };
+        let was = Known::Pull {
+            pull: open.clone(),
+            posts: vec![post("c2", 200), post("c3", 300)],
+        };
+        let now = Known::Pull {
+            pull: open,
+            posts: vec![post("c1", 100), post("c2", 200)],
+        };
+        let changes = super::pull_changes_checking_own(Some(&was), Some(&now), |_| false);
+        assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    #[test]
+    fn post_url_validation_rejects_empty_or_non_identifier_fragments() {
+        let page = PullPage::parse("https://github.com/owner/repo/pull/9").unwrap();
+        assert_eq!(
+            super::validated_post_url(
+                Some("https://github.com/owner/repo/pull/9#issuecomment-42"),
+                &page,
+            ),
+            "https://github.com/owner/repo/pull/9#issuecomment-42"
+        );
+        for bad in [
+            "https://github.com/owner/repo/pull/9#",
+            "https://github.com/owner/repo/pull/9#evil?foo=bar",
+            "https://github.com/owner/repo/pull/9#inject/path",
+            "https://github.com/owner/repo/pull/9#bad%20frag",
+        ] {
+            assert_eq!(super::validated_post_url(Some(bad), &page), page.url());
+            assert_eq!(
+                super::parse_post_detail(&format!("by alice at {bad}"), None),
+                None
+            );
+        }
     }
 }

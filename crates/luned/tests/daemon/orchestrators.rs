@@ -46,8 +46,12 @@ fn register_fake_claudes(home: &Path, expected: usize) {
     fs::create_dir_all(&sessions).unwrap();
     let unique: BTreeSet<u32> = pids.into_iter().collect();
     for pid in unique {
+        let session_path = sessions.join(format!("{pid}.json"));
+        if session_path.exists() {
+            continue;
+        }
         let session = file_of_pid(&format!("orch-{pid}"), pid, "idle");
-        fs::write(sessions.join(format!("{pid}.json")), session.to_string()).unwrap();
+        fs::write(session_path, session.to_string()).unwrap();
     }
 }
 
@@ -331,10 +335,12 @@ fn orchestrator_sends_run_one_pass_on_configured_interval() {
     lune_ok(&owned.host, &["orchestrate", "lune"]);
     register_fake_claudes(&home, 1);
 
-    eventually("luned paces follow-up run one pass after interval", || {
+    eventually("luned paces follow-up timer pass after interval", || {
         let prompts = fs::read_to_string(home.join("prompts.log")).ok()?;
         let has_brief = prompts.contains("You are the lune orchestrator.");
-        let has_pass = prompts.lines().any(|line| line.trim() == "run one pass");
+        let has_pass = prompts
+            .lines()
+            .any(|line| line.trim() == luned::orchestrators::pacer::TIMER_PASS_PROMPT);
         (has_brief && has_pass).then_some(())
     });
 }
@@ -434,14 +440,15 @@ fn orchestrator_wakes_early_when_project_flow_pauses() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    let feat_wt_str = feat_wt.display().to_string();
     eventually(
-        "flow pause wakes orchestrator early before 600s interval",
+        "flow pause wakes orchestrator early with paused flow named",
         || {
             let prompts = fs::read_to_string(home.join("prompts.log")).ok()?;
-            prompts
-                .lines()
-                .any(|line| line.trim() == "run one pass")
-                .then_some(())
+            (prompts.contains("run one pass. Since your last pass:")
+                && prompts.contains("flow paused:")
+                && prompts.contains(&format!("feat ({feat_wt_str})")))
+            .then_some(())
         },
     );
 }
@@ -490,7 +497,7 @@ fn ends_noted(host: &Host) -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn an_orchestrator_that_ends_says_so_once_and_enter_on_its_row_starts_it_again() {
+fn an_orchestrator_that_ends_restarts_then_says_so_once_opens_need_and_enter_starts_it_again() {
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});
     let home = owned.host.home.path().to_owned();
@@ -506,13 +513,58 @@ fn an_orchestrator_that_ends_says_so_once_and_enter_on_its_row_starts_it_again()
         (prompted(&home, PROJECT_BRIEF) == 1).then_some(())
     });
     let first = orchestrator_terminals(&owned.host)[0].2.id;
-    let mut window = Window::open(&owned.host, &dir, &[]);
 
     end_claude(&home, 0);
-    eventually("a toast says that it ended", || {
-        window
-            .shows("lune's orchestrator ended: Enter on its row starts it again")
-            .then_some(())
+    eventually(
+        "luned automatically restarts the ended paced orchestrator",
+        || (claude_pids(&home).len() == 2).then_some(()),
+    );
+    let auto_restarted = eventually("replacement orchestrator view stands", || {
+        let found = orchestrator_terminals(&owned.host);
+        let [(project, _, terminal)] = found.as_slice() else {
+            return None;
+        };
+        assert_eq!(project, "lune");
+        assert_eq!(
+            terminal.role,
+            Some(TerminalRole::ProjectOrchestrator as i32)
+        );
+        (terminal.id != first).then_some(terminal.id)
+    });
+    register_fake_claudes(&home, 2);
+    eventually("the auto-restarted agent gets the brief", || {
+        (prompted(&home, PROJECT_BRIEF) == 2).then_some(())
+    });
+    assert!(
+        ends_noted(&owned.host).is_empty(),
+        "successful automatic restart does not note an exhausted end"
+    );
+
+    let kept = home.join(".local/state/lune/orchestrators.json");
+    owned.stop_daemon();
+    let text = fs::read_to_string(&kept).unwrap();
+    let mut stored: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for entry in stored["views"].as_object_mut().unwrap().values_mut() {
+        entry["restart_attempts"] =
+            serde_json::json!(luned::orchestrators::pacer::RESTART_TRIES_MAX);
+    }
+    fs::write(&kept, stored.to_string()).unwrap();
+    owned.start_daemon();
+    listed_as(&owned.host, "lune  pacing  claude  idle");
+
+    let mut window = Window::open_sized(&owned.host, &dir, &[], 140, 40);
+    eventually("the window shows the running orchestrator", || {
+        window.shows("Orchestrator").then_some(())
+    });
+    end_claude(&home, 1);
+    eventually("a toast says that it ended after the last try", || {
+        if window.shows("lune's orchestrator ended: Enter on its row starts it again") {
+            return Some(());
+        }
+        if window.shows(" +1 more") || window.shows(" +2 more") {
+            window.send(&format!("{NORMAL}x"));
+        }
+        None
     });
     listed_as(&owned.host, "lune  ended  claude  ");
     let noted = eventually("the end is noted in the journal", || {
@@ -522,6 +574,11 @@ fn an_orchestrator_that_ends_says_so_once_and_enter_on_its_row_starts_it_again()
     assert_eq!(noted.len(), 1);
     assert_eq!(noted[0]["project"], "lune");
     assert_eq!(noted[0]["agent"], "claude");
+    let needs_out = eventually("a need is opened after the last restart try", || {
+        let out = lune_ok(&owned.host, &["needs"]);
+        out.contains("lune orchestrator kept ending").then_some(out)
+    });
+    assert!(needs_out.contains("lune orchestrate lune"), "{needs_out}");
 
     let pid = started_again_by_lune(&mut owned);
     let _daemon = Detached {
@@ -536,10 +593,10 @@ fn an_orchestrator_that_ends_says_so_once_and_enter_on_its_row_starts_it_again()
     });
     window.send("\r");
 
-    eventually("Enter starts a second agent in its place", || {
-        (claude_pids(&home).len() == 2).then_some(())
+    eventually("Enter starts a third agent in its place", || {
+        (claude_pids(&home).len() == 3).then_some(())
     });
-    let second = eventually("one orchestrator view stands, a new one", || {
+    let manual = eventually("one orchestrator view stands after Enter", || {
         let found = orchestrator_terminals(&owned.host);
         let [(project, _, terminal)] = found.as_slice() else {
             return None;
@@ -549,11 +606,11 @@ fn an_orchestrator_that_ends_says_so_once_and_enter_on_its_row_starts_it_again()
             terminal.role,
             Some(TerminalRole::ProjectOrchestrator as i32)
         );
-        (terminal.id != first).then_some(terminal.id)
+        (terminal.id != auto_restarted).then_some(terminal.id)
     });
-    register_fake_claudes(&home, 2);
-    eventually("the second agent gets the brief", || {
-        (prompted(&home, PROJECT_BRIEF) == 2).then_some(())
+    register_fake_claudes(&home, 3);
+    eventually("the manually restarted agent gets the brief", || {
+        (prompted(&home, PROJECT_BRIEF) == 3).then_some(())
     });
     listed_as(&owned.host, "lune  pacing  claude  ");
     assert_eq!(
@@ -562,20 +619,25 @@ fn an_orchestrator_that_ends_says_so_once_and_enter_on_its_row_starts_it_again()
         "a luned started again notes the same end no more"
     );
 
-    end_claude(&home, 1);
+    lune_ok(&owned.host, &["orchestrate", "--stop", "lune"]);
+    end_claude(&home, 2);
     listed_as(&owned.host, "lune  ended  claude  ");
     window.send(&format!("{NORMAL} lo"));
-    eventually("the section says that the second ended", || {
+    eventually("the section says that the stopped one ended", || {
         window.shows("ended · 0 flows").then_some(())
     });
     window.send("dd");
     eventually("d d closes the ended view", || {
         orchestrator_terminals(&owned.host)
             .iter()
-            .all(|(_, _, terminal)| terminal.id != second)
+            .all(|(_, _, terminal)| terminal.id != manual)
             .then_some(())
     });
-    assert_eq!(claude_pids(&home).len(), 2, "d d starts nothing");
+    assert_eq!(
+        claude_pids(&home).len(),
+        3,
+        "stopped and closed view stays stopped"
+    );
     drop(window);
 }
 
@@ -677,10 +739,13 @@ fn a_due_pass_wakes_a_paced_orchestrator_and_leaves_a_stopped_one_asleep() {
         "the pass due wakes the session that slept: {args}"
     );
     eventually("the pass due reaches the agent woken", || {
-        (prompted_lines(&home, "run one pass") == 1).then_some(())
+        (prompted_lines(&home, luned::orchestrators::pacer::TIMER_PASS_PROMPT) == 1).then_some(())
     });
     listed_as(&owned.host, "lune  pacing  claude  idle");
-    assert_eq!(prompted_lines(&home, "run one pass"), 1);
+    assert_eq!(
+        prompted_lines(&home, luned::orchestrators::pacer::TIMER_PASS_PROMPT),
+        1
+    );
     assert_eq!(prompted(&home, PROJECT_BRIEF), 1, "no second brief is sent");
     assert_eq!(orchestrator_terminals(&owned.host)[0].2.id, view);
 }
@@ -783,4 +848,77 @@ fn an_agent_opens_and_resumes_without_a_broken_mcp_server_and_the_host_warns_of_
             .find(|warning| warning.number > launched.number)
     });
     assert_eq!(resumed.text, WARNING);
+}
+
+#[test]
+fn pending_needs_done_event_survives_luned_restart_and_wakes_orchestrator() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let home = owned.host.home.path().to_owned();
+    script(
+        &owned.host.bin().join("claude"),
+        &fake_orchestrator_claude(&home),
+    );
+    let dir = work_in(&owned, "lune");
+
+    lune_ok(&owned.host, &["orchestrate", "lune"]);
+    register_fake_claudes(&home, 1);
+    eventually("the agent gets the brief", || {
+        (prompted(&home, PROJECT_BRIEF) == 1).then_some(())
+    });
+
+    let pid = claude_pids(&home)[0];
+    let session_file = home.join(format!(".claude/sessions/{pid}.json"));
+    fs::write(
+        &session_file,
+        file_of_pid(&format!("orch-{pid}"), pid, "busy").to_string(),
+    )
+    .unwrap();
+    eventually("luned sees orchestrator working", || {
+        let listed = lune_ok(&owned.host, &["orchestrate", "--list"]);
+        listed.contains("working").then_some(())
+    });
+
+    let mut open_need = owned.host.vars().command(&LUNE);
+    luned::local_git(&mut open_need);
+    let out = answered(open_need.current_dir(&dir.path).args([
+        "needs",
+        "gh token needs workflow scope",
+        "--do",
+        "run gh auth refresh -s workflow",
+    ]));
+    assert!(
+        out.status.success(),
+        "lune needs open: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    lune_ok(&owned.host, &["needs", "--done", "1"]);
+
+    let kept = home.join(".local/state/lune/orchestrators.json");
+    eventually(
+        "pending needs_you_done is persisted while agent is busy",
+        || {
+            let text = fs::read_to_string(&kept).ok()?;
+            text.contains("gh token needs workflow scope").then_some(())
+        },
+    );
+
+    owned.stop_daemon();
+    owned.start_daemon();
+
+    fs::write(
+        &session_file,
+        file_of_pid(&format!("orch-{pid}"), pid, "idle").to_string(),
+    )
+    .unwrap();
+
+    eventually(
+        "restarted luned delivers persisted needs_you_done pass",
+        || {
+            let prompts = fs::read_to_string(home.join("prompts.log")).ok()?;
+            (prompts.contains("run one pass. Since your last pass:")
+                && prompts.contains("need 1 done: \"gh token needs workflow scope\""))
+            .then_some(())
+        },
+    );
 }
