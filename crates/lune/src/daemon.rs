@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use lune_protocol::said::Said;
-use luned::api::{BuildsRequest, BuildsResponse, InfoResponse};
+use luned::api::{
+    BuildsRequest, BuildsResponse, InfoResponse, UpdateMuxRequest, UpdateMuxResponse,
+};
 use luned::builds::Installed;
 use luned::folder::{self, ANOTHER_RUNS, Claimed, Folder, LOCK, LOG, SOCKET};
 use luned::release::{self, Build, Side};
@@ -253,6 +255,41 @@ pub async fn builds(path: &Path) -> Result<Option<BuildsResponse>, String> {
     })?;
     let wait = ASKING.waits();
     let asked = tokio::time::timeout(wait, daemon.builds(BuildsRequest::default())).await;
+    let answered = asked.map_err(|_| {
+        format_daemon_error(
+            ServiceState::TimedOut {
+                secs: wait.as_secs(),
+            },
+            &luned::unanswered(wait),
+        )
+    })?;
+    match answered {
+        Ok(said) => Ok(Some(said.into_inner())),
+        Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
+        Err(status) => Err(format_daemon_error(
+            ServiceState::Unreachable,
+            &causes(&status),
+        )),
+    }
+}
+
+pub async fn update_mux(path: &Path) -> Result<Option<UpdateMuxResponse>, String> {
+    let refused = |refusal: folder::Refusal| refusal.to_string();
+    let Some(folder) = folder::open(path).map_err(refused)? else {
+        return Ok(None);
+    };
+    let mut daemon = match luned::connect(&folder, ASKING).await {
+        Ok(daemon) => daemon,
+        Err(error) => {
+            if folder::claimed(&folder).map_err(refused)? == Claimed::Held {
+                let diagnostic = format!("{}: {}", folder.socket().display(), causes(&error));
+                return Err(format_daemon_error(ServiceState::Unreachable, &diagnostic));
+            }
+            return Ok(None);
+        }
+    };
+    let wait = ASKING.waits();
+    let asked = tokio::time::timeout(wait, daemon.update_mux(UpdateMuxRequest::default())).await;
     let answered = asked.map_err(|_| {
         format_daemon_error(
             ServiceState::TimedOut {
@@ -1015,5 +1052,19 @@ mod tests {
         assert_eq!(none_runs.exit_code(), ExitCode::from(NONE_RUNS));
         let failed = Unreached::Failed(plain);
         assert_eq!(failed.exit_code(), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn update_mux_returns_none_when_no_daemon_runs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let missing = tempfile::tempdir().unwrap();
+        let path = missing.path().join("absent");
+        let tasks = luned::tasks::shared();
+        assert_eq!(tasks.block_on(update_mux(&path)), Ok(None));
+
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(empty.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(tasks.block_on(update_mux(empty.path())), Ok(None));
     }
 }
